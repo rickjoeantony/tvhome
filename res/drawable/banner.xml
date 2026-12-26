@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Leanback banner (320x180 px at xhdpi): the app mark and a "TV HOME" wordmark drawn as strokes. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="160dp"
+    android:height="90dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:pathData="M0,0 H320 V180 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180"
+                android:startColor="#FF222B42"
+                android:endColor="#FF07080C" />
+        </aapt:attr>
+    </path>
+
+    <!-- The icon's house, scaled 2.5x. -->
+    <group
+        android:scaleX="2.5"
+        android:scaleY="2.5"
+        android:translateX="2"
+        android:translateY="30">
+        <path
+            android:pathData="M11,22 L24,12 L37,22"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M14.5,20 V33.5 A2.5,2.5 0 0 0 17,36 H31 A2.5,2.5 0 0 0 33.5,33.5 V20"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="2.4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M21.5,24 L28.5,28.5 L21.5,33 Z"
+            android:fillColor="#FFFF3B47"
+            android:strokeColor="#FFFF3B47"
+            android:strokeWidth="1.2"
+            android:strokeLineJoin="round" />
+    </group>
+
+    <!-- "TV" -->
+    <path
+        android:pathData="M117,76 H137 M127,76 V104 M146,76 L156,104 L166,76"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- "HOME" -->
+    <path
+        android:pathData="M182,76 V104 M200,76 V104 M182,90 H200
+            M209,90 A11,14 0 1 1 231,90 A11,14 0 1 1 209,90 Z
+            M240,104 V76 L252,95 L264,76 V104
+            M290,76 H273 V104 H290 M273,90 H287"
+        android:strokeColor="#FFB9C1D0"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
