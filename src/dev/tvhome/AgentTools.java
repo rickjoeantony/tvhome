@@ -23,6 +23,8 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -113,6 +115,8 @@ final class AgentTools {
     private final PackageManager pm;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile Confirm confirm;
+    /** res/raw/tv_manual, read on the first read_tv_manual. */
+    private volatile String manual;
 
     AgentTools(Context context) {
         this.context = context.getApplicationContext();
@@ -225,6 +229,13 @@ final class AgentTools {
         tools.add(tool("set_theme", "Changes TV Home's colour theme. It shows when TV Home next opens.",
                 required("id"),
                 "id", param("string", "Theme id.", themes.toArray(new String[0]))));
+        tools.add(tool("read_tv_manual", "Reads the full manual of this TV box: every remote key layout,"
+                        + " app intents and deep links, Airtel links, settings screens, package names,"
+                        + " troubleshooting. Use it only when your guide and get_screen are not enough."
+                        + " Without section it lists the sections. It was written for adb from a laptop:"
+                        + " run its \"adb shell X\" commands with adb_shell as X.",
+                required(),
+                "section", param("string", "A heading or its number, e.g. \"5.3\" or \"Deep links\".")));
         return tools;
     }
 
@@ -290,6 +301,8 @@ final class AgentTools {
                 return settled("Waited.", Math.max(0, Math.min(10000, args.optInt("ms", 1000))));
             case "set_theme":
                 return setTheme(args.getString("id"));
+            case "read_tv_manual":
+                return readManual(string(args, "section"));
             default:
                 return "Error: no tool named " + name;
         }
@@ -890,6 +903,62 @@ final class AgentTools {
             ids.add(theme.id);
         }
         return "Error: unknown theme \"" + id + "\". Themes: " + String.join(", ", ids) + ".";
+    }
+
+    /**
+     * One "##" or "###" section of res/raw/tv_manual (the airtel-tv-control SKILL.md), up to the next
+     * heading of the same or a higher level; without a section, the list of headings.
+     */
+    private String readManual(String section) throws IOException {
+        List<String> lines = Arrays.asList(manual().split("\n"));
+        String wanted = section.toLowerCase(Locale.ROOT);
+        StringBuilder headings = new StringBuilder();
+        int starts = -1; // a heading that starts with the query ("5" is 5. Apps, not 3.5)
+        int contains = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            int depth = headingLevel(lines.get(i));
+            if (depth == 0) {
+                continue;
+            }
+            String title = lines.get(i).substring(depth).trim();
+            headings.append(depth == 3 ? "  " : "").append(title).append('\n');
+            String name = title.toLowerCase(Locale.ROOT);
+            if (!wanted.isEmpty() && starts < 0 && name.startsWith(wanted)) {
+                starts = i;
+            } else if (!wanted.isEmpty() && contains < 0 && name.contains(wanted)) {
+                contains = i;
+            }
+        }
+        int start = starts >= 0 ? starts : contains;
+        if (start < 0) {
+            return (wanted.isEmpty() ? "" : "No section matches \"" + section + "\". ")
+                    + "Sections (pass one as section):\n" + headings;
+        }
+        int level = headingLevel(lines.get(start));
+        int end = start + 1;
+        while (end < lines.size() && (headingLevel(lines.get(end)) == 0 || headingLevel(lines.get(end)) > level)) {
+            end++;
+        }
+        return String.join("\n", lines.subList(start, end)).trim();
+    }
+
+    private static int headingLevel(String line) {
+        return line.startsWith("### ") ? 3 : line.startsWith("## ") ? 2 : 0;
+    }
+
+    private String manual() throws IOException {
+        String text = manual;
+        if (text == null) {
+            try (InputStream in = context.getResources().openRawResource(R.raw.tv_manual)) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                for (int n; (n = in.read(buffer)) > 0; ) {
+                    out.write(buffer, 0, n);
+                }
+                text = manual = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            }
+        }
+        return text;
     }
 
     // --- Helpers ---------------------------------------------------------------------------------

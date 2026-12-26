@@ -11,7 +11,8 @@ import android.content.Intent;
  *   am broadcast -n dev.tvhome/.AssistantConfigReceiver --es provider anthropic
  *       --es base_url https://... --es api_key ... --es model ... --ez bearer true
  *
- * Every extra is optional; provider defaults to the current one.
+ * Every extra is optional; provider defaults to the current one. --es request "..." also runs a
+ * request, as if spoken (handy for testing from a computer).
  */
 public final class AssistantConfigReceiver extends BroadcastReceiver {
 
@@ -40,6 +41,11 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         }
         if (intent.hasExtra("free_only")) {
             AgentPrefs.setFreeOnly(context, intent.getBooleanExtra("free_only", true));
+        }
+        String request = intent.getStringExtra("request");
+        if (request != null) {
+            // Runs like a spoken request: progress and the reply on the overlay card.
+            AgentLoop.get(context).run(request, new AssistantActivity.Relay(context.getApplicationContext()));
         }
         setResultData(provider + " " + AgentPrefs.baseUrl(context, provider) + " "
                 + AgentPrefs.model(context, provider) + (AgentPrefs.configured(context) ? " ready" : " needs a key"));

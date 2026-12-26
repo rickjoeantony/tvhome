@@ -795,7 +795,7 @@ public class AssistantActivity extends Activity {
     }
 
     /** Sends a run's progress to the open panel, else AgentService's overlay, else a toast. */
-    private static final class Relay implements AgentLoop.Listener {
+    static final class Relay implements AgentLoop.Listener {
 
         private final Context app;
 

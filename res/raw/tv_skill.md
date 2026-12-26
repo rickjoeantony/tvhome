@@ -2,6 +2,8 @@
 
 Facts below were checked on this box (Vantiva XstreamIPTV1-VT, Android 14, Amlogic, 1920x1080) on 2026-12-26. Things marked "untested" come from app source code and were never run.
 
+This guide covers everyday requests. A much longer manual (about 5,000 words) is behind the read_tv_manual tool: remote key layouts, every app's intents and deep links, Airtel links, settings screen components, package management, troubleshooting. Read it only when this guide and get_screen are not enough, for example an app or setting not named here, or a tool that keeps failing. Fetch only the section you need (call it once without section to see the list). Its commands are written as `adb shell X`; run them with adb_shell as `X`.
+
 ## What is installed
 
 - Airtel TV, label "Xstream TV" (`com.airtel.tv`): Airtel live TV (IPTV), the programme guide and Airtel's own home screen. Live channels play only here. Use tune_channel, list_channels and open_guide for it, never launch_app plus key presses.

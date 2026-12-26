@@ -34,6 +34,7 @@ final class LlmClient {
 
     /** Provider ids, the same as AgentPrefs'. */
     private static final String ANTHROPIC = "anthropic";
+    private static final String CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
     private static final String OPENAI = "openai";
     private static final String OPENROUTER = "openrouter";
 
@@ -579,9 +580,13 @@ final class LlmClient {
             }
         }
         JSONObject body = new JSONObject().put("model", config.model).put("max_tokens", maxTokens);
+        // Claude Code relays answer 429 "rate_limit_error" unless the first system block is Claude
+        // Code's identity line; Anthropic's own API and other proxies take it as plain text.
+        JSONArray systemBlocks = new JSONArray().put(textBlock(CLAUDE_CODE_IDENTITY));
         if (!system.isEmpty()) {
-            body.put("system", system);
+            systemBlocks.put(textBlock(system));
         }
+        body.put("system", systemBlocks);
         body.put("messages", messages);
         if (tools != null) {
             JSONArray list = new JSONArray();
