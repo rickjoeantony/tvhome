@@ -2,20 +2,28 @@ package dev.tvhome;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Bundle;
-import android.speech.RecognitionListener;
-import android.speech.RecognizerIntent;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.SpeechRecognizer;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -31,11 +39,14 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * The assistant panel the remote's voice button opens: a translucent screen with one card at the
- * bottom (kicker, live transcript, recent turns, steps, and a row with a text field, Speak and
- * Stop) over whatever is playing. Starts listening at once when opened with voice=true.
+ * The assistant panel the remote's voice button opens: a translucent screen with one card over
+ * whatever is playing, at the bottom, the top or as a tall panel on the right (Personalise). The
+ * card has a voice orb, the assistant's name, recent turns, the live transcript or the reply, the
+ * agent's steps, and a row with a text field, Speak and Stop. Starts listening at once when opened
+ * with voice=true, unless the user turned that off.
  *
  * A request goes to AgentLoop. When TV Home's AgentService is on, the panel closes so the tools act
  * on the app underneath and the service's overlay shows progress; otherwise the panel stays and
@@ -45,9 +56,9 @@ public class AssistantActivity extends Activity {
 
     static final String EXTRA_VOICE = "voice";
     static final String EXTRA_CONFIRM = "confirm";
-    /** The box's recognizer, by name: once TV Home is the assistant, the default is our own proxy. */
-    static final ComponentName GOOGLE_RECOGNIZER = new ComponentName("com.google.android.tts",
-            "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService");
+    static final int VOICE_IDLE = 0, VOICE_PREPARING = 1, VOICE_LISTENING = 2, VOICE_HEARING = 3;
+    /** Orb looks beyond the voice states. */
+    private static final int ORB_WORKING = 4, ORB_ERROR = 5;
 
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -56,23 +67,40 @@ public class AssistantActivity extends Activity {
     private static final int CONTROL_DP = 52;
     /** Buttons follow the Corner radius setting up to this; the text field stays a pill. */
     private static final int BUTTON_RADIUS_DP = 16;
-    private static final int MAX_STEP_LINES = 4;
-    private static final int MAX_TURN_LINES = 4;
     private static final String PROMPT = "Ask for a channel, an app or a show";
     private static final String READY_HINT = "Press OK on Speak to talk, or type below";
+    private static final int CHIME_RATE = 22050;
+    private static final short[] CHIME = chimeSamples();
 
     /** The open panel, so a run's progress can be drawn into it; null when it's closed. */
     private static AssistantActivity current;
 
     private final Runnable onConfirmChanged = this::confirmChanged;
     private Theme theme;
+    /** The card's fill, and error text that reads on it. */
+    private int fill;
+    private int errorColour;
     private float dp;
+    private float textScale;
+    /** The tall panel on the right rather than a wide one at the bottom or top. */
+    private boolean side;
+    private String name;
+    /** What the panel was drawn with (look()). */
+    private String look;
+    /** Width of the YOU / name labels in front of turns, so their text lines up. */
+    private int labelWidth;
+    private GradientDrawable cardBackground;
+    private Orb orb;
     private LinearLayout conversation;
+    private LinearLayout requestRow;
+    private TextView requestText;
+    private View divider;
     private TextView transcript;
-    private View levelTrack;
-    private View level;
     private TextView hint;
     private LinearLayout steps;
+    /** The step running now: the last row in steps, and its label. Null between runs. */
+    private LinearLayout liveRow;
+    private TextView liveStep;
     private LinearLayout confirmRow;
     private TextView noButton;
     private LinearLayout fieldPill;
@@ -80,7 +108,6 @@ public class AssistantActivity extends Activity {
     private TextView speakButton;
     private TextView stopButton;
 
-    private SpeechRecognizer recognizer;
     private boolean motion;
     private boolean listening;
     private boolean working;
@@ -88,6 +115,9 @@ public class AssistantActivity extends Activity {
     /** Opened only to ask a confirm: close again once it's answered. */
     private boolean confirmOnly;
     private boolean listenAfterPermission;
+    private int voice = VOICE_IDLE;
+    /** The transcript shows the user's words, not "Speak now" or a prompt. */
+    private boolean heard;
     /** The request on screen, and the finished turns shown above it. */
     private String request;
     private List<String[]> earlier = new ArrayList<>();
@@ -97,7 +127,13 @@ public class AssistantActivity extends Activity {
         super.onCreate(state);
         current = this;
         dp = getResources().getDisplayMetrics().density;
-        theme = Theme.current(this);
+        theme = AgentPrefs.theme(this);
+        fill = AgentPrefs.panelColour(this, theme);
+        errorColour = AgentPrefs.errorText(theme, fill);
+        textScale = AgentPrefs.textScale(this);
+        side = AgentPrefs.SIDE.equals(AgentPrefs.panelPosition(this));
+        name = AgentPrefs.assistantName(this);
+        look = look(this);
         motion = !Prefs.reducedMotion(this);
         // Pan rather than resize: the TV keyboard covers the bottom, where the text field is.
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
@@ -106,7 +142,7 @@ public class AssistantActivity extends Activity {
         AgentLoop loop = AgentLoop.get(this);
         loop.setConfirmListener(onConfirmChanged);
         earlier = loop.recentTurns();
-        showTurns(null);
+        showTurns();
         showPrompt();
         idle(READY_HINT);
 
@@ -116,7 +152,9 @@ public class AssistantActivity extends Activity {
             showConfirm();
         } else if (wantsVoice(intent)) {
             speakButton.requestFocus();
-            startListening();
+            if (AgentPrefs.listenOnOpen(this)) {
+                startListening();
+            }
         } else {
             field.requestFocus();
         }
@@ -127,6 +165,10 @@ public class AssistantActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (!look.equals(look(this)) && !working && confirmRow.getVisibility() != View.VISIBLE) {
+            recreate(); // Settings changed the look since this was drawn; onCreate reads the intent
+            return;
+        }
         if (intent.getBooleanExtra(EXTRA_CONFIRM, false)) {
             showConfirm();
         } else if (wantsVoice(intent)) {
@@ -137,6 +179,14 @@ public class AssistantActivity extends Activity {
     private static boolean wantsVoice(Intent intent) {
         return intent.getBooleanExtra(EXTRA_VOICE, false) || Intent.ACTION_ASSIST.equals(intent.getAction())
                 || Intent.ACTION_VOICE_COMMAND.equals(intent.getAction());
+    }
+
+    /** Everything the panel is drawn from, so a panel kept alive notices a change in Settings. */
+    private static String look(Context c) {
+        return Prefs.themeId(c) + Prefs.accentOverride(c) + Prefs.cornerRadiusOverride(c)
+                + Prefs.translucentPanels(c) + Prefs.reducedMotion(c) + AgentPrefs.assistantName(c)
+                + AgentPrefs.panelPosition(c) + AgentPrefs.panelStyle(c) + AgentPrefs.textScale(c)
+                + AgentPrefs.accent(c) + AgentPrefs.showEarlierTurns(c) + AgentPrefs.model(c, AgentPrefs.provider(c));
     }
 
     @Override
@@ -159,6 +209,9 @@ public class AssistantActivity extends Activity {
         visible = false;
         if (listening) {
             cancelListening();
+            if (!heard) {
+                showPrompt();
+            }
             idle(READY_HINT);
         }
         super.onStop();
@@ -241,141 +294,96 @@ public class AssistantActivity extends Activity {
         confirmOnly = false;
         confirmRow.setVisibility(View.GONE);
         cancelListening();
-        SpeechRecognizer engine = recognizer();
-        if (engine == null) {
+        if (!voiceInput.available()) {
             idle("Voice input isn't available on this TV. Type your request instead");
             field.requestFocus();
             return;
         }
         earlier = loop.recentTurns();
         request = null;
-        showTurns(null);
-        clearSteps();
-        transcript.setTextColor(theme.text);
-        transcript.setText("");
-        listening = true;
         working = false;
-        hint.setText("Starting the microphone…");
-        level.setScaleX(0.04f);
-        levelTrack.setVisibility(View.VISIBLE);
-        speakLook(true);
-        stopButton.setText("Stop");
-        engine.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName()));
+        showTurns();
+        showRequest(false);
+        clearSteps();
+        listening = true;
+        voiceInput.start(AgentPrefs.speechLanguage(this)); // reports PREPARING at once
     }
 
-    /** Google's recognizer when it's installed, else the system default; null when there is none. */
-    private SpeechRecognizer recognizer() {
-        if (recognizer == null) {
-            try {
-                getPackageManager().getServiceInfo(GOOGLE_RECOGNIZER, 0);
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this, GOOGLE_RECOGNIZER);
-            } catch (PackageManager.NameNotFoundException e) {
-                if (SpeechRecognizer.isRecognitionAvailable(this)) {
-                    recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                }
-            }
-            if (recognizer != null) {
-                recognizer.setRecognitionListener(speech);
-            }
-        }
-        return recognizer;
-    }
-
-    /** Ends the session and drops the recognizer, so a late event from it can't reach the next one. */
+    /** Ends the session without callbacks, so a late event from it can't reach the next one. */
     private void cancelListening() {
         listening = false;
-        if (recognizer != null) {
-            recognizer.destroy();
-            recognizer = null;
-        }
+        voiceInput.cancel();
     }
 
-    private final RecognitionListener speech = new RecognitionListener() {
+    private final VoiceInput voiceInput = new VoiceInput(this, new VoiceInput.Listener() {
         @Override
-        public void onReadyForSpeech(Bundle params) {
+        public void onPreparing() {
             if (listening) {
-                hint.setText("Listening…");
+                voiceState(VOICE_PREPARING);
             }
         }
 
         @Override
-        public void onBeginningOfSpeech() {
+        public void onListening() {
+            if (listening) {
+                voiceState(VOICE_LISTENING);
+            }
         }
 
         @Override
-        public void onRmsChanged(float rmsdB) {
+        public void onHearing() {
+            if (listening && voice != VOICE_HEARING) {
+                voiceState(VOICE_HEARING);
+            }
+        }
+
+        @Override
+        public void onLevel(float level) {
             if (listening) {
-                float loudness = Math.max(0.04f, Math.min(1f, (rmsdB + 2f) / 12f)); // about -2 to 10 dB
-                if (motion) {
-                    level.animate().scaleX(loudness).setDuration(90).start();
-                } else {
-                    level.setScaleX(loudness);
+                voiceLevel(level);
+            }
+        }
+
+        @Override
+        public void onPartial(String text) {
+            if (listening) {
+                if (voice != VOICE_HEARING) {
+                    voiceState(VOICE_HEARING); // words before the start of speech
                 }
+                heard = true;
+                setTranscript(text, theme.text, 26);
             }
-        }
-
-        @Override
-        public void onBufferReceived(byte[] buffer) {
         }
 
         @Override
         public void onEndOfSpeech() {
             if (listening) {
-                hint.setText("Got it");
-                levelTrack.setVisibility(View.GONE);
+                voiceState(VOICE_IDLE);
             }
+        }
+
+        @Override
+        public void onFinal(String text) {
+            if (!listening) {
+                return;
+            }
+            listening = false;
+            setTranscript(text, theme.text, 26);
+            submit(text);
         }
 
         @Override
         public void onError(int error) {
             if (!listening) {
-                return; // a cancel's late error
+                return;
             }
             listening = false;
-            if (transcript.getText().length() == 0) {
+            if (!heard) {
                 showPrompt();
             }
             idle(speechError(error));
         }
-
-        @Override
-        public void onResults(Bundle results) {
-            if (!listening) {
-                return;
-            }
-            listening = false;
-            String said = firstResult(results);
-            if (said.isEmpty()) {
-                showPrompt();
-                idle("I didn't catch that. Press OK on Speak to try again");
-            } else {
-                transcript.setText(said);
-                submit(said);
-            }
-        }
-
-        @Override
-        public void onPartialResults(Bundle partialResults) {
-            String said = firstResult(partialResults);
-            if (listening && !said.isEmpty()) {
-                transcript.setText(said);
-            }
-        }
-
-        @Override
-        public void onEvent(int eventType, Bundle params) {
-        }
-    };
-
-    private static String firstResult(Bundle results) {
-        List<String> texts = results == null ? null
-                : results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        return texts == null || texts.isEmpty() || texts.get(0) == null ? "" : texts.get(0).trim();
-    }
+    });
 
     private static String speechError(int error) {
         switch (error) {
@@ -394,6 +402,101 @@ public class AssistantActivity extends Activity {
         }
     }
 
+    /**
+     * Every voice change on the panel goes through here: the orb, the card's ring, Speak and the
+     * words. PREPARING: mic opening, not ready, say nothing yet. LISTENING: speak now. HEARING:
+     * speech detected. IDLE: the microphone is closed, or closing with the last words on their way.
+     */
+    private void voiceState(int state) {
+        int was = voice;
+        voice = state;
+        boolean live = state == VOICE_LISTENING || state == VOICE_HEARING;
+        // After speech ends the result is still coming: the orb spins until it arrives.
+        orb.setMode(state != VOICE_IDLE ? state : listening || working ? ORB_WORKING : VOICE_IDLE);
+        cardBackground.setStroke(px(live ? 2 : 1), live ? theme.accent : theme.outline);
+        speakLook(state);
+        if (state != VOICE_IDLE) {
+            stopButton.setText("Stop");
+        }
+        switch (state) {
+            case VOICE_PREPARING:
+                heard = false;
+                setTranscript("Getting ready…", theme.textSecondary, 26);
+                hint.setText(AgentPrefs.listenChime(this) ? "Opening the microphone. Speak after the chime"
+                        : "Opening the microphone. Speak when it says Speak now");
+                break;
+            case VOICE_LISTENING:
+                if (!heard) {
+                    setTranscript("Speak now", theme.accentText, 26);
+                }
+                hint.setText(PROMPT);
+                if (was != VOICE_LISTENING && was != VOICE_HEARING && AgentPrefs.listenChime(this)) {
+                    chime();
+                }
+                break;
+            case VOICE_HEARING:
+                if (!heard) {
+                    setTranscript("…", theme.text, 26);
+                }
+                hint.setText("Listening. Pause when you're done");
+                break;
+            default:
+                if (listening && was == VOICE_HEARING) {
+                    hint.setText("Got it");
+                }
+        }
+    }
+
+    /** 0..1 loudness while LISTENING or HEARING. */
+    private void voiceLevel(float level01) {
+        if (voice == VOICE_LISTENING || voice == VOICE_HEARING) {
+            orb.setLevel(level01);
+        }
+    }
+
+    /** Two soft notes on the media stream, made here so TV Home ships no sound file. */
+    private static void chime() {
+        try {
+            AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(CHIME_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .setBufferSizeInBytes(CHIME.length * 2)
+                    .build();
+            track.write(CHIME, 0, CHIME.length);
+            track.play();
+            new Handler(Looper.getMainLooper()).postDelayed(track::release, 600);
+        } catch (RuntimeException e) {
+            // No audio output: "Speak now" and the orb still say it.
+        }
+    }
+
+    /** A5 then E6, each with a 5 ms attack and a bell-like decay, at about a fifth of full scale. */
+    private static short[] chimeSamples() {
+        short[] samples = new short[CHIME_RATE * 260 / 1000];
+        double[][] notes = {{0, 880}, {0.07, 1318.5}};
+        for (int i = 0; i < samples.length; i++) {
+            double t = i / (double) CHIME_RATE;
+            double value = 0;
+            for (double[] note : notes) {
+                double age = t - note[0];
+                if (age >= 0) {
+                    value += Math.sin(2 * Math.PI * note[1] * age) * Math.min(1, age / 0.005) * Math.exp(-age * 16);
+                }
+            }
+            double tail = Math.min(1, (samples.length - i) / (CHIME_RATE * 0.02)); // no click at the end
+            samples[i] = (short) Math.round(value * tail * 0.16 * Short.MAX_VALUE);
+        }
+        return samples;
+    }
+
     // --- Requests --------------------------------------------------------------------------------
 
     private void submit(String text) {
@@ -402,6 +505,7 @@ public class AssistantActivity extends Activity {
             return;
         }
         cancelListening();
+        voiceState(VOICE_IDLE);
         hideKeyboard();
         field.setText("");
         AgentLoop loop = AgentLoop.get(this);
@@ -409,26 +513,26 @@ public class AssistantActivity extends Activity {
         request = said;
         if (AgentService.instance() != null) {
             finish(); // before run(): progress then goes to the overlay, not this closing panel
-            loop.run(said, new Relay(getApplicationContext()));
+            loop.run(said, new Relay(getApplicationContext(), said));
             return;
         }
         working = true;
-        showTurns(null);
-        transcript.setTextColor(theme.text);
-        transcript.setText(quoted(said));
+        showTurns();
+        showRequest(false);
+        setTranscript(quoted(said), theme.text, 26);
         clearSteps();
-        hint.setText("Thinking");
-        levelTrack.setVisibility(View.GONE);
-        speakLook(false);
+        status("Thinking");
+        orb.setMode(ORB_WORKING);
+        hint.setText("Working on it. Stop cancels");
         stopButton.setText("Stop");
-        loop.run(said, new Relay(getApplicationContext()));
+        loop.run(said, new Relay(getApplicationContext(), said));
     }
 
     /** Stop while listening or working; Close when idle. */
     private void stopOrClose() {
         if (listening) {
             cancelListening();
-            if (transcript.getText().length() == 0) {
+            if (!heard) {
                 showPrompt();
             }
             idle(READY_HINT);
@@ -440,60 +544,97 @@ public class AssistantActivity extends Activity {
         }
     }
 
+    /** The reply under the request, set apart by a hairline; an error in the theme's red. */
     private void done(String text, boolean error) {
-        showTurns(request);
-        transcript.setTextColor(error ? theme.live : theme.text);
-        transcript.setText(text);
-        idle("Press OK on Speak to follow up, or BACK to close");
+        working = false;
+        clearSteps();
+        showTurns();
+        showRequest(request != null);
+        setTranscript(text, error ? errorColour : theme.text, 22);
+        idle(error ? "Press OK on Speak to try again, or BACK to close"
+                : "Press OK on Speak to follow up, or BACK to close");
+        if (error) {
+            orb.setMode(ORB_ERROR);
+        }
     }
 
     private void idle(String hintText) {
         listening = false;
         working = false;
+        voiceState(VOICE_IDLE);
         hint.setText(hintText);
-        levelTrack.setVisibility(View.GONE);
-        speakLook(false);
         stopButton.setText("Close");
+        if (liveRow != null) {
+            steps.removeView(liveRow);
+            liveRow = null;
+            liveStep = null;
+            steps.setVisibility(steps.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void showPrompt() {
-        transcript.setTextColor(theme.textSecondary);
-        transcript.setText(PROMPT);
+        heard = false;
+        setTranscript(PROMPT, theme.textSecondary, 26);
     }
 
-    /** The finished turns from the last three minutes, then now ("You: ...") when it's done. */
-    private void showTurns(String now) {
-        List<String> lines = new ArrayList<>();
-        for (String[] turn : earlier) {
-            lines.add("You: " + turn[0]);
-            lines.add(turn[1]);
-        }
-        if (now != null) {
-            lines.add("You: " + now);
-        }
+    private void setTranscript(String value, int colour, int sp) {
+        transcript.setText(value);
+        transcript.setTextColor(colour);
+        transcript.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * textScale);
+    }
+
+    /** The finished turns from the last three minutes, when they're on; not while a run works. */
+    private void showTurns() {
         conversation.removeAllViews();
-        for (int i = Math.max(0, lines.size() - MAX_TURN_LINES); i < lines.size(); i++) {
-            String line = lines.get(i);
-            boolean mine = line.startsWith("You: ");
-            conversation.addView(text(line, 15, mine ? theme.textSecondary
-                    : (theme.text & 0xFFFFFF) | 0xD9000000, Typeface.DEFAULT));
+        int turns = side ? 2 : textScale > 1f ? 1 : 2;
+        if (AgentPrefs.showEarlierTurns(this) && !working) {
+            for (int i = Math.max(0, earlier.size() - turns); i < earlier.size(); i++) {
+                String[] turn = earlier.get(i);
+                conversation.addView(turnLine("You", turn[0], theme.textSecondary, theme.textSecondary, 14));
+                conversation.addView(turnLine(name, turn[1], theme.accentText, theme.text, 14),
+                        margins(MATCH, WRAP, 2));
+            }
         }
-        conversation.setVisibility(lines.isEmpty() ? View.GONE : View.VISIBLE);
+        conversation.setVisibility(conversation.getChildCount() > 0 ? View.VISIBLE : View.GONE);
     }
 
-    private void addStep(String text) {
-        for (int i = 0; i < steps.getChildCount(); i++) {
-            ((TextView) steps.getChildAt(i)).setTextColor(theme.textSecondary);
+    /** YOU and the request above the hairline that sets the reply apart. */
+    private void showRequest(boolean on) {
+        requestText.setText(on ? quoted(request) : "");
+        requestRow.setVisibility(on ? View.VISIBLE : View.GONE);
+        divider.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+
+    /** What runs now, on an accent-tinted chip under the finished steps. */
+    private void status(String text) {
+        if (liveRow == null) {
+            liveRow = stepRow("●", theme.accentText, text, true);
+            liveStep = (TextView) liveRow.getChildAt(1);
+            steps.addView(liveRow, stepParams());
+        } else {
+            liveStep.setText(text);
         }
-        if (steps.getChildCount() >= MAX_STEP_LINES) {
+        steps.setVisibility(View.VISIBLE);
+    }
+
+    private void addStep(String text, boolean failed) {
+        int finished = steps.getChildCount() - (liveRow != null ? 1 : 0);
+        if (finished >= (side ? 4 : 3)) {
             steps.removeViewAt(0);
+            finished--;
         }
-        steps.addView(text("✓  " + text, 14, theme.text, Typeface.DEFAULT));
+        steps.addView(stepRow(failed ? "!" : "✓", failed ? errorColour : theme.accentText, text, false),
+                finished, stepParams());
+        if (liveStep != null) {
+            liveStep.setText("Thinking"); // until the next step says what it does
+        }
         steps.setVisibility(View.VISIBLE);
     }
 
     private void clearSteps() {
         steps.removeAllViews();
+        liveRow = null;
+        liveStep = null;
         steps.setVisibility(View.GONE);
     }
 
@@ -508,9 +649,10 @@ public class AssistantActivity extends Activity {
             return;
         }
         cancelListening();
+        voiceState(VOICE_IDLE);
         hideKeyboard();
-        transcript.setTextColor(theme.text);
-        transcript.setText(question);
+        showRequest(false);
+        setTranscript(question, theme.text, 22);
         hint.setText("Answer within 30 seconds, or it's cancelled");
         confirmRow.setVisibility(View.VISIBLE);
         noButton.requestFocus(); // the safe answer
@@ -534,7 +676,7 @@ public class AssistantActivity extends Activity {
             finish();
             return;
         }
-        transcript.setText(request == null ? "" : quoted(request));
+        setTranscript(request == null ? "" : quoted(request), theme.text, 26);
         speakButton.requestFocus();
     }
 
@@ -560,64 +702,94 @@ public class AssistantActivity extends Activity {
 
     private View build() {
         FrameLayout root = new FrameLayout(this);
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        boolean top = AgentPrefs.TOP.equals(AgentPrefs.panelPosition(this));
+        TextView probe = caps("", theme.text);
+        labelWidth = Math.min(px(120), Math.round(Math.max(probe.getPaint().measureText("YOU"),
+                probe.getPaint().measureText(name.toUpperCase(Locale.ROOT)))) + px(12));
 
-        // Darkens the bottom of the picture so the card reads over bright video.
+        // Darkens the picture on the card's side so it reads over bright video.
         View scrim = new View(this);
-        GradientDrawable fade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        GradientDrawable fade = new GradientDrawable(side ? GradientDrawable.Orientation.LEFT_RIGHT
+                : top ? GradientDrawable.Orientation.BOTTOM_TOP : GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x00000000, (theme.backgroundBottom & 0xFFFFFF) | 0xB3000000});
         fade.setDither(true); // TVs band
         scrim.setBackground(fade);
-        root.addView(scrim, new FrameLayout.LayoutParams(MATCH,
-                getResources().getDisplayMetrics().heightPixels * 3 / 5, Gravity.BOTTOM));
+        root.addView(scrim, side ? new FrameLayout.LayoutParams(metrics.widthPixels * 3 / 5, MATCH, Gravity.END)
+                : new FrameLayout.LayoutParams(MATCH, metrics.heightPixels * 3 / 5, top ? Gravity.TOP : Gravity.BOTTOM));
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(px(28), px(18), px(28), px(20));
-        GradientDrawable card = rounded(theme.panel, Math.min(theme.cornerRadiusDp, 24));
-        card.setStroke(px(1), theme.outline);
-        panel.setBackground(card);
-        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM);
-        panelParams.setMargins(px(48), 0, px(48), px(24)); // TV safe area
+        panel.setPadding(px(side ? 24 : 28), px(20), px(side ? 24 : 28), px(20));
+        cardBackground = rounded(fill, Math.min(theme.cornerRadiusDp, 24));
+        cardBackground.setStroke(px(1), theme.outline);
+        panel.setBackground(cardBackground);
+        FrameLayout.LayoutParams panelParams = side
+                ? new FrameLayout.LayoutParams(Math.round(metrics.widthPixels * 0.4f), MATCH, Gravity.END)
+                : new FrameLayout.LayoutParams(MATCH, WRAP, top ? Gravity.TOP : Gravity.BOTTOM);
+        panelParams.setMargins(px(48), px(27), px(48), px(27)); // TV safe area
         root.addView(panel, panelParams);
 
+        // The orb leads the text in a wide panel, and heads it beside the name in the side panel.
+        orb = new Orb(this, theme, motion);
+        TextView kicker = caps(name, theme.accentText);
+        TextView model = text(AgentPrefs.model(this, AgentPrefs.provider(this)), 12, theme.textSecondary,
+                Typeface.DEFAULT);
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(caps("Assistant", theme.accentText), new LinearLayout.LayoutParams(0, WRAP, 1));
-        TextView model = text(AgentPrefs.model(this, AgentPrefs.provider(this)), 14, theme.textSecondary,
-                Typeface.DEFAULT);
-        model.setMaxWidth(px(360));
-        header.addView(model);
-        panel.addView(header);
+        if (side) {
+            header.addView(orb, new LinearLayout.LayoutParams(px(64), px(64)));
+            LinearLayout titles = new LinearLayout(this);
+            titles.setOrientation(LinearLayout.VERTICAL);
+            titles.addView(kicker);
+            titles.addView(model);
+            LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
+            titleParams.leftMargin = px(10);
+            header.addView(titles, titleParams);
+            column.addView(header);
+            panel.addView(column, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        } else {
+            header.addView(kicker, new LinearLayout.LayoutParams(0, WRAP, 1));
+            model.setMaxWidth(px(360));
+            header.addView(model);
+            column.addView(header);
+            LinearLayout body = new LinearLayout(this);
+            LinearLayout.LayoutParams orbParams = new LinearLayout.LayoutParams(px(72), px(72));
+            orbParams.rightMargin = px(16);
+            body.addView(orb, orbParams);
+            body.addView(column, new LinearLayout.LayoutParams(0, WRAP, 1));
+            panel.addView(body, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
 
         conversation = new LinearLayout(this);
         conversation.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(conversation, margins(MATCH, WRAP, 8));
+        column.addView(conversation, margins(MATCH, WRAP, 8));
+
+        requestRow = turnLine("You", "", theme.textSecondary, theme.textSecondary, 15);
+        requestText = (TextView) requestRow.getChildAt(1);
+        column.addView(requestRow, margins(MATCH, WRAP, 8));
+        divider = new View(this);
+        divider.setBackgroundColor(theme.outline);
+        column.addView(divider, margins(MATCH, Math.max(1, px(1)), 10));
+        requestRow.setVisibility(View.GONE);
+        divider.setVisibility(View.GONE);
 
         transcript = text("", 26, theme.text, MEDIUM);
         transcript.setSingleLine(false);
-        transcript.setMaxLines(3);
+        transcript.setMaxLines(side ? 5 : 3);
         transcript.setLineSpacing(px(2), 1f);
-        panel.addView(transcript, margins(MATCH, WRAP, 6));
+        column.addView(transcript, margins(MATCH, WRAP, 8));
 
-        LinearLayout status = new LinearLayout(this);
-        status.setGravity(Gravity.CENTER_VERTICAL);
-        FrameLayout track = new FrameLayout(this);
-        track.setBackground(rounded(theme.mutedFill, 3));
-        level = new View(this);
-        level.setBackground(rounded(theme.accent, 3));
-        level.setPivotX(0);
-        track.addView(level, new FrameLayout.LayoutParams(MATCH, MATCH));
-        levelTrack = track;
-        LinearLayout.LayoutParams trackParams = new LinearLayout.LayoutParams(px(48), px(6));
-        trackParams.rightMargin = px(12);
-        status.addView(levelTrack, trackParams);
         hint = text("", 14, theme.textSecondary, Typeface.DEFAULT);
-        status.addView(hint, new LinearLayout.LayoutParams(0, WRAP, 1));
-        panel.addView(status, margins(MATCH, WRAP, 6));
+        hint.setSingleLine(false);
+        hint.setMaxLines(2);
+        column.addView(hint, margins(MATCH, WRAP, 6));
 
         steps = new LinearLayout(this);
         steps.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(steps, margins(MATCH, WRAP, 8));
+        column.addView(steps, margins(MATCH, WRAP, 10));
 
         confirmRow = new LinearLayout(this);
         confirmRow.addView(button("Yes", () -> answer(true)), new LinearLayout.LayoutParams(WRAP, px(CONTROL_DP)));
@@ -626,28 +798,69 @@ public class AssistantActivity extends Activity {
         noParams.leftMargin = px(12);
         confirmRow.addView(noButton, noParams);
         confirmRow.setVisibility(View.GONE);
-        panel.addView(confirmRow, margins(MATCH, WRAP, 14));
+        column.addView(confirmRow, margins(MATCH, WRAP, 14));
 
-        LinearLayout input = new LinearLayout(this);
-        input.setGravity(Gravity.CENTER_VERTICAL);
-        input.addView(fieldPill(), new LinearLayout.LayoutParams(0, px(CONTROL_DP), 1));
+        fieldPill();
         speakButton = button("Speak", () -> {
-            if (listening && recognizer != null) {
-                recognizer.stopListening(); // done talking: results follow
+            if (listening) {
+                voiceInput.stop(); // done talking: results follow
             } else {
                 startListening();
             }
         });
         speakButton.setMinWidth(px(128));
-        LinearLayout.LayoutParams speakParams = new LinearLayout.LayoutParams(WRAP, px(CONTROL_DP));
-        speakParams.leftMargin = px(12);
-        input.addView(speakButton, speakParams);
         stopButton = button("Close", this::stopOrClose);
-        LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(WRAP, px(CONTROL_DP));
-        stopParams.leftMargin = px(12);
-        input.addView(stopButton, stopParams);
-        panel.addView(input, margins(MATCH, WRAP, 16));
+        LinearLayout input = new LinearLayout(this);
+        input.setGravity(Gravity.CENTER_VERTICAL);
+        if (side) {
+            // Too narrow for all three in a row: the field gets its own.
+            panel.addView(fieldPill, margins(MATCH, px(CONTROL_DP), 16));
+            input.addView(speakButton, new LinearLayout.LayoutParams(0, px(CONTROL_DP), 1));
+            LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(0, px(CONTROL_DP), 1);
+            stopParams.leftMargin = px(12);
+            input.addView(stopButton, stopParams);
+            panel.addView(input, margins(MATCH, WRAP, 12));
+        } else {
+            input.addView(fieldPill, new LinearLayout.LayoutParams(0, px(CONTROL_DP), 1));
+            LinearLayout.LayoutParams speakParams = new LinearLayout.LayoutParams(WRAP, px(CONTROL_DP));
+            speakParams.leftMargin = px(12);
+            input.addView(speakButton, speakParams);
+            LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(WRAP, px(CONTROL_DP));
+            stopParams.leftMargin = px(12);
+            input.addView(stopButton, stopParams);
+            panel.addView(input, margins(MATCH, WRAP, 16));
+        }
         return root;
+    }
+
+    /** A caps label (YOU, or the assistant's name) and one line of text after it. */
+    private LinearLayout turnLine(String who, String what, int whoColour, int whatColour, int sp) {
+        LinearLayout line = new LinearLayout(this);
+        TextView label = caps(who, whoColour);
+        label.setWidth(labelWidth);
+        line.addView(label, new LinearLayout.LayoutParams(WRAP, WRAP));
+        line.addView(text(what, sp, whatColour, Typeface.DEFAULT), new LinearLayout.LayoutParams(0, WRAP, 1));
+        return line;
+    }
+
+    /** A compact step: a status glyph and a line; the running one sits on an accent-tinted chip. */
+    private LinearLayout stepRow(String glyph, int glyphColour, String label, boolean now) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(8), px(4), px(12), px(4));
+        if (now) {
+            row.setBackground(rounded(theme.tint(fill, theme.accent, 0.16f), Math.min(theme.cornerRadiusDp, 10)));
+        }
+        TextView mark = text(glyph, 14, glyphColour, MEDIUM);
+        mark.setGravity(Gravity.CENTER);
+        row.addView(mark, new LinearLayout.LayoutParams(px(22), WRAP));
+        row.addView(text(label, now ? 15 : 14, now ? theme.text : theme.textSecondary,
+                now ? MEDIUM : Typeface.DEFAULT), new LinearLayout.LayoutParams(WRAP, WRAP));
+        return row;
+    }
+
+    private LinearLayout.LayoutParams stepParams() {
+        return margins(WRAP, WRAP, 4);
     }
 
     /** A pill like the channel search field; OK opens the TV keyboard, its Go key sends. */
@@ -661,7 +874,7 @@ public class AssistantActivity extends Activity {
         field.setBackground(null);
         field.setPadding(0, 0, 0, 0);
         field.setSingleLine(true);
-        field.setTextSize(18);
+        field.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18 * textScale);
         field.setTextColor(theme.text);
         field.setHint("Type a request");
         field.setHintTextColor(theme.textSecondary);
@@ -716,11 +929,12 @@ public class AssistantActivity extends Activity {
         return button;
     }
 
-    /** Speak turns accent while the microphone is open. */
-    private void speakLook(boolean on) {
-        speakButton.setText(on ? "Listening" : "Speak");
-        speakButton.setTextColor(on ? theme.onAccent : theme.text);
-        if (on) {
+    /** Speak turns accent and says Done while the microphone is open, and waits quietly while it opens. */
+    private void speakLook(int state) {
+        boolean live = state == VOICE_LISTENING || state == VOICE_HEARING;
+        speakButton.setText(state == VOICE_PREPARING ? "Starting" : live ? "Done" : "Speak");
+        speakButton.setTextColor(live ? theme.onAccent : state == VOICE_PREPARING ? theme.textSecondary : theme.text);
+        if (live) {
             int radius = Math.min(theme.cornerRadiusDp, BUTTON_RADIUS_DP);
             GradientDrawable focused = rounded(theme.accent, radius);
             focused.setStroke(px(2), theme.onAccent); // an accent ring wouldn't show on the accent fill
@@ -754,10 +968,11 @@ public class AssistantActivity extends Activity {
         return states;
     }
 
+    /** Text at sp times the Personalise text size. */
     private TextView text(String value, int sp, int colour, Typeface typeface) {
         TextView view = new TextView(this);
         view.setText(value);
-        view.setTextSize(sp);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * textScale);
         view.setTextColor(colour);
         view.setTypeface(typeface);
         view.setSingleLine(true);
@@ -794,31 +1009,209 @@ public class AssistantActivity extends Activity {
         return Math.round(dps * dp);
     }
 
+    /**
+     * The panel's status glyph, drawn rather than shipped as images: a microphone when idle; dimmed
+     * and slowly breathing while the microphone opens; an accent orb whose bars and halo follow the
+     * voice while listening; a spinner while working; an alert in the theme's red on errors. With
+     * reduced motion nothing moves: listening shows the microphone over a plain level bar.
+     */
+    private static final class Orb extends View {
+
+        private static final float[] PROFILE = {0.55f, 0.8f, 1f, 0.8f, 0.55f};
+
+        private final Theme theme;
+        private final boolean motion;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF box = new RectF();
+        private int mode = VOICE_IDLE;
+        private float level;
+        /** level eased towards, so bars and halo glide between the recognizer's few updates a second. */
+        private float shown;
+
+        Orb(Context context, Theme theme, boolean motion) {
+            super(context);
+            this.theme = theme;
+            this.motion = motion;
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        void setMode(int mode) {
+            if (this.mode != mode) {
+                if (!live(this.mode) || !live(mode)) {
+                    level = 0; // LISTENING to HEARING keeps the bars where they are
+                    shown = 0;
+                }
+                this.mode = mode;
+                invalidate();
+            }
+        }
+
+        private static boolean live(int mode) {
+            return mode == VOICE_LISTENING || mode == VOICE_HEARING;
+        }
+
+        void setLevel(float level) {
+            this.level = level;
+            if (!motion) {
+                invalidate(); // with motion the frame loop picks it up
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float room = Math.min(cx, cy);
+            float r = room * 0.68f; // the rest is room for the halo
+            long now = SystemClock.uptimeMillis();
+            switch (mode) {
+                case VOICE_PREPARING: {
+                    float breath = motion ? 0.5f + 0.5f * (float) Math.sin(now * 2 * Math.PI / 1600) : 0.5f;
+                    disc(canvas, cx, cy, r, theme.mutedFill);
+                    mic(canvas, cx, cy, r * 0.9f, theme.textSecondary, 0.35f + 0.35f * breath);
+                    break;
+                }
+                case VOICE_LISTENING:
+                case VOICE_HEARING: {
+                    shown = motion ? shown + (level - shown) * 0.25f : level;
+                    float breath = motion ? 0.06f * (float) Math.sin(now * 2 * Math.PI / 1200) : 0f;
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor((theme.accent & 0xFFFFFF) | 0x38000000);
+                    canvas.drawCircle(cx, cy, r + (room - r) * (motion ? 0.35f + breath + 0.6f * shown : 0.6f), paint);
+                    disc(canvas, cx, cy, r, theme.accent);
+                    if (motion) {
+                        bars(canvas, cx, cy, r, now);
+                    } else {
+                        mic(canvas, cx, cy - r * 0.12f, r * 0.8f, theme.onAccent, 1f);
+                        levelBar(canvas, cx, cy + r * 0.58f, r);
+                    }
+                    break;
+                }
+                case ORB_WORKING: {
+                    disc(canvas, cx, cy, r, theme.accentSoft);
+                    float spin = r * 0.5f;
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(r * 0.1f);
+                    // accentText: raw accent can fall to 2.5:1 on accentSoft (Solarized).
+                    paint.setColor((theme.accentText & 0xFFFFFF) | 0x40000000);
+                    canvas.drawCircle(cx, cy, spin, paint);
+                    paint.setColor(theme.accentText);
+                    box.set(cx - spin, cy - spin, cx + spin, cy + spin);
+                    canvas.drawArc(box, motion ? (now % 1100) * 360f / 1100 : -90, 100, false, paint);
+                    break;
+                }
+                case ORB_ERROR: {
+                    disc(canvas, cx, cy, r, theme.live);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(theme.onLive);
+                    box.set(cx - 0.07f * r, cy - 0.45f * r, cx + 0.07f * r, cy + 0.12f * r);
+                    canvas.drawRoundRect(box, 0.07f * r, 0.07f * r, paint);
+                    canvas.drawCircle(cx, cy + 0.33f * r, 0.08f * r, paint);
+                    break;
+                }
+                default: {
+                    disc(canvas, cx, cy, r, theme.mutedFill);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(Math.max(1f, r / 24));
+                    paint.setColor(theme.outline);
+                    canvas.drawCircle(cx, cy, r, paint);
+                    mic(canvas, cx, cy, r * 0.9f, theme.text, 1f);
+                }
+            }
+            if (motion && mode != VOICE_IDLE && mode != ORB_ERROR) {
+                postInvalidateOnAnimation();
+            }
+        }
+
+        private void disc(Canvas canvas, float cx, float cy, float r, int colour) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(colour);
+            canvas.drawCircle(cx, cy, r, paint);
+        }
+
+        /** A microphone u tall: capsule, cradle, stem and foot. */
+        private void mic(Canvas canvas, float cx, float cy, float u, int colour, float alpha) {
+            paint.setColor(colour);
+            paint.setAlpha(Math.round(255 * alpha));
+            paint.setStyle(Paint.Style.FILL);
+            box.set(cx - 0.17f * u, cy - 0.5f * u, cx + 0.17f * u, cy + 0.1f * u);
+            canvas.drawRoundRect(box, 0.17f * u, 0.17f * u, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(0.08f * u);
+            box.set(cx - 0.32f * u, cy - 0.3f * u, cx + 0.32f * u, cy + 0.3f * u);
+            canvas.drawArc(box, 0, 180, false, paint);
+            canvas.drawLine(cx, cy + 0.3f * u, cx, cy + 0.46f * u, paint);
+            canvas.drawLine(cx - 0.15f * u, cy + 0.46f * u, cx + 0.15f * u, cy + 0.46f * u, paint);
+        }
+
+        /** Five bars that rise with the voice, each wavering on its own phase. */
+        private void bars(Canvas canvas, float cx, float cy, float r, long now) {
+            float width = r * 0.16f;
+            float gap = r * 0.11f;
+            float left = cx - (5 * width + 4 * gap) / 2;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(theme.onAccent);
+            for (int i = 0; i < PROFILE.length; i++) {
+                float waver = 0.7f + 0.3f * (float) Math.sin(now / 140.0 + i * 1.7);
+                float height = r * (0.2f + 0.9f * shown * PROFILE[i] * waver);
+                float x = left + i * (width + gap);
+                box.set(x, cy - height / 2, x + width, cy + height / 2);
+                canvas.drawRoundRect(box, width / 2, width / 2, paint);
+            }
+        }
+
+        /** Reduced motion's meter: a track and a fill as long as the voice is loud. */
+        private void levelBar(Canvas canvas, float cx, float y, float r) {
+            float half = r * 0.42f;
+            float thick = r * 0.1f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor((theme.onAccent & 0xFFFFFF) | 0x59000000);
+            box.set(cx - half, y - thick / 2, cx + half, y + thick / 2);
+            canvas.drawRoundRect(box, thick / 2, thick / 2, paint);
+            paint.setColor(theme.onAccent);
+            box.right = cx - half + 2 * half * Math.max(0.06f, shown);
+            canvas.drawRoundRect(box, thick / 2, thick / 2, paint);
+        }
+    }
+
     /** Sends a run's progress to the open panel, else AgentService's overlay, else a toast. */
     static final class Relay implements AgentLoop.Listener {
 
         private final Context app;
+        /** Heads the status card; null when the caller didn't say. */
+        private final String request;
+        private boolean begun;
 
         Relay(Context app) {
+            this(app, null);
+        }
+
+        Relay(Context app, String request) {
             this.app = app;
+            this.request = request;
         }
 
         @Override
         public void onStatus(String text) {
             AssistantActivity panel = panel();
-            AgentOverlay overlay = overlay();
+            AgentOverlay overlay = panel == null ? card() : null;
             if (panel != null) {
-                panel.hint.setText(text);
+                panel.status(text);
             } else if (overlay != null) {
-                overlay.show("Assistant", text);
+                overlay.show(AgentPrefs.assistantName(app), text);
             }
         }
 
         @Override
         public void onStep(String toolName, String args, String result) {
+            String step = AgentLoop.describe(toolName, args);
+            boolean failed = result != null && result.startsWith("Error");
             AssistantActivity panel = panel();
+            AgentOverlay overlay = panel == null ? card() : null;
             if (panel != null) {
-                panel.addStep(AgentLoop.describe(toolName, args));
+                panel.addStep(step, failed);
+            } else if (overlay != null) {
+                overlay.step(step, failed);
             }
         }
 
@@ -837,14 +1230,27 @@ public class AssistantActivity extends Activity {
                 AgentLoop.get(app).speak(text);
             }
             AssistantActivity panel = panel();
-            AgentOverlay overlay = overlay();
+            AgentOverlay overlay = panel == null ? card() : null;
+            long hold = AgentPrefs.replyHoldSeconds(app) * 1000L;
             if (panel != null) {
                 panel.done(text, error);
+            } else if (overlay != null && error) {
+                overlay.error(text, hold);
             } else if (overlay != null) {
-                overlay.reply(text, Math.min(15000, 4000 + 60L * text.length()));
+                overlay.reply(text, hold);
             } else {
                 Toast.makeText(app, text, Toast.LENGTH_LONG).show();
             }
+        }
+
+        /** The status card, started for this run the first time it's used. */
+        private AgentOverlay card() {
+            AgentOverlay overlay = overlay();
+            if (overlay != null && !begun) {
+                overlay.begin(request);
+                begun = true;
+            }
+            return overlay;
         }
 
         private static AssistantActivity panel() {

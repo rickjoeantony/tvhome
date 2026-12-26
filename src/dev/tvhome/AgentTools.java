@@ -337,7 +337,7 @@ final class AgentTools {
         result.imageBase64 = jpeg(shot);
         result.imageMime = "image/jpeg";
         return text.append("\nScreenshot attached at 960x540: halve element bounds to place them in it."
-                + " The ASSISTANT card at the bottom right is your own status overlay.").toString();
+                + " The small card in a corner with your name on it is your own status overlay.").toString();
     }
 
     /** The screen from the accessibility service, else from local ADB; null when neither can. */

@@ -51,7 +51,8 @@ final class AgentLoop {
     /** Tool results from earlier steps are cut to this; the newest stay whole. */
     private static final int OLD_RESULT_CHARS = 1200;
 
-    private static final String PROMPT = "You are the assistant built into TV Home, the launcher on"
+    /** Follows "You are " and, when the user named the assistant, the name. */
+    private static final String PROMPT = "the assistant built into TV Home, the launcher on"
             + " this Airtel Xstream Android TV box (Android 14, 1920x1080, D-pad remote, no touch)."
             + " The user talks to you from across the room with the remote's voice button. You"
             + " control the TV through the tools.\n"
@@ -64,6 +65,8 @@ final class AgentLoop {
             + " tune_channel for them.\n"
             + "- Your reply is shown on the TV and read aloud: one or two short sentences, plain"
             + " text, no markdown or lists.\n"
+            + "- Reply in the language the user spoke or typed, even when it differs from the voice"
+            + " input language below.\n"
             + "- Ask for confirmation only before destructive actions (uninstalling, clearing data,"
             + " deleting files, factory reset). Otherwise just do it.\n"
             + "- If something fails, try another way once or twice, then say what went wrong.";
@@ -291,15 +294,41 @@ final class AgentLoop {
     // --- Prompt ----------------------------------------------------------------------------------
 
     private String systemPrompt() {
-        StringBuilder prompt = new StringBuilder(PROMPT);
+        String name = AgentPrefs.assistantName(app);
+        StringBuilder prompt = new StringBuilder("You are ");
+        if (!name.equals(AgentPrefs.DEFAULT_NAME)) {
+            prompt.append(name).append(", ");
+        }
+        prompt.append(PROMPT);
         prompt.append("\n\nNow: ")
                 .append(new SimpleDateFormat("EEEE d MMMM yyyy, HH:mm zzz", Locale.US).format(new Date()));
         prompt.append("\nForeground app: ").append(foreground());
+        String tag = AgentPrefs.speechLanguage(app);
+        prompt.append("\nVoice input language: ").append(tag.isEmpty()
+                ? "the TV's (" + Locale.getDefault().toLanguageTag() + ")"
+                : AgentPrefs.SPEECH_LANGUAGE_NAMES[indexOf(AgentPrefs.SPEECH_LANGUAGES, tag)] + " (" + tag + ")");
+        // The user may move and rename the card, which get_screen's own note can't know.
+        prompt.append("\nYour own status card on screen is headed ").append(name.toUpperCase(Locale.ROOT))
+                .append(", in the ").append(AgentPrefs.overlayCorner(app).replace('_', ' '))
+                .append(" corner. It is not part of the app.");
         String skillText = skill();
         if (!skillText.isEmpty()) {
             prompt.append("\n\n").append(skillText);
         }
+        String custom = AgentPrefs.customInstructions(app);
+        if (!custom.isEmpty()) {
+            prompt.append("\n\nUser's instructions:\n").append(custom);
+        }
         return prompt.toString();
+    }
+
+    private static int indexOf(String[] values, String value) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(value)) {
+                return i;
+            }
+        }
+        return 0;
     }
 
     private static String foreground() {
@@ -532,16 +561,37 @@ final class AgentLoop {
                 }
                 ttsReady = status == TextToSpeech.SUCCESS;
                 if (ttsReady && ttsPending != null) {
-                    tts.speak(ttsPending, TextToSpeech.QUEUE_FLUSH, null, "reply");
+                    say(ttsPending);
                 }
                 ttsPending = null;
             });
         }
         if (ttsReady) {
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply");
+            say(text);
         } else {
             ttsPending = text;
         }
+    }
+
+    /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
+    private void say(String text) {
+        tts.setSpeechRate(AgentPrefs.voiceSpeed(app));
+        tts.setPitch(AgentPrefs.voicePitch(app));
+        if (tts.setLanguage(voiceLocale(text)) < TextToSpeech.LANG_AVAILABLE) {
+            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+        }
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply");
+    }
+
+    /**
+     * The speech language, or the TV's when none is set. A reply with only Latin letters (to a typed
+     * English request, say) gets the TV's voice too, rather than a Tamil or Hindi one reading English.
+     */
+    private Locale voiceLocale(String text) {
+        String tag = AgentPrefs.speechLanguage(app);
+        boolean latinOnly = text.codePoints().noneMatch(cp -> Character.isLetter(cp)
+                && Character.UnicodeScript.of(cp) != Character.UnicodeScript.LATIN);
+        return tag.isEmpty() || latinOnly && !tag.startsWith("en") ? Locale.getDefault() : Locale.forLanguageTag(tag);
     }
 
     /** Before listening, so the microphone doesn't hear the last reply. */

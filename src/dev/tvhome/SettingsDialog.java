@@ -104,6 +104,21 @@ final class SettingsDialog {
     private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter"};
     private static final int[] MAX_STEPS = {10, 15, 25, 40};
     private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
+    private static final float[] VOICE_SPEEDS = {0.8f, 1f, 1.2f, 1.4f};
+    private static final String[] VOICE_SPEED_NAMES = {"0.8×", "Normal", "1.2×", "1.4×"};
+    private static final float[] VOICE_PITCHES = {0.8f, 1f, 1.2f};
+    private static final String[] VOICE_PITCH_NAMES = {"Lower", "Normal", "Higher"};
+    private static final String[] PANEL_POSITIONS = {AgentPrefs.BOTTOM, AgentPrefs.TOP, AgentPrefs.SIDE};
+    private static final String[] PANEL_POSITION_NAMES = {"Bottom", "Top", "Right side"};
+    private static final String[] PANEL_STYLES = {AgentPrefs.FOLLOW, AgentPrefs.SOLID, AgentPrefs.TRANSLUCENT};
+    private static final String[] PANEL_STYLE_NAMES = {"Follow TV Home", "Solid", "Translucent"};
+    private static final float[] TEXT_SCALES = {1f, 1.15f, 1.3f};
+    private static final String[] TEXT_SCALE_NAMES = {"Normal", "Large", "Extra large"};
+    private static final String[] CORNERS = {AgentPrefs.BOTTOM_RIGHT, AgentPrefs.BOTTOM_LEFT, AgentPrefs.TOP_RIGHT,
+            AgentPrefs.TOP_LEFT};
+    private static final String[] CORNER_NAMES = {"Bottom right", "Bottom left", "Top right", "Top left"};
+    private static final int[] HOLD_SECONDS = {4, 8, 15, 30};
+    private static final String[] HOLD_NAMES = {"4 s", "8 s", "15 s", "30 s"};
     /** Model rows drawn at most: OpenRouter lists over 300 models, and each row is a few views. */
     private static final int MAX_MODELS = 300;
 
@@ -568,6 +583,10 @@ final class SettingsDialog {
         boolean defaultUrl = url.equals(AgentPrefs.defaultBaseUrl(provider));
         String key = AgentPrefs.apiKey(activity, provider);
 
+        groupLabel(rows, "Personalise");
+        link(rows, "Personalise", "Name, language, voice, panel and status card", AgentPrefs.assistantName(activity),
+                this::showPersonalise);
+
         groupLabel(rows, "Model provider");
         choiceRow(rows, "Provider", PROVIDER_NAMES, indexOf(PROVIDERS, provider), i -> {
             AgentPrefs.setProvider(activity, PROVIDERS[i]);
@@ -601,8 +620,6 @@ final class SettingsDialog {
         rows.addView(result);
 
         groupLabel(rows, "Behaviour");
-        quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",
-                AgentPrefs.speakReplies(activity), on -> AgentPrefs.setSpeakReplies(activity, on));
         quietToggle(rows, "Send screenshots to the model", "Vision models see the screen; off keeps pictures on the TV",
                 AgentPrefs.sendScreenshots(activity), on -> AgentPrefs.setSendScreenshots(activity, on));
         quietToggle(rows, "Allow shell commands", "Lets the assistant run adb shell commands on this TV",
@@ -621,6 +638,125 @@ final class SettingsDialog {
             showPermissions();
         });
         focus(rows, null);
+    }
+
+    /** The assistant's name, voice and look; each change is saved and the page redrawn. */
+    private void showPersonalise() {
+        LinearLayout rows = page("Personalise", this::showPersonalise, this::showAssistant);
+        groupLabel(rows, "Identity");
+        link(rows, "Name", "Shown on the panel and the status card; the model answers to it",
+                AgentPrefs.assistantName(activity), this::showAssistantName);
+        String instructions = AgentPrefs.customInstructions(activity);
+        link(rows, "Custom instructions", instructions.isEmpty() ? "None. Say how you like replies, favourite channels…"
+                : instructions.replace('\n', ' '), instructions.isEmpty() ? "" : "Set", this::showInstructions);
+
+        groupLabel(rows, "Listening");
+        choiceRow(rows, "Speech language", AgentPrefs.SPEECH_LANGUAGE_NAMES,
+                indexOf(AgentPrefs.SPEECH_LANGUAGES, AgentPrefs.speechLanguage(activity)), i -> {
+                    AgentPrefs.setSpeechLanguage(activity, AgentPrefs.SPEECH_LANGUAGES[i]);
+                    redraw.run();
+                });
+        quietToggle(rows, "Listen when the panel opens", "The voice button starts listening at once; off, it opens on Speak",
+                AgentPrefs.listenOnOpen(activity), on -> AgentPrefs.setListenOnOpen(activity, on));
+        quietToggle(rows, "Chime when listening starts", "A soft tone the moment you can speak",
+                AgentPrefs.listenChime(activity), on -> AgentPrefs.setListenChime(activity, on));
+
+        groupLabel(rows, "Reply voice");
+        quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",
+                AgentPrefs.speakReplies(activity), on -> AgentPrefs.setSpeakReplies(activity, on));
+        choiceRow(rows, "Speed", VOICE_SPEED_NAMES, nearest(VOICE_SPEEDS, AgentPrefs.voiceSpeed(activity)), i -> {
+            AgentPrefs.setVoiceSpeed(activity, VOICE_SPEEDS[i]);
+            redraw.run();
+        });
+        choiceRow(rows, "Pitch", VOICE_PITCH_NAMES, nearest(VOICE_PITCHES, AgentPrefs.voicePitch(activity)), i -> {
+            AgentPrefs.setVoicePitch(activity, VOICE_PITCHES[i]);
+            redraw.run();
+        });
+        row(rows, null, "Hear a sample", "Speaks one line with this speed and pitch", null, () ->
+                AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
+                        + ". This is how my replies will sound."));
+
+        groupLabel(rows, "Panel");
+        choiceRow(rows, "Position", PANEL_POSITION_NAMES, indexOf(PANEL_POSITIONS, AgentPrefs.panelPosition(activity)),
+                i -> {
+                    AgentPrefs.setPanelPosition(activity, PANEL_POSITIONS[i]);
+                    redraw.run();
+                });
+        choiceRow(rows, "Style", PANEL_STYLE_NAMES, indexOf(PANEL_STYLES, AgentPrefs.panelStyle(activity)), i -> {
+            AgentPrefs.setPanelStyle(activity, PANEL_STYLES[i]);
+            redraw.run();
+        });
+        choiceRow(rows, "Text size", TEXT_SCALE_NAMES, nearest(TEXT_SCALES, AgentPrefs.textScale(activity)), i -> {
+            AgentPrefs.setTextScale(activity, TEXT_SCALES[i]);
+            redraw.run();
+        });
+        int accent = AgentPrefs.accent(activity);
+        row(rows, dot(AgentPrefs.theme(activity).accent, 12), "Accent colour", null,
+                valueWithChevron(accent == 0 ? "Theme accent" : accentName(accent)), this::showAssistantAccent);
+        quietToggle(rows, "Show earlier turns", "Recent requests and replies above the new one",
+                AgentPrefs.showEarlierTurns(activity), on -> AgentPrefs.setShowEarlierTurns(activity, on));
+        row(rows, null, "Preview the panel", "Opens it over this page without listening. BACK returns here",
+                valueWithChevron(""), () -> start(new Intent(activity, AssistantActivity.class)));
+
+        groupLabel(rows, "Status card");
+        choiceRow(rows, "Corner", CORNER_NAMES, indexOf(CORNERS, AgentPrefs.overlayCorner(activity)), i -> {
+            AgentPrefs.setOverlayCorner(activity, CORNERS[i]);
+            redraw.run();
+        });
+        choiceRow(rows, "Keep replies on screen", HOLD_NAMES,
+                nearest(HOLD_SECONDS, AgentPrefs.replyHoldSeconds(activity)), i -> {
+                    AgentPrefs.setReplyHoldSeconds(activity, HOLD_SECONDS[i]);
+                    redraw.run();
+                });
+        quietToggle(rows, "Show step details", "List each key press and app it opens; off, it just says it's working",
+                AgentPrefs.overlaySteps(activity), on -> AgentPrefs.setOverlaySteps(activity, on));
+        focus(rows, null);
+    }
+
+    private void showAssistantName() {
+        textEntry("Assistant name", AgentPrefs.DEFAULT_NAME, AgentPrefs.assistantName(activity),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS,
+                text -> AgentPrefs.setAssistantName(activity, text), this::showAssistantName, this::showPersonalise)
+                .addView(line("Up to 24 letters. Empty means " + AgentPrefs.DEFAULT_NAME + ".", 14, theme.textSecondary));
+    }
+
+    private void showInstructions() {
+        LinearLayout rows = textEntry("Custom instructions", "For example: keep replies to one sentence",
+                AgentPrefs.customInstructions(activity), InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                text -> AgentPrefs.setCustomInstructions(activity, text), this::showInstructions, this::showPersonalise);
+        if (!AgentPrefs.customInstructions(activity).isEmpty()) {
+            row(rows, null, "Clear", "Remove the instructions", null, () -> {
+                AgentPrefs.setCustomInstructions(activity, "");
+                showPersonalise();
+            });
+        }
+        rows.addView(line("Sent to the model with every request, after TV Home's own rules. Favourite"
+                + " channels, how to address you, the reply language: anything you'd tell a helper.", 14,
+                theme.textSecondary));
+    }
+
+    /** Home's accent grid, saving the assistant's own colour; the first swatch follows the theme. */
+    private void showAssistantAccent() {
+        LinearLayout rows = page("Assistant accent", this::showAssistantAccent, this::showPersonalise);
+        int picked = AgentPrefs.accent(activity);
+        List<View> cells = new ArrayList<>();
+        View current = null;
+        for (int i = -1; i < ACCENTS.length; i++) {
+            int choice = i < 0 ? 0 : ACCENTS[i];
+            View cell = accentCell(i < 0 ? "Theme accent" : ACCENT_NAMES[i],
+                    i < 0 ? theme.accent : Theme.find(theme.id).accentFor(choice), picked == choice, choice);
+            cell.setOnClickListener(v -> { // in place of Home's accent
+                AgentPrefs.setAccent(activity, choice);
+                redraw.run();
+            });
+            cells.add(cell);
+            if (picked == choice) {
+                current = cell;
+            }
+        }
+        addGrid(rows, cells, 4, ACCENT_CELL_DP, 10, 4, 6);
+        focus(rows, current);
     }
 
     private void testConnection() {
@@ -887,13 +1023,16 @@ final class SettingsDialog {
     /**
      * A page with one text field: OK opens the TV keyboard, its Done key or the Save row saves and
      * goes to parent, and BACK goes there without saving. Returns the rows, for a note or a reset row.
+     * With TYPE_TEXT_FLAG_MULTI_LINE the field wraps over several lines and the card grows with it.
      */
     private LinearLayout textEntry(String title, String placeholder, String initial, int inputType,
             Consumer<String> save, Runnable self, Runnable parent) {
+        boolean multiLine = (inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
         LinearLayout rows = page(title, self, parent);
         LinearLayout card = new LinearLayout(activity);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(px(20), 0, px(14), 0);
+        card.setPadding(px(20), px(multiLine ? 14 : 0), px(14), px(multiLine ? 14 : 0));
+        card.setMinimumHeight(px(ROW_HEIGHT_DP));
         card.setBackground(rowBackground());
         card.setAddStatesFromChildren(true); // the card draws the field's focus ring
 
@@ -906,7 +1045,14 @@ final class SettingsDialog {
         field.setHintTextColor(theme.textSecondary);
         field.setTypeface(MEDIUM); // before the input type, so key fields keep their monospace
         field.setInputType(inputType);
-        field.setSingleLine(true);
+        if (multiLine) {
+            field.setHorizontallyScrolling(false);
+            field.setMaxLines(6);
+            // The keyboard is told it's one line, so its key stays Done rather than a new line.
+            field.setRawInputType(inputType & ~InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        } else {
+            field.setSingleLine(true);
+        }
         field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
         field.setShowSoftInputOnFocus(false); // only on OK, so DOWN can pass to Save
@@ -943,7 +1089,11 @@ final class SettingsDialog {
             return false;
         });
         card.addView(field, new LinearLayout.LayoutParams(0, WRAP, 1));
-        rows.addView(card, rowParams(ROW_HEIGHT_DP));
+        LinearLayout.LayoutParams cardParams = rowParams(ROW_HEIGHT_DP);
+        if (multiLine) {
+            cardParams.height = WRAP;
+        }
+        rows.addView(card, cardParams);
         row(rows, null, "Save", null, null, commit);
         focus(rows, field);
         return rows;
@@ -1114,6 +1264,10 @@ final class SettingsDialog {
             case "Model": return "The model the assistant thinks with";
             case "Model id": return "Type the exact id the provider uses";
             case "Permissions": return "What the assistant needs on this TV";
+            case "Personalise": return "Name, language, voice and how the assistant looks";
+            case "Assistant name": return "What the assistant calls itself";
+            case "Custom instructions": return "Your own rules, added to every request";
+            case "Assistant accent": return "The assistant's highlight colour";
             default: return "";
         }
     }

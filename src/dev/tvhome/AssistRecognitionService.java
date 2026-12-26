@@ -32,7 +32,7 @@ public class AssistRecognitionService extends RecognitionService {
                     .build());
         }
         // Never the default recognizer: that is this service.
-        recognizer = SpeechRecognizer.createSpeechRecognizer(context, AssistantActivity.GOOGLE_RECOGNIZER);
+        recognizer = SpeechRecognizer.createSpeechRecognizer(context, VoiceInput.GOOGLE_RECOGNIZER);
         recognizer.setRecognitionListener(new Forward(callback));
         recognizer.startListening(intent);
     }

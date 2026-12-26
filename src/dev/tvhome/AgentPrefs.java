@@ -6,7 +6,8 @@ import android.content.SharedPreferences;
 /**
  * The assistant's settings, kept in SharedPreferences "assistant" rather than Prefs: they hold
  * API keys, and Prefs is what a Settings backup exports. Each provider keeps its own base URL,
- * key and model, so switching provider and back loses nothing.
+ * key and model, so switching provider and back loses nothing. The assistant's name, voice and
+ * look are kept here too, beside the keys, since Home draws nothing from them.
  */
 final class AgentPrefs {
 
@@ -126,6 +127,207 @@ final class AgentPrefs {
 
     static void setMaxSteps(Context c, int steps) {
         prefs(c).edit().putInt("max_steps", steps).apply();
+    }
+
+    // --- Personalise -----------------------------------------------------------------------------
+
+    static final String DEFAULT_NAME = "Assistant";
+    /** BCP-47 tags for voice input and replies; "" follows the TV's language. */
+    static final String[] SPEECH_LANGUAGES = {"", "en-IN", "en-US", "en-GB", "ta-IN", "hi-IN", "te-IN",
+            "ml-IN", "kn-IN"};
+    static final String[] SPEECH_LANGUAGE_NAMES = {"TV language", "English (India)", "English (US)",
+            "English (UK)", "Tamil", "Hindi", "Telugu", "Malayalam", "Kannada"};
+    static final String BOTTOM = "bottom", TOP = "top", SIDE = "side";
+    static final String FOLLOW = "follow", SOLID = "solid", TRANSLUCENT = "translucent";
+    static final String BOTTOM_RIGHT = "bottom_right", BOTTOM_LEFT = "bottom_left", TOP_RIGHT = "top_right",
+            TOP_LEFT = "top_left";
+
+    /** What the assistant calls itself on the panel, the status card and to the model. */
+    static String assistantName(Context c) {
+        String name = prefs(c).getString("assistant_name", "").trim();
+        return name.isEmpty() ? DEFAULT_NAME : name;
+    }
+
+    /** Kept short: it heads the panel and the status card. */
+    static void setAssistantName(Context c, String name) {
+        String value = name == null ? "" : name.trim();
+        prefs(c).edit().putString("assistant_name", value.length() > 24 ? value.substring(0, 24) : value).apply();
+    }
+
+    /** The user's own words for the system prompt, "" for none. */
+    static String customInstructions(Context c) {
+        return prefs(c).getString("custom_instructions", "").trim();
+    }
+
+    /** Sent with every request, so capped at 2000 characters. */
+    static void setCustomInstructions(Context c, String text) {
+        String value = text == null ? "" : text.trim();
+        prefs(c).edit().putString("custom_instructions", value.length() > 2000 ? value.substring(0, 2000) : value)
+                .apply();
+    }
+
+    /** A BCP-47 tag from SPEECH_LANGUAGES, or "" for the TV's language. */
+    static String speechLanguage(Context c) {
+        return oneOf(prefs(c).getString("speech_language", ""), SPEECH_LANGUAGES);
+    }
+
+    static void setSpeechLanguage(Context c, String tag) {
+        prefs(c).edit().putString("speech_language", tag).apply();
+    }
+
+    /** TextToSpeech rate for replies, 0.8 to 1.4; 1 is the engine's normal speed. */
+    static float voiceSpeed(Context c) {
+        return Math.max(0.5f, Math.min(2f, prefs(c).getFloat("voice_speed", 1f)));
+    }
+
+    static void setVoiceSpeed(Context c, float speed) {
+        prefs(c).edit().putFloat("voice_speed", speed).apply();
+    }
+
+    /** TextToSpeech pitch for replies, 0.8 to 1.2. */
+    static float voicePitch(Context c) {
+        return Math.max(0.5f, Math.min(2f, prefs(c).getFloat("voice_pitch", 1f)));
+    }
+
+    static void setVoicePitch(Context c, float pitch) {
+        prefs(c).edit().putFloat("voice_pitch", pitch).apply();
+    }
+
+    /** BOTTOM, TOP or SIDE (a tall panel on the right). */
+    static String panelPosition(Context c) {
+        return oneOf(prefs(c).getString("panel_position", BOTTOM), BOTTOM, TOP, SIDE);
+    }
+
+    static void setPanelPosition(Context c, String position) {
+        prefs(c).edit().putString("panel_position", position).apply();
+    }
+
+    /** FOLLOW (TV Home's Translucent panels setting), SOLID or TRANSLUCENT. */
+    static String panelStyle(Context c) {
+        return oneOf(prefs(c).getString("panel_style", FOLLOW), FOLLOW, SOLID, TRANSLUCENT);
+    }
+
+    static void setPanelStyle(Context c, String style) {
+        prefs(c).edit().putString("panel_style", style).apply();
+    }
+
+    /** Multiplies every text size on the panel and the status card: 1, 1.15 or 1.3. */
+    static float textScale(Context c) {
+        return Math.max(1f, Math.min(1.5f, prefs(c).getFloat("text_scale", 1f)));
+    }
+
+    static void setTextScale(Context c, float scale) {
+        prefs(c).edit().putFloat("text_scale", scale).apply();
+    }
+
+    /** The assistant's own accent as picked (before contrast adjustment), 0 for the theme's. */
+    static int accent(Context c) {
+        return prefs(c).getInt("accent", 0);
+    }
+
+    static void setAccent(Context c, int colour) {
+        prefs(c).edit().putInt("accent", colour).apply();
+    }
+
+    /** Where the status card sits while the assistant works on another app: BOTTOM_RIGHT etc. */
+    static String overlayCorner(Context c) {
+        return oneOf(prefs(c).getString("overlay_corner", BOTTOM_RIGHT), BOTTOM_RIGHT, BOTTOM_LEFT, TOP_RIGHT,
+                TOP_LEFT);
+    }
+
+    static void setOverlayCorner(Context c, String corner) {
+        prefs(c).edit().putString("overlay_corner", corner).apply();
+    }
+
+    /** How long the status card keeps a reply on screen, in seconds. */
+    static int replyHoldSeconds(Context c) {
+        return Math.max(2, Math.min(60, prefs(c).getInt("reply_hold", 8)));
+    }
+
+    static void setReplyHoldSeconds(Context c, int seconds) {
+        prefs(c).edit().putInt("reply_hold", seconds).apply();
+    }
+
+    /** The status card lists each step; off, it only says it's working. */
+    static boolean overlaySteps(Context c) {
+        return prefs(c).getBoolean("overlay_steps", true);
+    }
+
+    static void setOverlaySteps(Context c, boolean on) {
+        putBoolean(c, "overlay_steps", on);
+    }
+
+    /** The voice button opens the panel already listening; off, it opens on Speak. */
+    static boolean listenOnOpen(Context c) {
+        return prefs(c).getBoolean("listen_on_open", true);
+    }
+
+    static void setListenOnOpen(Context c, boolean on) {
+        putBoolean(c, "listen_on_open", on);
+    }
+
+    /** A soft tone the moment the microphone is ready. */
+    static boolean listenChime(Context c) {
+        return prefs(c).getBoolean("listen_chime", true);
+    }
+
+    static void setListenChime(Context c, boolean on) {
+        putBoolean(c, "listen_chime", on);
+    }
+
+    /** The panel shows the last few requests and replies above the new one. */
+    static boolean showEarlierTurns(Context c) {
+        return prefs(c).getBoolean("show_earlier_turns", true);
+    }
+
+    static void setShowEarlierTurns(Context c, boolean on) {
+        putBoolean(c, "show_earlier_turns", on);
+    }
+
+    /**
+     * TV Home's theme with the assistant's accent and panel style. A picked accent goes through
+     * Theme.accentFor, as Home's does, so it also rings focus and stays visible on light themes.
+     */
+    static Theme theme(Context c) {
+        Theme home = Theme.current(c);
+        int picked = accent(c);
+        boolean translucent = translucent(c);
+        if (picked == 0 && translucent == Prefs.translucentPanels(c)) {
+            return home;
+        }
+        int ring = picked == 0 ? home.focusRing : home.accentFor(picked);
+        int surface = translucent ? (home.surface & 0xFFFFFF) | 0xCC000000 : home.surface | 0xFF000000;
+        return new Theme(home.id, home.name, home.backgroundTop, home.backgroundBottom, surface,
+                picked == 0 ? home.accent : ring, home.text, home.textSecondary, home.live,
+                home.cornerRadiusDp, ring);
+    }
+
+    /** The panel and status card fill: 80% opaque when translucent, as TV Home's panels are. */
+    static int panelColour(Context c, Theme theme) {
+        return translucent(c) ? (theme.panel & 0xFFFFFF) | 0xCC000000 : theme.panel | 0xFF000000;
+    }
+
+    /** live moved towards text until it reads at 4.5:1 on fill, for error lines. */
+    static int errorText(Theme theme, int fill) {
+        int colour = theme.live;
+        for (float amount = 0.1f; Theme.contrast(colour, fill) < 4.5 && amount <= 1f; amount += 0.1f) {
+            colour = Theme.blend(theme.live, theme.text, amount);
+        }
+        return colour;
+    }
+
+    private static boolean translucent(Context c) {
+        String style = panelStyle(c);
+        return TRANSLUCENT.equals(style) || FOLLOW.equals(style) && Prefs.translucentPanels(c);
+    }
+
+    private static String oneOf(String value, String... options) {
+        for (String option : options) {
+            if (option.equals(value)) {
+                return value;
+            }
+        }
+        return options[0];
     }
 
     /** A key is set, or the base URL points at a custom server, which may need none (Ollama, LM Studio). */
