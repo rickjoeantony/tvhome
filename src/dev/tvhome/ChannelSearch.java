@@ -337,7 +337,7 @@ final class ChannelSearch {
     private GradientDrawable pillBackground(boolean focused) {
         GradientDrawable background = rounded(Theme.blend(theme.surface, theme.text,
                 focused ? 0.10f : 0.08f), 28);
-        background.setStroke(focused ? Math.round(1.5f * dp) : px(1), focused ? theme.focusRing : theme.outline);
+        background.setStroke(px(focused ? 2 : 1), focused ? theme.focusRing : theme.outline);
         return background;
     }
 

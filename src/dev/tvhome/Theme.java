@@ -27,7 +27,12 @@ final class Theme {
     /** Hairline border for cards and rows on surface; derived from text at 14%. */
     final int outline;
     final int accent;
-    /** Accent mixed into surface, for selected chips and soft highlights. */
+    /**
+     * Accent for small text (kickers, status lines, chevrons): accent moved towards text until it
+     * reads at 4.5:1 on the background and on surface. Fills and rings keep accent.
+     */
+    final int accentText;
+    /** Accent mixed into surface (18%, less where text would not read), for chips and soft highlights. */
     final int accentSoft;
     /** Text that reads on accent and on live fills. */
     final int onAccent;
@@ -73,12 +78,13 @@ final class Theme {
         this.light = Color.luminance(backgroundTop) > 0.5;
         this.raised = blend(surface, text, 0.06f);
         this.outline = 0x24000000 | (text & 0xFFFFFF);
-        this.accentSoft = blend(surface, accent, 0.18f);
+        this.accentSoft = tint(surface, accent, 0.18f);
         this.logoBand = blend(surface, text, 0.08f);
         this.mutedFill = blend(surface, text, 0.10f);
         this.panel = blend(backgroundBottom, surface, light ? 0.85f : 0.60f);
         this.onAccent = readableOn(accent);
         this.onLive = readableOn(live);
+        this.accentText = towardsText(accent, 4.5);
     }
 
     private static final Theme MIDNIGHT = new Theme("midnight", "Midnight",
@@ -112,9 +118,10 @@ final class Theme {
             new Theme("everforest-dark", "Everforest Dark",
                     0xFF2D353B, 0xFF232A2E, 0xFF3D484D, 0xFFA7C080, 0xFFD3C6AA, 0xFF9DA9A0, 0xFFE67E80, 16,
                     0xFFA7C080),
-            // base03 background; base2 text, as base0 is under 4.5:1 on a tile.
+            // base03 background; base2 text, as base0 is under 4.5:1 on a tile. The tile is a shade
+            // under 0B4252 so the blue ring and toggles keep 3:1 on it.
             new Theme("solarized-dark", "Solarized Dark",
-                    0xFF002B36, 0xFF00212B, 0xFF0B4252, 0xFF268BD2, 0xFFEEE8D5, 0xFF93A1A1, 0xFFDC322F, 8,
+                    0xFF002B36, 0xFF00212B, 0xFF0A4050, 0xFF268BD2, 0xFFEEE8D5, 0xFF93A1A1, 0xFFDC322F, 8,
                     0xFF268BD2),
             new Theme("amoled-neon", "Amoled Neon",
                     0xFF08000F, 0xFF000000, 0xFF16121E, 0xFF00E5FF, 0xFFFFFFFF, 0xFFA7A3B8, 0xFFFF2E88, 16,
@@ -158,8 +165,8 @@ final class Theme {
         if (accent == 0 && radius < 0 && !translucent) {
             return base;
         }
-        // A custom accent also colours the ring, darkened if needed to show on a light theme.
-        int ring = accent == 0 ? base.focusRing : base.legible(accent);
+        // A custom accent also colours the ring, so it is moved towards text where it would not show.
+        int ring = accent == 0 ? base.focusRing : base.accentFor(accent);
         // Translucent surfaces keep 80% opacity: the dimmed wallpaper shows through cards and rows
         // while text keeps its contrast. Derived raised/band/panel tokens build on this surface.
         int surface = translucent ? (base.surface & 0x00FFFFFF) | 0xCC000000 : base.surface;
@@ -200,13 +207,70 @@ final class Theme {
         return best;
     }
 
-    /** colour moved towards the text colour until it reaches 3:1 on the background, as a ring must. */
-    private int legible(int colour) {
+    /**
+     * The accent a picked colour becomes on this theme: opaque, and moved towards text until it
+     * shows at 3:1 on both ends of the background and on surface, as a focus ring must.
+     */
+    int accentFor(int colour) {
+        return towardsText(colour | 0xFF000000, 3);
+    }
+
+    /** The Live TV tile's fill, top left to bottom right. */
+    int[] liveFill() {
+        return titled(blend(live, surface, 0.55f), blend(live, backgroundBottom, 0.85f));
+    }
+
+    /** The Favourites tile's accent fill, top left to bottom right. */
+    int[] accentFill() {
+        return titled(blend(accent, surface, 0.55f), blend(accent, backgroundBottom, 0.82f));
+    }
+
+    /**
+     * base tinted with colour by amount, or by less where text would fall under 4.5:1 (secondary
+     * text under 3:1) on it: the fill behind chips, badges and focused rows.
+     */
+    int tint(int base, int colour, float amount) {
+        int result = blend(base, colour, amount);
+        while (amount > 0 && (contrast(text, result) < 4.5 || contrast(textSecondary, result) < 3)) {
+            amount -= 0.02f;
+            result = blend(base, colour, Math.max(0, amount));
+        }
+        return result;
+    }
+
+    /** A channel tile's fill tinted with hue (its own colour), top left to bottom right. */
+    int[] hueFill(int hue) {
+        return titled(blend(surface, hue, 0.3f), blend(surface, hue, 0.1f));
+    }
+
+    /**
+     * A tile gradient moved towards surface until text reads on it at 4.5:1 where a bottom-left
+     * title runs, from a quarter to three quarters of the way along the gradient.
+     */
+    private int[] titled(int top, int bottom) {
+        int[] colors = {top, bottom};
+        for (float amount = 0.1f; amount <= 1f
+                && Math.min(contrast(text, blend(colors[0], colors[1], 0.25f)),
+                        contrast(text, blend(colors[0], colors[1], 0.75f))) < 4.5;
+                amount += 0.1f) {
+            colors[0] = blend(top, surface, amount);
+            colors[1] = blend(bottom, surface, amount);
+        }
+        return colors;
+    }
+
+    /** colour moved towards text until it reaches ratio on both ends of the background and on surface. */
+    private int towardsText(int colour, double ratio) {
         int result = colour;
-        for (float amount = 0.1f; contrast(result, backgroundTop) < 3 && amount <= 1f; amount += 0.1f) {
+        for (float amount = 0.1f; worstContrast(result) < ratio && amount <= 1f; amount += 0.1f) {
             result = blend(colour, text, amount);
         }
         return result;
+    }
+
+    private double worstContrast(int colour) {
+        return Math.min(contrast(colour, surface),
+                Math.min(contrast(colour, backgroundTop), contrast(colour, backgroundBottom)));
     }
 
     /** Mixes two colours; amount 0 gives from, 1 gives to. */
@@ -222,8 +286,8 @@ final class Theme {
         return Math.round(from + (to - from) * amount);
     }
 
-    /** WCAG contrast ratio, 1 to 21. */
-    private static double contrast(int a, int b) {
+    /** WCAG contrast ratio, 1 to 21; alpha is ignored. */
+    static double contrast(int a, int b) {
         double la = Color.luminance(a);
         double lb = Color.luminance(b);
         return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);

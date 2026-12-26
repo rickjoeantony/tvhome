@@ -56,6 +56,8 @@ import java.util.Map;
  */
 public class HomeActivity extends Activity {
 
+    /** Boolean extra: open TV Home's settings once Home is showing (AgentTools open_settings "tvhome"). */
+    static final String EXTRA_OPEN_SETTINGS = "open_settings";
     private static final int MAX_CHANNEL_DIGITS = 4;
     private static final long CHANNEL_ENTRY_TIMEOUT_MS = 2000;
     private static final String APP_DETAIL = "Press OK to open  ·  Hold OK for options";
@@ -144,10 +146,8 @@ public class HomeActivity extends Activity {
         ChannelStore.preload(this); // warm the channel list off the UI thread
         theme = Theme.current(this);
         surfaceColors = new int[]{Theme.blend(theme.surface, theme.text, 0.05f), theme.surface};
-        liveColors = new int[]{Theme.blend(theme.live, theme.surface, 0.55f),
-                Theme.blend(theme.live, theme.backgroundBottom, 0.85f)};
-        favColors = new int[]{Theme.blend(theme.accent, theme.surface, 0.55f),
-                Theme.blend(theme.accent, theme.backgroundBottom, 0.82f)};
+        liveColors = theme.liveFill();
+        favColors = theme.accentFill();
         motion = !Prefs.reducedMotion(this);
         showNetwork = Prefs.showNetwork(this);
         showLogos = Prefs.showChannelLogos(this);
@@ -202,7 +202,7 @@ public class HomeActivity extends Activity {
         root = new FrameLayout(this);
         int glowStrength = Prefs.glowStrength(this);
         if (glowStrength > 0) {
-            glow = new GlowView(this, glowStrength);
+            glow = new GlowView(this, glowStrength, theme);
             root.addView(glow);
         }
         root.addView(content);
@@ -281,7 +281,15 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!Theme.current(this).id.equals(theme.id)) {
+            recreate(); // the assistant's set_theme changed it while Home was hidden
+            return;
+        }
         resumed = true;
+        if (getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
+            getIntent().removeExtra(EXTRA_OPEN_SETTINGS); // the assistant's open_settings "tvhome"
+            openSettings();
+        }
         // Refreshed every time Home shows, so installs, uninstalls, launches and Airtel's channel list
         // appear without a receiver. Sections that haven't changed are left alone.
         reloadLive();
@@ -304,6 +312,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent); // onResume reads EXTRA_OPEN_SETTINGS
         // Home pressed while already home: close any open panel and go back to the top row.
         SettingsDialog.dismissOpen();
         ChannelBrowser.dismissOpen();
@@ -461,7 +470,9 @@ public class HomeActivity extends Activity {
             TextView caption = new TextView(this);
             caption.setText("Sleep timer  ·  Press any key to wake");
             caption.setTextSize(usp(18));
-            caption.setTextColor(theme.textSecondary);
+            // The overlay is black on every theme: light themes' dark grey would barely show on it.
+            caption.setTextColor(theme.light ? Theme.blend(theme.textSecondary, 0xFFFFFFFF, 0.5f)
+                    : theme.textSecondary);
             caption.setTypeface(MEDIUM);
             caption.setGravity(Gravity.CENTER);
             overlay.addView(caption, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
@@ -502,11 +513,11 @@ public class HomeActivity extends Activity {
         View marker = new View(this);
         marker.setBackground(dot(theme.accent, 6));
         kickerRow.addView(marker, new LinearLayout.LayoutParams(px(6), px(6)));
-        TextView kicker = caps("Getting started", usp(11), theme.accent);
+        TextView kicker = caps("Getting started", usp(12), theme.accentText);
         kicker.setPadding(px(8), 0, 0, 0);
         kickerRow.addView(kicker);
         top.addView(kickerRow, new LinearLayout.LayoutParams(0, WRAP, 1));
-        top.addView(caps("Back closes", usp(11), theme.textSecondary));
+        top.addView(caps("Back closes", usp(12), theme.textSecondary));
         card.addView(top, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         TextView title = text("Remote shortcuts", usp(20), theme.text, MEDIUM);
@@ -532,14 +543,14 @@ public class HomeActivity extends Activity {
             }
             LinearLayout cell = new LinearLayout(this);
             cell.setOrientation(LinearLayout.VERTICAL);
-            TextView key = caps(items[i][0], usp(11), theme.text);
+            TextView key = caps(items[i][0], usp(12), theme.text);
             key.setGravity(Gravity.CENTER);
             key.setPadding(px(10), px(5), px(10), px(5));
-            GradientDrawable keyFill = rounded(theme.accentSoft, 6);
+            GradientDrawable keyFill = rounded(theme.accentSoft, Math.min(theme.cornerRadiusDp, 6));
             keyFill.setStroke(px(1), Theme.blend(theme.accent, theme.surface, 0.45f));
             key.setBackground(keyFill);
             cell.addView(key, new LinearLayout.LayoutParams(WRAP, WRAP));
-            TextView copy = text(items[i][1], usp(13), theme.textSecondary, Typeface.DEFAULT);
+            TextView copy = text(items[i][1], usp(14), theme.textSecondary, Typeface.DEFAULT);
             copy.setSingleLine(false);
             copy.setMaxLines(2);
             copy.setLineSpacing(px(2), 1f);
@@ -578,6 +589,7 @@ public class HomeActivity extends Activity {
                 liveRows.setPadding(side, 0, side, 0);
                 liveRows.setClipToPadding(false); // the first tile's ring reaches into the side margin
                 RowScrollView scroller = new RowScrollView(this, side);
+                scroller.setSmoothScrollingEnabled(motion);
                 scroller.addView(liveRows);
                 // Sliding sideways changes what the row's layer holds, so it draws directly until it stops.
                 scroller.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
@@ -730,7 +742,7 @@ public class HomeActivity extends Activity {
                 () -> AirtelTv.openLiveTv(this));
         tile.setGlow(theme.live);
         int onLive = theme.readableOn(theme.live);
-        TextView badge = text("LIVE", tsp(11), onLive, Typeface.DEFAULT_BOLD);
+        TextView badge = text("LIVE", tsp(12), onLive, Typeface.DEFAULT_BOLD);
         badge.setLetterSpacing(0.08f);
         badge.setIncludeFontPadding(false);
         badge.setPadding(tpx(7), tpx(4), tpx(8), tpx(4));
@@ -753,7 +765,7 @@ public class HomeActivity extends Activity {
         tile.setGlow(theme.accent);
         iconAndTitle(tile, R.drawable.ic_star, "Favourites");
         if (count > 0) {
-            TextView badge = text(String.valueOf(count), tsp(11), theme.readableOn(theme.accent),
+            TextView badge = text(String.valueOf(count), tsp(12), theme.onAccent,
                     Typeface.DEFAULT_BOLD);
             badge.setGravity(Gravity.CENTER);
             badge.setIncludeFontPadding(false);
@@ -786,8 +798,7 @@ public class HomeActivity extends Activity {
         String title = channel.name.isEmpty() ? "Channel " + number : channel.name;
         String detail = channel.name.isEmpty() ? CHANNEL_DETAIL : "Channel " + number + "  ·  " + CHANNEL_DETAIL;
         int hue = Color.HSVToColor(new float[]{Math.floorMod(title.hashCode(), 360), 0.55f, 0.75f});
-        int[] colors = {Theme.blend(theme.surface, hue, 0.3f), Theme.blend(theme.surface, hue, 0.1f)};
-        TileView tile = tile("channel:" + number, colors, "Favourite channel", title, detail,
+        TileView tile = tile("channel:" + number, theme.hueFill(hue), "Favourite channel", title, detail,
                 () -> AirtelTv.tune(this, number));
         tile.setGlow(hue);
         tile.setOnLongClickListener(v -> {
@@ -809,7 +820,7 @@ public class HomeActivity extends Activity {
     private void logoAndCaption(TileView tile, Channel channel) {
         FrameLayout plate = new FrameLayout(this);
         plate.setBackground(rounded(0x1F000000 | (theme.text & 0xFFFFFF), Math.max(0, theme.cornerRadiusDp - 6)));
-        TextView standIn = text(channel.number, tsp(22), theme.textSecondary, Typeface.DEFAULT_BOLD);
+        TextView standIn = text(channel.number, tsp(22), theme.text, Typeface.DEFAULT_BOLD);
         standIn.setFontFeatureSettings("tnum");
         plate.addView(standIn, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         ImageView logo = new ImageView(this);
@@ -830,7 +841,7 @@ public class HomeActivity extends Activity {
         if (!channel.name.isEmpty()) {
             caption.append("  ").append(channel.name);
         }
-        TextView line = text(caption, tsp(13), theme.text, MEDIUM);
+        TextView line = text(caption, tsp(14), theme.text, MEDIUM);
         line.setFontFeatureSettings("tnum");
         line.setIncludeFontPadding(false);
         LinearLayout.LayoutParams lineParams = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -858,7 +869,7 @@ public class HomeActivity extends Activity {
         big.setFontFeatureSettings("tnum");
         TextView small;
         if (name.isEmpty()) {
-            small = caps("Channel", tsp(13), theme.textSecondary);
+            small = caps("Channel", tsp(13), theme.text); // textSecondary fell under 3:1 on some hues
         } else {
             small = text(name, tsp(14), theme.text, MEDIUM);
             small.setSingleLine(false);
@@ -905,7 +916,7 @@ public class HomeActivity extends Activity {
         // "CH 75_": small accent "CH", the digits, then a faint slot for the next one.
         SpannableStringBuilder typed = new SpannableStringBuilder("CH ");
         typed.setSpan(new RelativeSizeSpan(0.4f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        typed.setSpan(new ForegroundColorSpan(theme.accent), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        typed.setSpan(new ForegroundColorSpan(theme.accentText), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         typed.append(channelDigits);
         if (channelDigits.length() < MAX_CHANNEL_DIGITS) {
             typed.append("_", new ForegroundColorSpan(Theme.blend(theme.textSecondary, theme.surface, 0.5f)),
@@ -1124,7 +1135,7 @@ public class HomeActivity extends Activity {
         shelf = new LinearLayout(this);
         shelf.setOrientation(LinearLayout.VERTICAL);
         shelf.forceHasOverlappingRendering(false); // so its fade needs no offscreen layer
-        shelfKind = caps("", usp(12), theme.accent);
+        shelfKind = caps("", usp(12), theme.accentText);
         shelfTitle = text("", usp(28), theme.text, MEDIUM);
         shelfDetail = text("", usp(15), theme.textSecondary, Typeface.DEFAULT);
         // Full width and one line each, so new text only redraws them, with no layout pass.
@@ -1265,7 +1276,7 @@ public class HomeActivity extends Activity {
         channelLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         channelName = text("", 18, theme.text, MEDIUM);
         channelName.setMaxWidth(px(320));
-        TextView hint = text("OK to tune  ·  Back to cancel", 13, theme.textSecondary, Typeface.DEFAULT);
+        TextView hint = text("OK to tune  ·  Back to cancel", 14, theme.textSecondary, Typeface.DEFAULT);
         hint.setPadding(0, px(4), 0, 0);
         card.addView(channelNumber);
         LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(MATCH, px(44));
@@ -1284,7 +1295,9 @@ public class HomeActivity extends Activity {
     // --- Views -----------------------------------------------------------------------------------
 
     private TextView sectionTitle(String text) {
-        TextView title = text(text, usp(16), 0xD9000000 | (theme.text & 0xFFFFFF), MEDIUM); // text at 85%
+        // Text at 85% on dark themes; full on light ones, where 85% fell under 4.5:1 on the lower background.
+        int colour = theme.light ? theme.text : 0xD9000000 | (theme.text & 0xFFFFFF);
+        TextView title = text(text, usp(16), colour, MEDIUM);
         title.setLetterSpacing(0.02f);
         title.setPadding(0, px(4), 0, px(14));
         return title;
@@ -1390,7 +1403,7 @@ public class HomeActivity extends Activity {
 
     /** The app's name on a dark fade across the bottom of its banner (Prefs.showAppLabels). */
     private void bannerLabel(TileView tile, String label) {
-        TextView name = text(label, tsp(13), 0xFFFFFFFF, MEDIUM);
+        TextView name = text(label, tsp(14), 0xFFFFFFFF, MEDIUM);
         name.setIncludeFontPadding(false);
         name.setPadding(tpx(10), tpx(12), tpx(10), tpx(7));
         GradientDrawable fade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,

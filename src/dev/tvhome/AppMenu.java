@@ -228,7 +228,7 @@ final class AppMenu {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(px(dp, 16), px(dp, 20), px(dp, 16), px(dp, 16));
-        GradientDrawable background = rounded(dp, panelColor(theme), theme.cornerRadiusDp);
+        GradientDrawable background = rounded(dp, theme.panel, theme.cornerRadiusDp);
         background.setStroke(px(dp, 1), Theme.blend(theme.surface, theme.text, 0.15f));
         card.setBackground(background);
         card.setClickable(true);
@@ -245,6 +245,7 @@ final class AppMenu {
         ScrollView scroll = new ScrollView(activity);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setFocusable(false);
+        scroll.setSmoothScrollingEnabled(!Prefs.reducedMotion(activity));
         LinearLayout rows = new LinearLayout(activity);
         rows.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(rows, new FrameLayout.LayoutParams(MATCH, WRAP));
@@ -321,18 +322,13 @@ final class AppMenu {
 
     /** Accent-tinted fill and a ring while focused, nothing otherwise (as in SettingsDialog). */
     private static Drawable rowBackground(Theme theme, float dp) {
-        GradientDrawable focused = rounded(dp, Theme.blend(panelColor(theme), theme.accent, 0.16f),
+        GradientDrawable focused = rounded(dp, theme.tint(theme.panel, theme.accent, 0.16f),
                 theme.cornerRadiusDp * 3 / 4);
-        focused.setStroke(Math.round(dp * 1.5f), theme.focusRing);
+        focused.setStroke(px(dp, 2), theme.focusRing);
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[]{android.R.attr.state_focused}, focused);
         states.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));
         return states;
-    }
-
-    /** A step up from the background, so the card stands off the dimmed Home. */
-    private static int panelColor(Theme theme) {
-        return Theme.blend(theme.backgroundTop, theme.surface, 0.5f);
     }
 
     private static GradientDrawable rounded(float dp, int colour, int radiusDp) {

@@ -371,7 +371,7 @@ final class ChannelGrid extends FrameLayout {
             view.setArt(logo);
             view.addView(logo, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(LOGO_HEIGHT_DP), Gravity.TOP));
 
-            placeholder = text(24, theme.textSecondary, BOLD);
+            placeholder = text(24, theme.text, BOLD); // textSecondary fell under 3:1 on the hued band
             placeholder.setGravity(Gravity.CENTER);
             view.addView(placeholder, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(LOGO_HEIGHT_DP),
                     Gravity.TOP));
@@ -394,17 +394,17 @@ final class ChannelGrid extends FrameLayout {
             caption.setOrientation(LinearLayout.HORIZONTAL);
             caption.setGravity(Gravity.CENTER_VERTICAL);
             caption.setPadding(px(10), 0, px(10), 0);
-            badge = text(11, theme.text, BOLD);
+            badge = text(12, theme.text, BOLD);
             badge.setGravity(Gravity.CENTER);
             badge.setFontFeatureSettings("tnum");
             badge.setPadding(px(6), px(2), px(6), px(2));
             GradientDrawable badgeFill = new GradientDrawable();
             badgeFill.setColor(theme.accentSoft);
-            badgeFill.setCornerRadius(px(5));
+            badgeFill.setCornerRadius(px(Math.min(theme.cornerRadiusDp, 5)));
             badgeFill.setStroke(px(1), Theme.blend(theme.accent, theme.surface, 0.35f));
             badge.setBackground(badgeFill);
             caption.addView(badge, new LinearLayout.LayoutParams(WRAP, WRAP));
-            name = text(13, theme.text, MEDIUM);
+            name = text(14, theme.text, MEDIUM);
             LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0, WRAP, 1);
             nameParams.leftMargin = px(7);
             caption.addView(name, nameParams);

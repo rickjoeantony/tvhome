@@ -1,8 +1,11 @@
 package dev.tvhome;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -16,8 +19,10 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -28,6 +33,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -44,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -63,7 +72,7 @@ final class SettingsDialog {
 
     private static final int SIDE_DP = 48;
     private static final int TOP_DP = 24;
-    private static final int BOTTOM_DP = 20;
+    private static final int BOTTOM_DP = 24;
     private static final int ROW_HEIGHT_DP = 56;
     private static final int TALL_ROW_DP = 68;
     private static final int PREVIEW_ROW_DP = 82;
@@ -71,7 +80,7 @@ final class SettingsDialog {
     private static final int ACCENT_CELL_DP = 86;
     private static final String BACKUP_NAME = "tvhome-settings.json";
 
-    /** Each reads at 5.7:1 or more on Midnight; Theme.current darkens them on the light themes. */
+    /** Each reads at 5.7:1 or more on Midnight; Theme.accentFor adjusts them where they would not show. */
     private static final int[] ACCENTS = {0xFF4F8CFF, 0xFF22D3EE, 0xFF2DD4BF, 0xFF4ADE80, 0xFFA3E635,
             0xFFFACC15, 0xFFFB923C, 0xFFF87171, 0xFFF472B6, 0xFFE879F9, 0xFFA78BFA, 0xFFFFFFFF};
     private static final String[] ACCENT_NAMES = {"Blue", "Cyan", "Teal", "Green", "Lime", "Yellow",
@@ -91,6 +100,12 @@ final class SettingsDialog {
     private static final String[] APP_SORT_NAMES = {"A–Z", "Recent", "Most used"};
     private static final int[] SLEEP_MINS = {0, 15, 30, 45, 60, 90};
     private static final String[] SLEEP_NAMES = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
+    private static final String[] PROVIDERS = {AgentPrefs.ANTHROPIC, AgentPrefs.OPENAI, AgentPrefs.OPENROUTER};
+    private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter"};
+    private static final int[] MAX_STEPS = {10, 15, 25, 40};
+    private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
+    /** Model rows drawn at most: OpenRouter lists over 300 models, and each row is a few views. */
+    private static final int MAX_MODELS = 300;
 
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -113,6 +128,16 @@ final class SettingsDialog {
     /** The last export, import or reset, shown on the Backup page. */
     private String backupStatus;
     private boolean changed;
+    /** Assistant page: the last Test connection result, null before one runs. */
+    private String testStatus;
+    /** Models page: the list fetched for modelsFor (provider, URL, key and filter), or its error. */
+    private String modelsFor;
+    private List<LlmClient.Model> models;
+    private String modelsError;
+    /** Permissions page: whether local ADB works (null until checked), the line under it, a check running. */
+    private Boolean adbOk;
+    private String adbDetail;
+    private boolean adbBusy;
 
     private static SettingsDialog openSettings;
 
@@ -165,6 +190,12 @@ final class SettingsDialog {
                 onChanged.run();
             }
         });
+        // Back from Accessibility settings, the microphone prompt or the TV's debugging prompt.
+        window.getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (hasFocus && "Permissions".equals(pageTitle)) {
+                redraw.run();
+            }
+        });
         openSettings = this;
     }
 
@@ -188,6 +219,8 @@ final class SettingsDialog {
         groupLabel(rows, "Home");
         link(rows, "Home layout", "Rows, tiles and clock", "", this::showLayout);
         link(rows, "Motion", "Focus zoom, glow and animation", "", this::showMotion);
+        groupLabel(rows, "Assistant");
+        link(rows, "Assistant", assistantSummary(), "", this::showAssistant);
         groupLabel(rows, "System");
         link(rows, "Sleep timer", "Turn the picture off after a while", sleepValue(), this::showSleep);
         link(rows, "Apps", "Hidden apps and app options", "", this::showApps);
@@ -213,8 +246,8 @@ final class SettingsDialog {
         groupLabel(rows, "Theme");
         link(rows, "Theme", null, theme.name, this::showThemes);
         int accent = Prefs.accentOverride(activity);
-        row(rows, dot(accent == 0 ? Theme.find(theme.id).accent : accent, 12), "Accent colour", null,
-                valueWithChevron(accentName(accent)), this::showAccents);
+        row(rows, dot(theme.accent, 12), "Accent colour", null, valueWithChevron(accentName(accent)),
+                this::showAccents);
 
         groupLabel(rows, "Background");
         link(rows, "Wallpaper", Prefs.wallpaperEnabled(activity) ? null : "Wallpaper is off",
@@ -278,7 +311,9 @@ final class SettingsDialog {
             current = themeDefault;
         }
         for (int i = 0; i < ACCENTS.length; i++) {
-            View cell = accentCell(ACCENT_NAMES[i], ACCENTS[i], accent == ACCENTS[i], ACCENTS[i]);
+            // Each swatch shows the colour as this theme will use it (lifted or darkened to show).
+            View cell = accentCell(ACCENT_NAMES[i], Theme.find(theme.id).accentFor(ACCENTS[i]),
+                    accent == ACCENTS[i], ACCENTS[i]);
             cells.add(cell);
             if (accent == ACCENTS[i]) {
                 current = cell;
@@ -298,10 +333,10 @@ final class SettingsDialog {
         for (String id : Wallpaper.IDS) {
             boolean custom = Wallpaper.CUSTOM.equals(id);
             Bitmap picture = Wallpaper.optionPreview(activity, theme, id, px(112), px(63));
-            View preview = thumb(picture, 8);
+            View preview = thumb(picture, Math.min(theme.cornerRadiusDp, 8));
             // Preview has no LayoutParams yet, which row() reads as "this is a wide preview row".
             String detail = !custom ? null : image != null ? image.getName() : "No picture found";
-            TextView tick = text(id.equals(chosen) ? "✓" : "", 20, theme.accent);
+            TextView tick = text(id.equals(chosen) ? "✓" : "", 20, theme.accentText);
             tick.setTypeface(BOLD);
             View row = row(rows, preview, Wallpaper.name(id), detail, tick, () -> {
                 if (custom && Wallpaper.customImage(activity) == null) {
@@ -323,11 +358,12 @@ final class SettingsDialog {
         }
         if (!Prefs.wallpaperEnabled(activity)) {
             rows.addView(line("Wallpaper is switched off in Appearance; pick one here to turn it back on.",
-                    14, theme.accent));
+                    14, theme.accentText));
         }
         rows.addView(line("Custom image: a JPG, PNG or WebP at", 14, theme.textSecondary));
         rows.addView(line(shown(Wallpaper.customImagePlaces(activity).get(0)), 14, theme.text));
-        rows.addView(line("Pick it again after replacing the file.", 14, theme.textSecondary));
+        rows.addView(line("Pick it again after replacing the file. Bright pictures are dimmed a little"
+                + " more than the Wallpaper dim setting, so text on them stays readable.", 14, theme.textSecondary));
         focus(rows, current);
     }
 
@@ -457,7 +493,7 @@ final class SettingsDialog {
             saved();
         });
         if (left > 0) {
-            rows.addView(line("Ends in " + Math.max(1, (left + 59999) / 60000) + " min", 16, theme.accent));
+            rows.addView(line("Ends in " + Math.max(1, (left + 59999) / 60000) + " min", 16, theme.accentText));
         }
         focus(rows, null);
     }
@@ -471,7 +507,7 @@ final class SettingsDialog {
                 null, this::importSettings);
         row(rows, null, "Reset to defaults", "Favourites and hidden apps stay", null, this::showReset);
         if (backupStatus != null) {
-            rows.addView(line(backupStatus, 16, theme.accent));
+            rows.addView(line(backupStatus, 16, theme.accentText));
         }
         if (file != null) {
             rows.addView(line("File:", 14, theme.textSecondary));
@@ -512,6 +548,481 @@ final class SettingsDialog {
         focus(rows, settings);
     }
 
+    // --- Assistant -------------------------------------------------------------------------------
+    // Saved in AgentPrefs, not Prefs: Home draws nothing from these (so no rebuild on close), and
+    // the API key must stay out of the settings backup.
+
+    /** "OpenRouter · model" once a key or a custom server is set, else "Not set up". */
+    private String assistantSummary() {
+        if (!AgentPrefs.configured(activity)) {
+            return "Not set up";
+        }
+        String provider = AgentPrefs.provider(activity);
+        return PROVIDER_NAMES[indexOf(PROVIDERS, provider)] + " · " + AgentPrefs.model(activity, provider);
+    }
+
+    private void showAssistant() {
+        LinearLayout rows = page("Assistant", this::showAssistant, this::showMain);
+        String provider = AgentPrefs.provider(activity);
+        String url = AgentPrefs.baseUrl(activity, provider);
+        boolean defaultUrl = url.equals(AgentPrefs.defaultBaseUrl(provider));
+        String key = AgentPrefs.apiKey(activity, provider);
+
+        groupLabel(rows, "Model provider");
+        choiceRow(rows, "Provider", PROVIDER_NAMES, indexOf(PROVIDERS, provider), i -> {
+            AgentPrefs.setProvider(activity, PROVIDERS[i]);
+            testStatus = null;
+            redraw.run();
+        });
+        link(rows, "Base URL", url, defaultUrl ? "Default" : "Custom", this::showBaseUrl);
+        link(rows, "API key", !key.isEmpty() ? masked(key) : defaultUrl ? "Not set"
+                : "Not set, fine for a local server", "", this::showApiKey);
+        link(rows, "Model", AgentPrefs.model(activity, provider), "", () -> {
+            if (modelsError != null) {
+                modelsFor = null; // fetch again
+            }
+            showModels();
+        });
+        if (AgentPrefs.OPENROUTER.equals(provider)) {
+            quietToggle(rows, "Free models only", "The model list shows only models that cost nothing",
+                    AgentPrefs.freeOnly(activity), on -> AgentPrefs.setFreeOnly(activity, on));
+        }
+        if (AgentPrefs.ANTHROPIC.equals(provider)) {
+            quietToggle(rows, "Claude auth: Bearer token",
+                    "Send Authorization: Bearer, as ANTHROPIC_AUTH_TOKEN does, instead of x-api-key",
+                    AgentPrefs.anthropicBearer(activity), on -> AgentPrefs.setAnthropicBearer(activity, on));
+        }
+        row(rows, null, "Test connection", "Sends one short message with this key and model", null,
+                this::testConnection);
+        // Always added, so the rows below keep their place in the focus memory.
+        TextView result = line(testStatus == null ? "" : testStatus, 14,
+                testStatus != null && testStatus.startsWith("OK") ? theme.accentText : theme.text);
+        result.setVisibility(testStatus == null ? View.GONE : View.VISIBLE);
+        rows.addView(result);
+
+        groupLabel(rows, "Behaviour");
+        quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",
+                AgentPrefs.speakReplies(activity), on -> AgentPrefs.setSpeakReplies(activity, on));
+        quietToggle(rows, "Send screenshots to the model", "Vision models see the screen; off keeps pictures on the TV",
+                AgentPrefs.sendScreenshots(activity), on -> AgentPrefs.setSendScreenshots(activity, on));
+        quietToggle(rows, "Allow shell commands", "Lets the assistant run adb shell commands on this TV",
+                AgentPrefs.allowShell(activity), on -> AgentPrefs.setAllowShell(activity, on));
+        quietToggle(rows, "Confirm risky actions", "Ask on screen before a command that deletes or changes things",
+                AgentPrefs.confirmRisky(activity), on -> AgentPrefs.setConfirmRisky(activity, on));
+        choiceRow(rows, "Max steps", MAX_STEP_NAMES, nearest(MAX_STEPS, AgentPrefs.maxSteps(activity)), i -> {
+            AgentPrefs.setMaxSteps(activity, MAX_STEPS[i]);
+            redraw.run();
+        });
+
+        groupLabel(rows, "Setup");
+        link(rows, "Permissions", "Microphone, screen control, voice button and local ADB", "", () -> {
+            adbOk = null; // checked again on the way in
+            adbDetail = null;
+            showPermissions();
+        });
+        focus(rows, null);
+    }
+
+    private void testConnection() {
+        if (!AgentPrefs.configured(activity)) {
+            testStatus = "Add an API key first";
+            redraw.run();
+            return;
+        }
+        LlmClient.Config config = AgentPrefs.config(activity);
+        testStatus = "Testing " + config.model + "…";
+        redraw.run();
+        background(() -> {
+            String outcome;
+            try {
+                outcome = LlmClient.test(config);
+            } catch (LlmClient.LlmException e) {
+                outcome = "Failed: " + e.getMessage(); // LlmClient blanks the key out of its messages
+            }
+            String shown = outcome;
+            activity.runOnUiThread(() -> {
+                testStatus = shown;
+                redrawIf("Assistant");
+            });
+        });
+    }
+
+    private void showBaseUrl() {
+        String provider = AgentPrefs.provider(activity);
+        String fallback = AgentPrefs.defaultBaseUrl(provider);
+        LinearLayout rows = textEntry("Base URL", fallback, AgentPrefs.baseUrl(activity, provider),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, text -> {
+                    AgentPrefs.setBaseUrl(activity, provider, text);
+                    testStatus = null;
+                }, this::showBaseUrl, this::showAssistant);
+        row(rows, null, "Reset to default", fallback, null, () -> {
+            AgentPrefs.setBaseUrl(activity, provider, "");
+            testStatus = null;
+            showAssistant();
+        });
+        String help;
+        switch (provider) {
+            case AgentPrefs.ANTHROPIC:
+                help = "The server's root, without /v1/messages. Proxies and gateways that speak Claude's"
+                        + " Messages API work too.";
+                break;
+            case AgentPrefs.OPENAI:
+                help = "Any OpenAI-compatible server, usually ending in /v1. Ollama on your network, for"
+                        + " example: http://192.168.1.10:11434/v1";
+                break;
+            default:
+                help = "OpenRouter's API. Change it only for a gateway that copies it.";
+        }
+        rows.addView(line(help, 14, theme.textSecondary));
+    }
+
+    private void showApiKey() {
+        String provider = AgentPrefs.provider(activity);
+        String key = AgentPrefs.apiKey(activity, provider);
+        // The field starts empty: the saved key never goes on screen, where get_screen could read it.
+        LinearLayout rows = textEntry("API key", key.isEmpty() ? "Type or paste the key" : "Current key " + masked(key),
+                "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, text -> {
+                    if (!text.isEmpty()) {
+                        AgentPrefs.setApiKey(activity, provider, text);
+                        testStatus = null;
+                    }
+                }, this::showApiKey, this::showAssistant);
+        if (!key.isEmpty()) {
+            row(rows, null, "Remove key", "For a local server that needs none", null, () -> {
+                AgentPrefs.setApiKey(activity, provider, "");
+                testStatus = null;
+                showAssistant();
+            });
+        }
+        rows.addView(line("Kept on this TV only, never in a settings backup. Leave the field empty to keep"
+                + " the current key. From a computer, adb shell input text YOUR_KEY types into the field.",
+                14, theme.textSecondary));
+    }
+
+    private void showModels() {
+        LinearLayout rows = page("Model", this::showModels, this::showAssistant);
+        String provider = AgentPrefs.provider(activity);
+        String current = AgentPrefs.model(activity, provider);
+        link(rows, "Type a model id", current, "", this::showModelId);
+
+        LlmClient.Config config = AgentPrefs.config(activity);
+        boolean freeOnly = AgentPrefs.OPENROUTER.equals(provider) && AgentPrefs.freeOnly(activity);
+        String key = provider + "|" + config.baseUrl + "|" + config.apiKey.hashCode() + "|" + freeOnly;
+        if (!key.equals(modelsFor)) {
+            loadModels(key, config, freeOnly);
+        }
+        List<LlmClient.Model> list = models;
+        String status;
+        if (modelsError != null) {
+            status = modelsError;
+        } else if (list == null) {
+            status = "Loading models…";
+        } else if (list.isEmpty()) {
+            status = "No models found. Type the model id instead.";
+        } else {
+            status = list.size() + (list.size() == 1 ? " model" : " models") + (freeOnly ? ", free only" : "")
+                    + (list.size() > MAX_MODELS ? ". The first " + MAX_MODELS + " are shown." : "");
+        }
+        rows.addView(line(status, 14, modelsError != null ? theme.text : theme.textSecondary));
+
+        if (list != null) {
+            List<LlmClient.Model> ordered = new ArrayList<>(list.size());
+            for (LlmClient.Model model : list) {
+                if (model.id.equals(current)) {
+                    ordered.add(model); // the current model first, one DOWN away
+                }
+            }
+            for (LlmClient.Model model : list) {
+                if (!model.id.equals(current)) {
+                    ordered.add(model);
+                }
+            }
+            for (int i = 0; i < Math.min(MAX_MODELS, ordered.size()); i++) {
+                LlmClient.Model model = ordered.get(i);
+                TextView tick = text(model.id.equals(current) ? "✓" : "", 20, theme.accentText);
+                tick.setTypeface(BOLD);
+                row(rows, null, model.name, modelDetail(model), tick, () -> {
+                    AgentPrefs.setModel(activity, provider, model.id);
+                    testStatus = null;
+                    showAssistant();
+                });
+            }
+        }
+        focus(rows, null);
+    }
+
+    private void loadModels(String key, LlmClient.Config config, boolean freeOnly) {
+        modelsFor = key;
+        models = null;
+        modelsError = null;
+        background(() -> {
+            List<LlmClient.Model> list = null;
+            String error = null;
+            try {
+                list = LlmClient.listModels(config, freeOnly);
+            } catch (LlmClient.LlmException e) {
+                error = e.getMessage();
+            }
+            List<LlmClient.Model> found = list;
+            String problem = error;
+            activity.runOnUiThread(() -> {
+                if (!key.equals(modelsFor)) {
+                    return; // the provider, URL or key changed meanwhile
+                }
+                models = found;
+                modelsError = problem;
+                redrawIf("Model");
+            });
+        });
+    }
+
+    private void showModelId() {
+        String provider = AgentPrefs.provider(activity);
+        String fallback = AgentPrefs.defaultModel(provider);
+        LinearLayout rows = textEntry("Model id", fallback, AgentPrefs.model(activity, provider),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                text -> {
+                    AgentPrefs.setModel(activity, provider, text);
+                    testStatus = null;
+                }, this::showModelId, this::showModels);
+        rows.addView(line("The id as the provider's model list spells it. Empty means " + fallback + ".",
+                14, theme.textSecondary));
+    }
+
+    private void showPermissions() {
+        LinearLayout rows = page("Permissions", this::showPermissions, this::showAssistant);
+        boolean mic = granted(Manifest.permission.RECORD_AUDIO);
+        statusRow(rows, "Microphone", mic, mic ? "Voice requests can use the remote's mic"
+                : "OK asks for it, or: adb shell pm grant dev.tvhome android.permission.RECORD_AUDIO", () -> {
+            if (mic) {
+                showPermissions();
+            } else {
+                activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 0);
+            }
+        });
+        boolean screen = AgentService.instance() != null;
+        statusRow(rows, "Screen control", screen, screen ? "The assistant can read the screen and press keys"
+                : "OK opens Accessibility: turn on " + activity.getString(R.string.agent_service_label), () -> {
+            if (screen) {
+                showPermissions();
+            } else {
+                start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            }
+        });
+        boolean voice = holdsAssistantRole();
+        statusRow(rows, "Voice button", voice, voice ? "The remote's voice button opens TV Home's assistant"
+                : "adb shell cmd role add-role-holder android.app.role.ASSISTANT dev.tvhome 0", this::showPermissions);
+        if (adbOk == null && !adbBusy) {
+            checkAdb();
+        }
+        statusRow(rows, "Local ADB", adbBusy ? null : adbOk,
+                adbDetail != null ? adbDetail : "Lets the assistant press keys and run shell commands", this::connectAdb);
+        boolean secure = granted(Manifest.permission.WRITE_SECURE_SETTINGS);
+        statusRow(rows, "Secure settings", secure, secure ? "The assistant can change system settings"
+                : "adb shell pm grant dev.tvhome android.permission.WRITE_SECURE_SETTINGS", this::showPermissions);
+        rows.addView(line("OK on a row checks it again. From a computer, tools/assistant-setup.sh sets up"
+                + " all of these at once.", 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    /** A quiet check: available() never brings up the TV's "Allow debugging?" prompt. */
+    private void checkAdb() {
+        adbBusy = true;
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            boolean ok = LocalAdb.available(app);
+            activity.runOnUiThread(() -> {
+                adbBusy = false;
+                adbOk = ok;
+                adbDetail = ok ? "The assistant can press keys and run shell commands"
+                        : "OK connects. Accept the prompt on screen and tick Always allow";
+                redrawIf("Permissions");
+            });
+        });
+    }
+
+    /** Runs a no-op command, which shows the TV's prompt for a new key, and waits up to a minute for it. */
+    private void connectAdb() {
+        if (adbBusy) {
+            return;
+        }
+        adbBusy = true;
+        adbDetail = "Accept the prompt on screen and tick Always allow";
+        redraw.run();
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            String problem = null;
+            try {
+                LocalAdb.shell(app, "true", 60000);
+            } catch (IOException | RuntimeException e) {
+                problem = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            String error = problem;
+            activity.runOnUiThread(() -> {
+                adbBusy = false;
+                adbOk = error == null;
+                adbDetail = error == null ? "Connected: the assistant can press keys and run shell commands"
+                        : error.startsWith("no adbd")
+                        ? "Nothing on port 5555: run adb tcpip 5555 from a computer (a reboot turns it off)"
+                        : "Not connected: " + error + ". OK tries again";
+                redrawIf("Permissions");
+            });
+        });
+    }
+
+    private boolean holdsAssistantRole() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            RoleManager roles = activity.getSystemService(RoleManager.class);
+            return roles != null && roles.isRoleHeld(RoleManager.ROLE_ASSISTANT);
+        }
+        String service = Settings.Secure.getString(activity.getContentResolver(), "voice_interaction_service");
+        return service != null && service.startsWith(activity.getPackageName() + "/");
+    }
+
+    private boolean granted(String permission) {
+        return activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * A page with one text field: OK opens the TV keyboard, its Done key or the Save row saves and
+     * goes to parent, and BACK goes there without saving. Returns the rows, for a note or a reset row.
+     */
+    private LinearLayout textEntry(String title, String placeholder, String initial, int inputType,
+            Consumer<String> save, Runnable self, Runnable parent) {
+        LinearLayout rows = page(title, self, parent);
+        LinearLayout card = new LinearLayout(activity);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(px(20), 0, px(14), 0);
+        card.setBackground(rowBackground());
+        card.setAddStatesFromChildren(true); // the card draws the field's focus ring
+
+        EditText field = new EditText(activity);
+        field.setBackground(null);
+        field.setPadding(0, 0, 0, 0);
+        field.setTextSize(17);
+        field.setTextColor(theme.text);
+        field.setHint(placeholder);
+        field.setHintTextColor(theme.textSecondary);
+        field.setTypeface(MEDIUM); // before the input type, so key fields keep their monospace
+        field.setInputType(inputType);
+        field.setSingleLine(true);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        field.setShowSoftInputOnFocus(false); // only on OK, so DOWN can pass to Save
+        field.setHighlightColor(theme.accentSoft);
+        field.setDefaultFocusHighlightEnabled(false);
+        if (Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursor = rounded(theme.accent, 1);
+            cursor.setSize(px(2), px(20));
+            field.setTextCursorDrawable(cursor);
+        }
+        field.setText(initial);
+        field.setSelection(field.getText().length());
+
+        Runnable commit = () -> {
+            hideKeyboard(field);
+            save.accept(field.getText().toString().trim());
+            parent.run();
+        };
+        field.setOnClickListener(v -> showKeyboard(field));
+        field.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
+                showKeyboard(field);
+                return true;
+            }
+            return false;
+        });
+        field.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (enter || actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_GO) {
+                commit.run();
+                return true;
+            }
+            return false;
+        });
+        card.addView(field, new LinearLayout.LayoutParams(0, WRAP, 1));
+        rows.addView(card, rowParams(ROW_HEIGHT_DP));
+        row(rows, null, "Save", null, null, commit);
+        focus(rows, field);
+        return rows;
+    }
+
+    private void showKeyboard(EditText field) {
+        field.postDelayed(() -> {
+            InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (field.hasFocus() && imm != null) {
+                imm.showSoftInput(field, 0);
+            }
+        }, 80);
+    }
+
+    private void hideKeyboard(View view) {
+        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        }
+    }
+
+    /**
+     * A toggle for an assistant setting: saved, and the page redrawn without marking Home for a
+     * rebuild when settings close.
+     */
+    private void quietToggle(LinearLayout rows, String label, String detail, boolean on, Consumer<Boolean> save) {
+        row(rows, null, label, detail, toggle(on), () -> {
+            save.accept(!on);
+            redraw.run();
+        });
+    }
+
+    /** A permission row: a dot, On or Off ("Checking…" while on is null), and what to do about it. */
+    private void statusRow(LinearLayout rows, String label, Boolean on, String detail, Runnable onClick) {
+        String state = on == null ? "Checking…" : on ? "On" : "Off";
+        row(rows, dot(Boolean.TRUE.equals(on) ? theme.accent : theme.mutedFill, 12), label, detail, value(state),
+                onClick);
+    }
+
+    /** Draws the page again if it is still the one on screen. */
+    private void redrawIf(String title) {
+        if (dialog.isShowing() && title.equals(pageTitle)) {
+            redraw.run();
+        }
+    }
+
+    /** Network and ADB work: off the main thread, reporting back with activity.runOnUiThread. */
+    private static void background(Runnable work) {
+        new Thread(work, "settings").start();
+    }
+
+    /** ••••abcd: enough to tell keys apart, not enough to read one off the screen. */
+    private static String masked(String key) {
+        return "••••" + (key.length() > 8 ? key.substring(key.length() - 4) : "");
+    }
+
+    /** "id · free · tools · vision · 128K", leaving out what the provider didn't say. */
+    private static String modelDetail(LlmClient.Model model) {
+        List<String> parts = new ArrayList<>();
+        if (!model.id.equals(model.name)) {
+            parts.add(model.id);
+        }
+        if (model.free) {
+            parts.add("free");
+        }
+        if (model.tools) {
+            parts.add("tools");
+        }
+        if (model.images) {
+            parts.add("vision");
+        }
+        if (model.contextLength >= 1_000_000) {
+            parts.add(String.format(Locale.US, "%.1f", model.contextLength / 1_000_000.0).replace(".0", "") + "M");
+        } else if (model.contextLength > 0) {
+            parts.add(Math.max(1, Math.round(model.contextLength / 1000f)) + "K");
+        }
+        return parts.isEmpty() ? null : TextUtils.join(" · ", parts);
+    }
+
     /**
      * Clears the page host for a page and draws the shared header; returns the list to fill with
      * rows. self draws the page again after a change; parent is where BACK goes, null to close.
@@ -530,6 +1041,7 @@ final class SettingsDialog {
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setVerticalFadingEdgeEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.setSmoothScrollingEnabled(!Prefs.reducedMotion(activity));
         scroll.setClipToPadding(false);
         scroll.setPadding(px(6), 0, px(6), 0); // room for focused row rings
         LinearLayout rows = new LinearLayout(activity);
@@ -547,7 +1059,7 @@ final class SettingsDialog {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(activity);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(caps("Settings", 11, theme.accent));
+        titles.addView(caps("Settings", 12, theme.accentText));
         TextView heading = text(title, 28, theme.text, MEDIUM);
         heading.setSingleLine(true);
         heading.setEllipsize(TextUtils.TruncateAt.END);
@@ -572,7 +1084,7 @@ final class SettingsDialog {
         circle.setColor(theme.accent);
         dot.setBackground(circle);
         pill.addView(dot, dotParams);
-        pill.addView(text(theme.name, 13, theme.text, MEDIUM));
+        pill.addView(text(theme.name, 14, theme.text, MEDIUM));
         header.addView(pill);
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -596,6 +1108,12 @@ final class SettingsDialog {
             case "Backup": return "Export, import or reset settings";
             case "Reset settings": return "Put theme, layout and motion back to defaults";
             case "About": return "Version, accessibility and tips";
+            case "Assistant": return "The AI that the voice button talks to";
+            case "Base URL": return "Where the assistant sends its requests";
+            case "API key": return "Your provider's key, kept on this TV only";
+            case "Model": return "The model the assistant thinks with";
+            case "Model id": return "Type the exact id the provider uses";
+            case "Permissions": return "What the assistant needs on this TV";
             default: return "";
         }
     }
@@ -667,7 +1185,7 @@ final class SettingsDialog {
     }
 
     private void groupLabel(LinearLayout rows, String label) {
-        TextView view = caps(label, 11, theme.textSecondary);
+        TextView view = caps(label, 12, theme.textSecondary);
         view.setPadding(px(8), px(12), px(8), px(6));
         rows.addView(view, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
@@ -713,7 +1231,7 @@ final class SettingsDialog {
             LinearLayout labels = new LinearLayout(activity);
             labels.setOrientation(LinearLayout.VERTICAL);
             labels.addView(name);
-            TextView sub = text(detail, 13, theme.textSecondary);
+            TextView sub = text(detail, 14, theme.textSecondary);
             sub.setSingleLine(true);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             labels.addView(sub);
@@ -830,7 +1348,7 @@ final class SettingsDialog {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(activity);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(caps("Airtel Xstream", 10, theme.accent));
+        titles.addView(caps("Airtel Xstream", 10, theme.accentText));
         titles.addView(text("Live TV", 24, theme.text, MEDIUM));
         String last = AirtelTv.lastChannel(activity);
         Channel resumed = ChannelStore.find(activity, last);
@@ -869,8 +1387,7 @@ final class SettingsDialog {
         for (int i = 0; i < columns; i++) {
             TileView tile;
             if (i == 0) {
-                tile = previewTile(new int[]{Theme.blend(theme.live, theme.surface, 0.55f),
-                        Theme.blend(theme.live, theme.backgroundBottom, 0.85f)}, theme.live, true);
+                tile = previewTile(theme.liveFill(), theme.live, true);
                 TextView badge = text("LIVE", 11, theme.readableOn(theme.live), Typeface.DEFAULT_BOLD);
                 badge.setLetterSpacing(0.08f);
                 badge.setIncludeFontPadding(false);
@@ -882,13 +1399,12 @@ final class SettingsDialog {
                 tile.addView(badge, badgeParams);
                 addTileCaption(tile, "Live TV", theme.text);
             } else if (i == 1) {
-                tile = previewTile(new int[]{Theme.blend(theme.accent, theme.surface, 0.55f),
-                        Theme.blend(theme.accent, theme.backgroundBottom, 0.82f)}, theme.accent, false);
+                tile = previewTile(theme.accentFill(), theme.accent, false);
                 addTileIcon(tile, R.drawable.ic_star);
                 addTileCaption(tile, "Favourites", theme.text);
                 if (!favourites.isEmpty()) {
-                    TextView count = text(String.valueOf(favourites.size()), 11,
-                            theme.readableOn(theme.accent), Typeface.DEFAULT_BOLD);
+                    TextView count = text(String.valueOf(favourites.size()), 11, theme.onAccent,
+                            Typeface.DEFAULT_BOLD);
                     count.setGravity(Gravity.CENTER);
                     count.setIncludeFontPadding(false);
                     count.setFontFeatureSettings("tnum");
@@ -909,8 +1425,7 @@ final class SettingsDialog {
                 Channel channel = favourites.get(i - 3);
                 String title = channel.name.isEmpty() ? "Channel " + channel.number : channel.name;
                 int hue = Color.HSVToColor(new float[]{Math.floorMod(title.hashCode(), 360), 0.55f, 0.75f});
-                tile = previewTile(new int[]{Theme.blend(theme.surface, hue, 0.3f),
-                        Theme.blend(theme.surface, hue, 0.1f)}, hue, false);
+                tile = previewTile(theme.hueFill(hue), hue, false);
                 TextView number = text(channel.number, 20, theme.text, Typeface.DEFAULT_BOLD);
                 number.setFontFeatureSettings("tnum");
                 number.setPadding(px(8), px(6), px(8), 0);
@@ -1013,13 +1528,13 @@ final class SettingsDialog {
         cell.setClickable(true);
         cell.setDefaultFocusHighlightEnabled(false);
         cell.setPadding(px(3), px(3), px(3), px(3));
-        GradientDrawable focus = rounded(0x00000000, 18);
+        int radius = Math.max(8, Math.min(18, option.cornerRadiusDp));
+        GradientDrawable focus = rounded(0x00000000, radius + 3); // concentric with the card inside
         focus.setStroke(px(2), theme.focusRing);
         cell.setBackground(states(focus, new ColorDrawable(Color.TRANSPARENT)));
 
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        int radius = Math.max(8, Math.min(18, option.cornerRadiusDp));
         GradientDrawable cardBackground = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{option.backgroundTop, option.backgroundBottom});
         cardBackground.setCornerRadius(px(radius));
@@ -1031,7 +1546,7 @@ final class SettingsDialog {
         top.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(activity);
         titles.setOrientation(LinearLayout.VERTICAL);
-        TextView kicker = text("LIVE TV", 10, option.accent, MEDIUM);
+        TextView kicker = text("LIVE TV", 10, option.accentText, MEDIUM);
         kicker.setAllCaps(true);
         kicker.setLetterSpacing(0.1f);
         titles.addView(kicker);
@@ -1046,10 +1561,8 @@ final class SettingsDialog {
 
         LinearLayout tiles = new LinearLayout(activity);
         tiles.setClipChildren(false);
-        addThemeTile(tiles, new int[]{Theme.blend(option.live, option.surface, 0.55f),
-                Theme.blend(option.live, option.backgroundBottom, 0.85f)}, option, 0, 0, 0);
-        addThemeTile(tiles, new int[]{Theme.blend(option.accent, option.surface, 0.55f),
-                Theme.blend(option.accent, option.backgroundBottom, 0.82f)}, option, option.focusRing, 2, 8);
+        addThemeTile(tiles, option.liveFill(), option, 0, 0, 0);
+        addThemeTile(tiles, option.accentFill(), option, option.focusRing, 2, 8);
         addThemeTile(tiles, new int[]{Theme.blend(option.surface, option.text, 0.05f), option.surface},
                 option, option.outline, 1, 8);
         LinearLayout.LayoutParams tileParams = new LinearLayout.LayoutParams(MATCH, 0, 1);
@@ -1058,12 +1571,12 @@ final class SettingsDialog {
 
         LinearLayout footer = new LinearLayout(activity);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = text(option.name, 13, option.text, MEDIUM);
+        TextView name = text(option.name, 14, option.text, MEDIUM);
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         footer.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1));
         if (option.id.equals(theme.id)) {
-            TextView tick = text("✓", 14, option.accent, BOLD);
+            TextView tick = text("✓", 14, option.accentText, BOLD);
             tick.setPadding(0, 0, px(6), 0);
             footer.addView(tick);
         }
@@ -1111,7 +1624,7 @@ final class SettingsDialog {
         cell.setClickable(true);
         cell.setDefaultFocusHighlightEnabled(false);
         cell.setPadding(px(3), px(3), px(3), px(3));
-        GradientDrawable focus = rounded(0x00000000, 16);
+        GradientDrawable focus = rounded(0x00000000, Math.min(theme.cornerRadiusDp, 16));
         focus.setStroke(px(2), theme.focusRing);
         cell.setBackground(states(focus, new ColorDrawable(Color.TRANSPARENT)));
 
@@ -1131,7 +1644,7 @@ final class SettingsDialog {
             circle.addView(tick, new FrameLayout.LayoutParams(MATCH, MATCH));
         }
         content.addView(circle, new LinearLayout.LayoutParams(px(38), px(38)));
-        TextView label = text(name, 12, current ? theme.text : theme.textSecondary, MEDIUM);
+        TextView label = text(name, 14, current ? theme.text : theme.textSecondary, MEDIUM);
         label.setGravity(Gravity.CENTER);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
@@ -1234,7 +1747,7 @@ final class SettingsDialog {
             shown.append("  ");
         }
         shown.append("›");
-        shown.setSpan(new ForegroundColorSpan(theme.accent), start, shown.length(),
+        shown.setSpan(new ForegroundColorSpan(theme.accentText), start, shown.length(),
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         TextView view = value(shown.toString());
         view.setText(shown);
@@ -1322,15 +1835,15 @@ final class SettingsDialog {
         int radius = Math.min(theme.cornerRadiusDp, 16);
         GradientDrawable normal = rounded(theme.surface, radius);
         normal.setStroke(px(1), theme.outline);
-        GradientDrawable focused = rounded(Theme.blend(theme.surface, theme.accent, 0.12f), radius);
-        focused.setStroke(Math.round(1.5f * dp), theme.focusRing);
+        GradientDrawable focused = rounded(theme.tint(theme.surface, theme.accent, 0.12f), radius);
+        focused.setStroke(px(2), theme.focusRing);
         return states(focused, normal);
     }
 
     /** Accent-tinted fill and a ring while focused, transparent otherwise, for small buttons. */
     private Drawable focusBackground() {
-        GradientDrawable focused = rounded(theme.accentSoft, 12);
-        focused.setStroke(Math.round(1.5f * dp), theme.focusRing);
+        GradientDrawable focused = rounded(theme.accentSoft, Math.min(theme.cornerRadiusDp, 12));
+        focused.setStroke(px(2), theme.focusRing);
         return states(focused, new ColorDrawable(Color.TRANSPARENT));
     }
 

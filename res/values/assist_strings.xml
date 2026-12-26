@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assist_service_label">TV Home Assistant</string>
+    <!-- Shown in Android's voice input settings for AssistRecognitionService. -->
+    <string name="assist_recognition_label">TV Home voice input</string>
+</resources>

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Sets TV Home assistant's AI provider from this computer (no typing keys with the remote).
+#   tools/assistant-config.sh claude-code          # this machine's ANTHROPIC_BASE_URL + token
+#   tools/assistant-config.sh openrouter KEY [MODEL]
+#   tools/assistant-config.sh openai BASE_URL KEY MODEL
+#   tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
+set -euo pipefail
+export ANDROID_SERIAL="${ANDROID_SERIAL:-192.168.1.2:5555}"
+R=dev.tvhome/.AssistantConfigReceiver
+
+q() { printf "'%s'" "${1//\'/\'\\\'\'}"; } # quote for the device shell
+
+send() {
+    adb shell "am broadcast -n $R $*" | sed -n 's/.*data="\(.*\)"/\1/p'
+}
+
+case "${1:-}" in
+    claude-code)
+        key="${ANTHROPIC_AUTH_TOKEN:-${ANTHROPIC_API_KEY:-}}"
+        bearer=$([ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] && echo true || echo false)
+        send --es provider anthropic --es base_url "$(q "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}")" \
+            --es api_key "$(q "$key")" --es model "$(q "${ANTHROPIC_MODEL:-claude-sonnet-5-5}")" --ez bearer "$bearer" ;;
+    openrouter)
+        send --es provider openrouter --es api_key "$(q "$2")" ${3:+--es model "$(q "$3")"} ;;
+    openai)
+        send --es provider openai --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" ;;
+    anthropic)
+        send --es provider anthropic --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" \
+            --ez bearer "$([ "${5:-}" = bearer ] && echo true || echo false)" ;;
+    *)
+        sed -n '2,7p' "$0"; exit 1 ;;
+esac

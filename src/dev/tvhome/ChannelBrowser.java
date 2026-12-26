@@ -453,18 +453,18 @@ final class ChannelBrowser {
         for (int i = 0; i + 1 < pairs.length; i += 2) {
             LinearLayout item = new LinearLayout(activity);
             item.setGravity(Gravity.CENTER_VERTICAL);
-            TextView key = text(pairs[i], 11, theme.text, MEDIUM);
+            TextView key = text(pairs[i], 12, theme.text, MEDIUM);
             key.setAllCaps(true);
             key.setLetterSpacing(0.06f);
             key.setGravity(Gravity.CENTER);
             key.setPadding(px(7), px(3), px(7), px(3));
             GradientDrawable cap = new GradientDrawable();
             cap.setColor(theme.mutedFill);
-            cap.setCornerRadius(px(6));
+            cap.setCornerRadius(px(Math.min(theme.cornerRadiusDp, 6)));
             cap.setStroke(px(1), theme.outline);
             key.setBackground(cap);
             item.addView(key, new LinearLayout.LayoutParams(WRAP, WRAP));
-            TextView action = text(pairs[i + 1], 13, theme.textSecondary, Typeface.DEFAULT);
+            TextView action = text(pairs[i + 1], 14, theme.textSecondary, Typeface.DEFAULT);
             LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(WRAP, WRAP);
             actionParams.leftMargin = px(6);
             item.addView(action, actionParams);
@@ -492,7 +492,7 @@ final class ChannelBrowser {
         }
         SpannableStringBuilder typed = new SpannableStringBuilder("CH ");
         typed.setSpan(new RelativeSizeSpan(0.4f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        typed.setSpan(new ForegroundColorSpan(theme.accent), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        typed.setSpan(new ForegroundColorSpan(theme.accentText), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         typed.append(filter);
         if (digits.length() > 0 && digits.length() < MAX_DIGITS) {
             typed.append("_", new ForegroundColorSpan(Theme.blend(theme.textSecondary, theme.surface, 0.5f)),

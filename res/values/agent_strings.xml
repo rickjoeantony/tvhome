@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agent_service_label">TV Home Assistant control</string>
+    <string name="agent_service_description">Lets the TV Home assistant read what is on screen, select things and press keys, only while it carries out something you asked it to do. It also opens the assistant when you press the voice button on the remote.</string>
+</resources>

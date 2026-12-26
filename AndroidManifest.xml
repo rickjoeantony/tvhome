@@ -3,7 +3,7 @@
     package="dev.tvhome">
 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Channel logos only: LogoCache downloads them once from Airtel's image CDN. -->
+    <!-- Channel logos from Airtel's image CDN, and the assistant's AI provider. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Custom wallpaper sent with LocalSend: tvhome-wallpaper.jpg in Pictures or Download. Granted over adb. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -12,23 +12,51 @@
     <uses-permission android:name="android.permission.READ_TV_LISTINGS" />
     <!-- Uninstall from the app menu: the system dialog closes at once without it on target SDK 28+. -->
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <!-- Assistant: the remote's mic through the speech recogniser. Granted over adb. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Assistant: settings it may change for you (secure settings granted over adb only). -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
-    <!-- Android 11+ package visibility: every app with a MAIN activity, plus the Airtel IPTV app. -->
+    <!-- Android 11+ package visibility: launchable apps, the Airtel IPTV app, and the services and
+         handlers the assistant uses (speech recogniser, text to speech, links, in-app search). -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
         </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEARCH" />
+        </intent>
         <package android:name="com.airtel.tv" />
+        <package android:name="com.google.android.katniss" />
+        <package android:name="com.google.android.tts" />
     </queries>
 
+    <!-- Cleartext: the assistant may use an AI server on the LAN (Ollama, LM Studio) over http. -->
     <application
         android:label="TV Home"
         android:icon="@drawable/ic_launcher"
         android:banner="@drawable/banner"
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
         <activity
             android:name=".HomeActivity"
@@ -45,6 +73,33 @@
             </intent-filter>
         </activity>
 
+        <!-- Own task, so it opens over the app you are watching and the agent's keys reach that app
+             once it closes. -->
+        <activity
+            android:name=".AssistantActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.tvhome.assistant"
+            android:excludeFromRecents="true"
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- adb only (DUMP): sets the assistant's provider and key from a computer. -->
+        <receiver
+            android:name=".AssistantConfigReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <!-- The Home key: com.airtel.tv's priority-2 HOME filter outranks any sideloaded launcher. -->
         <service
             android:name=".HomeKeyService"
@@ -58,6 +113,49 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/home_key_service" />
+        </service>
+
+        <!-- The assistant's hands: reads the screen, presses keys and shows its progress card. -->
+        <service
+            android:name=".AgentService"
+            android:label="@string/agent_service_label"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/agent_service" />
+        </service>
+
+        <!-- The remote's voice button: the ASSISTANT role holder's voice interaction service runs on
+             every press, so holding the role is what replaces Google Assistant. -->
+        <service
+            android:name=".AssistService"
+            android:label="@string/assist_service_label"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/assist_service" />
+        </service>
+        <service
+            android:name=".AssistSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+        <!-- Holding the role also makes this the system recogniser; it forwards to Google's. -->
+        <service
+            android:name=".AssistRecognitionService"
+            android:label="@string/assist_recognition_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </service>
     </application>
 </manifest>

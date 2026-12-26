@@ -24,8 +24,8 @@ import android.widget.ImageView;
 
 /**
  * A rounded home-screen tile. Focused, it grows (by Prefs.focusScale, unless motion is reduced) and
- * gets a ring and a soft glow, drawn just outside its edge past a dark gap so they show on white
- * app banners too; its ancestors must not clip children. Its art is dimmed a little at rest. It also
+ * gets a ring and a soft glow, drawn just outside its edge past a 2 dp gap of background so they
+ * show on white app banners too; its ancestors must not clip children. Its art is dimmed a little at rest. It also
  * carries the text the shelf shows while it's focused.
  */
 final class TileView extends FrameLayout {

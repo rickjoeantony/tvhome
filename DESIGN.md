@@ -37,14 +37,15 @@ Reference values: tv-material3 `CardDefaults` uses focused scale **1.1**, a **3 
 
 | Property | Value |
 |---|---|
-| Scale | **1.10** for 160×90 tiles. 1.05 for anything ≥ 300 dp wide and for buttons and chips |
+| Scale | **1.10** for 160×90 tiles (the Focus zoom setting: 1, 1.05, 1.10 or 1.15). 1.05 for the channel tabs. Settings and menu rows don't zoom |
 | Pressed | 1.04 in 120 ms, back to 1.10 in 200 ms |
-| Ring | **3 dp** stroke, **2 dp** outside the tile, radius = tile radius + 2 (concentric). Colour = `accent` |
-| Glow | 12 dp soft halo outside the ring. Colour = dominant colour of the focused banner (fallback `accent`), alpha 0x40–0x70 |
+| Ring | **2 dp** stroke past a **2 dp** gap of background, radius = tile radius + gap (concentric). Colour = `focusRing`, at least 3:1 on both background ends and `surface` |
+| Ring on rows, buttons, fields | **2 dp** stroke on the edge plus an accent `Theme.tint` fill (Settings, menus); the search field lifts its fill instead |
+| Glow | 4 bands of 2 dp outside the ring (8 dp in all). Colour = dominant colour of the focused banner (fallback `accent`); alpha follows the Glow setting (`0x80 × strength / 60`) |
 | Unfocused | No ring. Optional 10% black scrim via `ImageView.setColorFilter(0x1A000000, SRC_ATOP)` |
 | Z-order | `setTranslationZ(1)` on focus. Never `bringToFront()`, which calls `requestLayout()` |
 
-Draw the ring and glow **once**, in a single floating highlight View that translates between tiles. Do not draw them per tile.
+Draw the ring and glow **once**: only the focused tile draws them, in `TileView.onDrawForeground`, so unfocused tiles cost nothing extra.
 
 ## 3. Motion rules
 
@@ -60,7 +61,9 @@ static final TimeInterpolator GLIDE = t -> (float) (1 - Math.exp(-7 * t) * Math.
 | Key repeat (`event.getRepeatCount() > 0`) | **≤ 90 ms** or snap; skip the shelf animation | linear |
 | Shelf text swap | fade out and move 12 dp in 100 ms, fade in in 180 ms | EASE |
 | Ambient glow colour | `ArgbEvaluator` over 360 ms; alpha dips to 0.35, then returns to 1 over 500 ms | EASE |
-| Theme switch | crossfade over a snapshot of the old background, 300 ms | EASE |
+| Theme switch | none: Home recreates when Settings closes; Settings redraws itself and Home's window background at once | – |
+
+Reduced motion (`Prefs.reducedMotion`) turns off every zoom, fade, slide and focus-driven smooth scroll (`setSmoothScrollingEnabled(false)` on every `ScrollView` and `HorizontalScrollView`).
 
 Never move focus without user input ([HIG Focus](https://developer.apple.com/design/human-interface-guidelines/focus-and-selection)).
 
@@ -74,41 +77,45 @@ Stock Android 14 ships **variable Roboto**. The families available are `sans-ser
 | Date / greeting | 14 | 500 | textSecondary | titleSmall |
 | Shelf title | 28 | 500 | text | headlineMedium 28 |
 | Shelf meta | 14 | 400 | textSecondary | bodyMedium |
-| Row title | 16 | 500, letterSpacing 0.02 | text at 85% | titleMedium 16/500 |
+| Row title | 16 | 500, letterSpacing 0.02 | text at 85% (100% on light themes) | titleMedium 16/500 |
 | Tile label | 14 (min 12) | 500 | text | labelLarge |
 | Channel number | 24 | 700, tnum | text | headlineSmall |
-| Channel name | 13 | 500 | text | – |
-| LIVE badge | 11 | 700, CAPS, letterSpacing 0.08 | onLive | labelSmall |
+| Channel name | 14 | 500 | text | – |
+| LIVE badge, counts, kickers, key caps | 12 | 500–700, CAPS, letterSpacing 0.08–0.16 | onLive / accentText / text | labelSmall |
+| Details, hints, captions | 14 | 400–500 | textSecondary | bodyMedium |
 
-Use weights below 300 only at 28 sp and above.
+Use weights below 300 only at 28 sp and above. Minimums: **12 sp** for caps labels and badges, **14 sp** for any sentence (details, hints, captions). Tile text scales with the tile and the UI scale setting but stays at 12 sp or more. The miniatures in Settings (Appearance preview, theme cards) are pictures of Home and may go to 10 sp.
 
 ## 5. Colour tokens
 
-Derived tokens, not stored per theme:
-- `onLive` is whichever of `#FFFFFF` or `#111111` contrasts more with `live`.
-- The ring is `accent`.
-- The divider is `text` at 8%.
+Each theme stores `backgroundTop`, `backgroundBottom`, `surface`, `accent`, `text`, `textSecondary`, `live`, the corner radius and `focusRing`. The rice palettes come from their official sources: [Catppuccin](https://github.com/catppuccin/palette), [Rosé Pine](https://github.com/rose-pine/palette), [Tokyo Night](https://github.com/folke/tokyonight.nvim), [Gruvbox](https://github.com/morhetz/gruvbox), [Everforest](https://github.com/sainnhe/everforest/blob/master/palette.md), [Nord](https://www.nordtheme.com/docs/colors-and-palettes), [Dracula](https://draculatheme.com/contribute) and [Solarized](https://ethanschoonover.com/solarized/), with tile surfaces and secondary text lifted where the original is too close to the background. Current hex values and every contrast ratio for all 19 themes and all accent overrides are in [THEME_AUDIT.md](THEME_AUDIT.md), tables A to G.
+
+Base pairs every theme must meet: `text` 4.5:1 and `textSecondary` 3:1 on both background ends, `surface`, `raised` and `panel`. The focus ring must reach 3:1 on both background ends.
+
+Derived tokens (`Theme.java`) are computed, never stored. Use them rather than mixing colours in screen code:
+
+| Token | Rule |
+|---|---|
+| `onAccent`, `onLive` | Whichever of `text`, `backgroundBottom`, white or black contrasts most with the fill |
+| `accentText` | `accent` moved towards `text` until 4.5:1 on both background ends and `surface`. Use it for any accent-coloured **text**: kickers, CH prefix, chevrons, ticks, status lines. Fills, rings and dots keep `accent` |
+| Custom accent (`accentFor`) | The picked colour, made opaque and moved towards `text` until 3:1 on both background ends and `surface`. It becomes both `accent` and `focusRing`. The swatches show this adjusted colour |
+| `raised`, `logoBand`, `mutedFill` | `surface` mixed with `text` at 6 %, 8 % and 10 % |
+| `outline` | `text` at 14 % (decorative hairline) |
+| `panel` | `backgroundBottom` to `surface`, 60 % (85 % on light themes): menus and dialogs |
+| `accentSoft`, `tint(base, colour, amount)` | `base` tinted with `colour`, less where `text` would fall under 4.5:1 or `textSecondary` under 3:1. Used for chips, badges and focused rows (Settings 12 %, menus 16 %) |
+| `liveFill`, `accentFill`, `hueFill(hue)` | Tile gradients for Live TV, Favourites and channel tiles, moved towards `surface` until a bottom-left title reads at 4.5:1 |
+| `glow` | `accent` at 50 % alpha, scaled by the Glow setting |
+
+Screen rules built on the tokens:
 - The bottom scrim fades from transparent to `backgroundBottom`.
-
-The last four columns are WCAG contrast ratios, computed for this doc. Hex values come from the official palette sources: [Catppuccin](https://github.com/catppuccin/palette), [Rosé Pine](https://github.com/rose-pine/palette), [Tokyo Night](https://github.com/folke/tokyonight.nvim), [Gruvbox](https://github.com/morhetz/gruvbox), [Everforest](https://github.com/sainnhe/everforest/blob/master/palette.md), [Nord](https://www.nordtheme.com/docs/colors-and-palettes) and [Dracula](https://draculatheme.com/contribute). `*` marks a value derived for contrast that is not in the original palette.
-
-| Theme | bgTop | bgBottom | surface | accent | text | textSecondary | live | text/surf | sec/bg | accent/bg | onLive |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| OLED Black | `#000000` | `#000000` | `#121212` | `#FFFFFF` | `#FFFFFF` | `#9E9E9E` | `#E50914` | 18.7 | 7.8 | 21 | white 4.8 |
-| Midnight (current) | `#101418` | `#000000` | `#1C2127` | `#4F8CFF` | `#FFFFFF` | `#A8B0BA` | `#E50914` | 16.2 | 8.4 | 5.7 | white 4.8 |
-| Airtel Red | `#1E0A0C` | `#060203` | `#2A1417` | `#FF3B3B` | `#FFFFFF` | `#C7B3B5` | `#E40000` | 17.3 | 9.6 | 5.4 | white 4.9 |
-| Catppuccin Mocha | `#1E1E2E` | `#11111B` | `#313244` | `#CBA6F7` | `#CDD6F4` | `#A6ADC8` | `#F38BA8` | 8.7 | 7.4 | 8.1 | dark 8.2 |
-| Catppuccin Latte | `#EFF1F5` | `#DCE0E8` | `#FFFFFF`* | `#8839EF` | `#4C4F69` | `#5C5F77` | `#D20F39` | 8.0 | 5.5 | 4.8 | white 5.4 |
-| Nord | `#2E3440` | `#242933`* | `#3B4252` | `#88C0D0` | `#ECEFF4` | `#B1B7C3`* | `#BF616A` | 8.7 | 6.2 | 6.2 | dark 4.6 |
-| Tokyo Night | `#1A1B26` | `#0C0E14` | `#292E42` | `#7AA2F7` | `#C0CAF5` | `#A9B1D6` | `#F7768E` | 8.3 | 8.1 | 6.8 | dark 7.1 |
-| Gruvbox Dark | `#282828` | `#1D2021` | `#3C3836` | `#FABD2F` | `#EBDBB2` | `#BDAE93` | `#FB4934` | 8.5 | 6.8 | 8.7 | dark 5.5 |
-| Rosé Pine | `#1F1D2E` | `#191724` | `#26233A` | `#EBBCBA` | `#E0DEF4` | `#908CAA` | `#EB6F92` | 11.5 | 5.1 | 9.8 | dark 6.5 |
-| Dracula | `#282A36` | `#191A21` | `#343746` | `#BD93F9` | `#F8F8F2` | `#ADB5CB`* | `#FF5555` | 11.1 | 6.9 | 5.9 | dark 6.0 |
-| Everforest Dark | `#2D353B` | `#232A2E` | `#343F44` | `#A7C080` | `#D3C6AA` | `#9DA9A0` | `#E67E80` | 6.4 | 5.1 | 6.2 | dark 6.9 |
+- The ambient glow never takes the shelf text under 4.5:1 / 3:1 (`GlowView.readableAlpha`). On light themes it is a pale tint, so it brightens the page.
+- Wallpapers get a legibility floor (`Wallpaper.legibleDim`). The dim rises past the user's setting, up to 90 %, until nine in ten points of the picture keep `text` at 4.5:1 and `textSecondary` at 3:1.
+- Translucent panels keep `surface` at 80 %. With the floor above, text on them still meets its target.
 
 Notes:
 - `#E40000` for Airtel is an approximation, not an official brand spec.
 - Dracula's comment colour `#6272A4` reaches only 2.5:1 on a tile, so it was lifted.
+- Solarized's tile is `#0A4050`, a shade under `#0B4252`, so its blue ring and toggles keep 3:1 on it.
 - Keep Latte opt-in. Google advises against white backgrounds on TV because they glare and draw more power ([colour on TV](https://developer.android.com/design/ui/tv/guides/foundations/color-on-tv)).
 - Dither every gradient (`Paint.setDither(true)`) because TVs band ([colour on TV](https://developer.android.com/design/ui/tv/guides/foundations/color-on-tv)).
 
@@ -118,6 +125,10 @@ Notes:
    - Render one 480×270 white `RadialGradient` mask once, centred at (0.28 w, 0.22 h) with radius 0.65 w and alpha stops 0x5C, 0x26, 0x00.
    - Stretch it full screen (`Gravity.FILL`) and recolour it with `setTint()` on each focus change. Nothing is redrawn or uploaded again.
    - Call `forceHasOverlappingRendering(false)` on it so fades stay cheap.
+   - As built (`GlowView`):
+     - The mask covers the top-left 75 × 60 % of the screen, with alpha stops 0x4A and 0x20 at Medium, scaled by the Glow setting.
+     - It is recoloured through a colour filter.
+     - Each colour's paint alpha is capped so the shelf text keeps 4.5:1, and 3:1 for secondary text, over `backgroundTop`.
 2. **Dominant colour without AndroidX Palette** (CleanYourTV `AppAdapter.dominantColor`):
    - Draw the banner or icon into a 24×24 bitmap and run `getPixels`.
    - Skip pixels with alpha < 128, saturation < 0.3 or value < 0.25.
@@ -147,7 +158,7 @@ Notes:
    - 4, 5 or 6 columns.
    - 12 h or 24 h clock.
    - Glow on or off.
-   - Wallpaper image: bake the dim into a 1280×720 bitmap rather than using an overlay View.
+   - Wallpaper image: bake the dim into a 1280×720 bitmap rather than using an overlay View. As built, the bitmap is screen-sized, and bright pictures get extra dim so text stays readable (§5).
 
 Wolf Launcher was not reviewed because its listing was unavailable.
 
@@ -180,15 +191,17 @@ Wolf Launcher was not reviewed because its listing was unavailable.
 
 **Do**
 - Keep text and tiles inside the 48/24 dp safe area. Let the background, glow and bleeding rows reach the screen edge.
-- Give every focus ring at least 3:1 contrast against the background, and text at least 4.5:1 (the table above passes).
-- Use a single floating highlight and a single ambient glow View, recoloured with `setTint`.
+- Give every focus ring at least 3:1 contrast against the background, text at least 4.5:1 and secondary text at least 3:1, on every theme and accent (THEME_AUDIT.md). Draw with the derived tokens in §5 rather than mixing colours in screen code.
+- Draw rings and glow only on the focused view, and use a single ambient glow View recoloured through its paint.
+- Follow the Corner radius setting everywhere with `Math.min(theme.cornerRadiusDp, n)`. Only pill shapes (search field, theme pill, toggles) stay round.
 - Shorten animations to 90 ms or less during key repeat.
 - Test in the TV's Standard picture mode ([colour on TV](https://developer.android.com/design/ui/tv/guides/foundations/color-on-tv)).
 
 **Don't**
 - Use blur, `RenderEffect`, per-tile shadows, video or Lottie backgrounds, or `clipPath`.
 - Call `bringToFront()`, change layout params or use wrap_content text that changes on focus.
-- Use text below 12 sp, or weights below 300 under 28 sp.
+- Use text below 12 sp (14 sp for sentences), or weights below 300 under 28 sp.
+- Use raw `accent` for text, or `textSecondary` on tile gradients (`liveFill`, `accentFill`, `hueFill` only guarantee `text`).
 - Default to a white background.
 - Use 300/500 ms Material timings on key repeat.
 - Move focus without user input.

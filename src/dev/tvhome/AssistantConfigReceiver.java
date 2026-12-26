@@ -1,0 +1,47 @@
+package dev.tvhome;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+/**
+ * Sets up the assistant's AI provider from a computer, so a long API key needn't be typed with the
+ * remote. Only callers holding DUMP (adb shell) can reach it; tools/assistant-setup.sh sends:
+ *
+ *   am broadcast -n dev.tvhome/.AssistantConfigReceiver --es provider anthropic
+ *       --es base_url https://... --es api_key ... --es model ... --ez bearer true
+ *
+ * Every extra is optional; provider defaults to the current one.
+ */
+public final class AssistantConfigReceiver extends BroadcastReceiver {
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        String provider = intent.getStringExtra("provider");
+        if (provider == null) {
+            provider = AgentPrefs.provider(context);
+        } else if (!provider.equals(AgentPrefs.ANTHROPIC) && !provider.equals(AgentPrefs.OPENAI)
+                && !provider.equals(AgentPrefs.OPENROUTER)) {
+            setResultData("unknown provider " + provider);
+            return;
+        }
+        AgentPrefs.setProvider(context, provider);
+        if (intent.hasExtra("base_url")) {
+            AgentPrefs.setBaseUrl(context, provider, intent.getStringExtra("base_url"));
+        }
+        if (intent.hasExtra("api_key")) {
+            AgentPrefs.setApiKey(context, provider, intent.getStringExtra("api_key"));
+        }
+        if (intent.hasExtra("model")) {
+            AgentPrefs.setModel(context, provider, intent.getStringExtra("model"));
+        }
+        if (intent.hasExtra("bearer")) {
+            AgentPrefs.setAnthropicBearer(context, intent.getBooleanExtra("bearer", false));
+        }
+        if (intent.hasExtra("free_only")) {
+            AgentPrefs.setFreeOnly(context, intent.getBooleanExtra("free_only", true));
+        }
+        setResultData(provider + " " + AgentPrefs.baseUrl(context, provider) + " "
+                + AgentPrefs.model(context, provider) + (AgentPrefs.configured(context) ? " ready" : " needs a key"));
+    }
+}

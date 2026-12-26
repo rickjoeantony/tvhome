@@ -1,0 +1,568 @@
+package dev.tvhome;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Resources;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.tts.TextToSpeech;
+import android.util.Log;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Runs one spoken or typed request through the chosen model: the model asks for tools, AgentTools
+ * runs them on the TV, and the results go back until the model answers in words. One per process,
+ * so a follow-up within three minutes ("no, the other one") still has the conversation, whether it
+ * comes from the assistant panel or the voice button. Also owns the yes/no confirm that risky tools
+ * block on, and the TextToSpeech that reads replies when the panel has already closed.
+ */
+final class AgentLoop {
+
+    interface Listener {
+        /** All called on the main thread. */
+        void onStatus(String text);
+
+        void onStep(String toolName, String args, String result);
+
+        void onReply(String text);
+
+        void onError(String message);
+    }
+
+    private static final String TAG = "TVHome";
+    private static final long FOLLOW_UP_MS = 3 * 60 * 1000;
+    private static final long CONFIRM_MS = 30 * 1000;
+    private static final long TTS_IDLE_MS = 60 * 1000;
+    /** Requests kept in the conversation, the current one included. */
+    private static final int KEEP_REQUESTS = 4;
+    /** Tool results from earlier steps are cut to this; the newest stay whole. */
+    private static final int OLD_RESULT_CHARS = 1200;
+
+    private static final String PROMPT = "You are the assistant built into TV Home, the launcher on"
+            + " this Airtel Xstream Android TV box (Android 14, 1920x1080, D-pad remote, no touch)."
+            + " The user talks to you from across the room with the remote's voice button. You"
+            + " control the TV through the tools.\n"
+            + "- Act, don't explain: do what was asked with the tools, then say what you did.\n"
+            + "- Prefer direct tools (tune_channel, launch_app, search_in_app, open_url,"
+            + " media_control, set_volume) over pressing keys one at a time.\n"
+            + "- After navigating or opening something, call get_screen to check where you are"
+            + " before the next step.\n"
+            + "- Live TV channels play only in the Airtel TV app: use list_channels and"
+            + " tune_channel for them.\n"
+            + "- Your reply is shown on the TV and read aloud: one or two short sentences, plain"
+            + " text, no markdown or lists.\n"
+            + "- Ask for confirmation only before destructive actions (uninstalling, clearing data,"
+            + " deleting files, factory reset). Otherwise just do it.\n"
+            + "- If something fails, try another way once or twice, then say what went wrong.";
+
+    private static AgentLoop instance;
+
+    private final Context app;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private AgentTools tools;
+
+    /** The conversation so far, in consistent states only: never a tool call without its result. */
+    private final List<LlmClient.Message> history = new ArrayList<>();
+    private long lastTurnAt;
+    /** Bumped by every run and cancel; a worker whose number is stale stops and reports nothing. */
+    private volatile int generation;
+    private Thread worker;
+    private String skill;
+
+    private volatile Confirmation confirmation;
+    private Runnable confirmListener;
+
+    private TextToSpeech tts;
+    private boolean ttsReady;
+    private String ttsPending;
+    private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
+
+    private static final class Confirmation {
+        final String question;
+        final CountDownLatch answered = new CountDownLatch(1);
+        volatile boolean yes;
+
+        Confirmation(String question) {
+            this.question = question;
+        }
+    }
+
+    static synchronized AgentLoop get(Context c) {
+        if (instance == null) {
+            instance = new AgentLoop(c.getApplicationContext());
+        }
+        return instance;
+    }
+
+    private AgentLoop(Context app) {
+        this.app = app;
+    }
+
+    // --- Runs ------------------------------------------------------------------------------------
+
+    /** Starts request on a background thread, cancelling any run still going. Main thread only. */
+    void run(String request, Listener listener) {
+        cancel();
+        if (tools == null) {
+            tools = new AgentTools(app);
+            tools.setConfirm(this::confirm);
+        }
+        int run = generation;
+        worker = new Thread(() -> loop(run, request, listener), "assistant");
+        worker.start();
+    }
+
+    /** Stops the current run; it reports nothing more. Main thread only. */
+    void cancel() {
+        generation++;
+        if (worker != null) {
+            worker.interrupt(); // ends a confirm or wait; an HTTP call finishes and is dropped
+            worker = null;
+        }
+    }
+
+    /** Cancels and forgets the conversation. Main thread only. */
+    void reset() {
+        cancel();
+        synchronized (this) {
+            history.clear();
+            lastTurnAt = 0;
+        }
+    }
+
+    /** Finished requests and their replies from the last three minutes, oldest first. */
+    synchronized List<String[]> recentTurns() {
+        List<String[]> turns = new ArrayList<>();
+        if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
+            return turns;
+        }
+        String request = null;
+        for (LlmClient.Message m : history) {
+            if (isRequest(m)) {
+                request = m.text;
+            } else if ("assistant".equals(m.role) && (m.toolCalls == null || m.toolCalls.isEmpty())
+                    && request != null) {
+                turns.add(new String[]{request, m.text == null ? "" : m.text});
+                request = null;
+            }
+        }
+        return turns;
+    }
+
+    private void loop(int run, String request, Listener listener) {
+        LlmClient.Config config = AgentPrefs.config(app);
+        if (!AgentPrefs.configured(app)) {
+            post(run, () -> listener.onError("Add your " + name(config.provider)
+                    + " API key in TV Home Settings > Assistant."));
+            return;
+        }
+        List<LlmClient.Message> messages;
+        synchronized (this) {
+            if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
+                history.clear();
+            }
+            messages = new ArrayList<>(history);
+        }
+        messages.add(LlmClient.Message.user(request));
+        int maxSteps = AgentPrefs.maxSteps(app);
+        try {
+            List<LlmClient.Tool> toolList = tools.tools();
+            for (int step = 0; step < maxSteps; step++) {
+                if (run != generation) {
+                    return;
+                }
+                post(run, () -> listener.onStatus("Thinking"));
+                trim(messages);
+                LlmClient.Reply reply = LlmClient.chat(config, systemPrompt(), messages, toolList);
+                if (run != generation) {
+                    return;
+                }
+                List<LlmClient.ToolCall> calls = reply.toolCalls;
+                if (calls == null || calls.isEmpty()) {
+                    String text = reply.text == null || reply.text.trim().isEmpty() ? "Done." : reply.text.trim();
+                    messages.add(LlmClient.Message.assistant(text, null));
+                    commit(run, messages);
+                    post(run, () -> listener.onReply(text));
+                    return;
+                }
+                messages.add(LlmClient.Message.assistant(reply.text, calls));
+                for (LlmClient.ToolCall call : calls) {
+                    if (run != generation) {
+                        return;
+                    }
+                    post(run, () -> listener.onStatus(describe(call.name, call.argsJson)));
+                    LlmClient.Message result = runTool(call);
+                    messages.add(result);
+                    String resultText = result.text;
+                    post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
+                }
+                commit(run, messages);
+            }
+            post(run, () -> listener.onError("I stopped after " + maxSteps
+                    + " steps without finishing. Try a more specific request."));
+        } catch (LlmClient.LlmException e) {
+            post(run, () -> listener.onError(explain(e, config)));
+        } catch (RuntimeException e) {
+            // A bug in a tool or a reply parser must not take the launcher's process down with it.
+            Log.w(TAG, "Assistant run failed", e);
+            post(run, () -> listener.onError("Something went wrong: " + clip(String.valueOf(e.getMessage()), 120)));
+        }
+    }
+
+    private LlmClient.Message runTool(LlmClient.ToolCall call) {
+        try {
+            LlmClient.Message result = tools.run(call);
+            if (result != null) {
+                return result;
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Tool " + call.name + " failed", e);
+            return LlmClient.Message.toolResult(call.id, call.name, "Error: " + e);
+        }
+        return LlmClient.Message.toolResult(call.id, call.name, "No result");
+    }
+
+    /** Saves messages as the conversation, unless this run was cancelled meanwhile. */
+    private synchronized void commit(int run, List<LlmClient.Message> messages) {
+        if (run == generation) {
+            history.clear();
+            history.addAll(messages);
+            lastTurnAt = System.currentTimeMillis();
+        }
+    }
+
+    private void post(int run, Runnable callback) {
+        main.post(() -> {
+            if (run == generation) {
+                callback.run();
+            }
+        });
+    }
+
+    /** Keeps the request small: the last few requests, one image, and short results from earlier steps. */
+    private static void trim(List<LlmClient.Message> messages) {
+        int requests = 0;
+        for (int i = messages.size() - 1; i > 0; i--) {
+            if (isRequest(messages.get(i)) && ++requests == KEEP_REQUESTS) {
+                messages.subList(0, i).clear();
+                break;
+            }
+        }
+        int lastAssistant = -1;
+        for (int i = messages.size() - 1; i >= 0 && lastAssistant < 0; i--) {
+            if ("assistant".equals(messages.get(i).role)) {
+                lastAssistant = i;
+            }
+        }
+        boolean imageKept = false;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            LlmClient.Message m = messages.get(i);
+            if (m.imageBase64 != null) {
+                if (imageKept) {
+                    m.imageBase64 = null;
+                    m.imageMime = null;
+                }
+                imageKept = true;
+            }
+            if (i < lastAssistant && "tool".equals(m.role) && m.text != null
+                    && m.text.length() > OLD_RESULT_CHARS) {
+                m.text = m.text.substring(0, OLD_RESULT_CHARS) + "\n[cut]";
+            }
+        }
+    }
+
+    private static boolean isRequest(LlmClient.Message m) {
+        return "user".equals(m.role) && m.toolCallId == null;
+    }
+
+    // --- Prompt ----------------------------------------------------------------------------------
+
+    private String systemPrompt() {
+        StringBuilder prompt = new StringBuilder(PROMPT);
+        prompt.append("\n\nNow: ")
+                .append(new SimpleDateFormat("EEEE d MMMM yyyy, HH:mm zzz", Locale.US).format(new Date()));
+        prompt.append("\nForeground app: ").append(foreground());
+        String skillText = skill();
+        if (!skillText.isEmpty()) {
+            prompt.append("\n\n").append(skillText);
+        }
+        return prompt.toString();
+    }
+
+    private static String foreground() {
+        AgentService service = AgentService.instance();
+        if (service == null) {
+            return "unknown (TV Home's agent accessibility service is off, so reading and clicking"
+                    + " the screen may not work)";
+        }
+        String shown = service.foreground();
+        // Right after the panel closes, the last window event can still be the panel itself.
+        if (shown == null || shown.isEmpty() || shown.contains("AssistantActivity")) {
+            return "unknown, call get_screen";
+        }
+        return shown;
+    }
+
+    /** res/raw/tv_skill, looked up by name so TV Home builds without it. */
+    private String skill() {
+        if (skill == null) {
+            int id = app.getResources().getIdentifier("tv_skill", "raw", app.getPackageName());
+            skill = id == 0 ? "" : readRaw(id);
+        }
+        return skill;
+    }
+
+    private String readRaw(int id) {
+        try (InputStream in = app.getResources().openRawResource(id)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                out.write(buffer, 0, n);
+            }
+            return out.toString("UTF-8").trim();
+        } catch (IOException | Resources.NotFoundException e) {
+            return "";
+        }
+    }
+
+    // --- Messages --------------------------------------------------------------------------------
+
+    /** A short line for the TV while a tool runs, e.g. "Pressing DOWN x3" or "Opening YouTube". */
+    static String describe(String tool, String argsJson) {
+        JSONObject a;
+        try {
+            a = new JSONObject(argsJson == null || argsJson.trim().isEmpty() ? "{}" : argsJson);
+        } catch (JSONException e) {
+            a = new JSONObject();
+        }
+        switch (tool == null ? "" : tool) {
+            case "press_key": {
+                String key = arg(a, "key", "keycode", "name").toUpperCase(Locale.ROOT)
+                        .replace("KEYCODE_", "").replace("DPAD_", "");
+                int times = a.optInt("times", a.optInt("count", a.optInt("repeat", 1)));
+                return "Pressing " + or(key, "a key") + (times > 1 ? " x" + times : "");
+            }
+            case "launch_app": return "Opening " + or(arg(a, "name_or_package", "name", "package"), "an app");
+            case "open_url": return "Opening " + or(host(arg(a, "url")), "a web page");
+            case "search_in_app": {
+                String in = arg(a, "app", "name", "package");
+                String query = arg(a, "query", "text");
+                return "Searching" + (in.isEmpty() ? "" : " " + in) + (query.isEmpty() ? "" : " for " + query);
+            }
+            case "tune_channel": return "Tuning to " + or(arg(a, "channel", "number", "name", "query"), "a channel");
+            case "list_channels": return "Looking up channels";
+            case "list_apps": return "Checking installed apps";
+            case "get_screen": return "Reading the screen";
+            case "click": return "Selecting an item";
+            case "click_text": return "Selecting " + or(quoted(arg(a, "text")), "an item");
+            case "type_text": return "Typing " + or(quoted(arg(a, "text")), "text");
+            case "scroll": return "Scrolling " + or(arg(a, "direction"), "down");
+            case "open_guide": return "Opening the TV guide";
+            case "set_volume": {
+                String level = arg(a, "level");
+                int delta = a.optInt("delta", 0);
+                return !level.isEmpty() ? "Setting the volume to " + level
+                        : delta != 0 ? "Turning the volume " + (delta > 0 ? "up" : "down") : "Setting the volume";
+            }
+            case "media_control": return capitalised(or(arg(a, "action", "command"), "media key").replace('_', ' '));
+            case "open_settings": return "Opening settings";
+            case "adb_shell": return "Running a system command";
+            case "wait": return "Waiting";
+            case "set_theme": return "Changing the theme";
+            default: return capitalised(or(tool, "Working").replace('_', ' '));
+        }
+    }
+
+    private static String arg(JSONObject args, String... names) {
+        for (String name : names) {
+            String value = args.optString(name, "").trim();
+            if (!value.isEmpty()) {
+                return value;
+            }
+        }
+        return "";
+    }
+
+    private static String or(String value, String fallback) {
+        return value == null || value.isEmpty() ? fallback : value;
+    }
+
+    private static String quoted(String text) {
+        return text.isEmpty() ? "" : "“" + clip(text, 40) + "”";
+    }
+
+    private static String host(String url) {
+        String rest = url.replaceFirst("^[a-zA-Z]+://", "");
+        int end = rest.indexOf('/');
+        return end < 0 ? rest : rest.substring(0, end);
+    }
+
+    private static String capitalised(String text) {
+        return text.isEmpty() ? text : Character.toUpperCase(text.charAt(0)) + text.substring(1);
+    }
+
+    private static String clip(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max - 1) + "…";
+    }
+
+    private static String name(String provider) {
+        switch (provider) {
+            case AgentPrefs.ANTHROPIC: return "Claude";
+            case AgentPrefs.OPENAI: return "OpenAI";
+            default: return "OpenRouter";
+        }
+    }
+
+    /** What went wrong, in words someone on the sofa can act on. */
+    private static String explain(LlmClient.LlmException e, LlmClient.Config config) {
+        String name = name(config.provider);
+        String detail = e.getMessage() == null ? "" : e.getMessage();
+        if (e.status == 0 && detail.startsWith("Network error")) { // LlmClient's words for an IOException
+            return "I can't reach " + name + ". Check the TV's internet connection.";
+        }
+        switch (e.status) {
+            case 401:
+            case 403:
+                return name + " didn't accept the API key. Check it in TV Home Settings > Assistant.";
+            case 402:
+                return name + " says the account is out of credit. Add credit, or pick a free model"
+                        + " in TV Home Settings > Assistant.";
+            case 404:
+                return name + " doesn't know the model " + config.model
+                        + ". Pick another in TV Home Settings > Assistant.";
+            case 429:
+                return name + " is rate limiting requests. Wait a minute, or pick another model.";
+            default:
+                return name + " failed" + (detail.isEmpty() ? "." : ": " + clip(detail, 160));
+        }
+    }
+
+    // --- Confirm ---------------------------------------------------------------------------------
+
+    /**
+     * AgentTools' yes/no, on the agent thread: shows the question in AssistantActivity (opening it
+     * if it's closed) and waits for an answer. No answer in 30 s, or a cancel, counts as no.
+     */
+    private boolean confirm(String question) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return false; // never block the UI thread
+        }
+        Confirmation asked = new Confirmation(question);
+        confirmation = asked;
+        main.post(() -> {
+            try {
+                // Delivered to onNewIntent when the panel is already up.
+                app.startActivity(new Intent(app, AssistantActivity.class)
+                        .putExtra(AssistantActivity.EXTRA_CONFIRM, true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Can't show the confirm", e);
+                answerConfirm(false);
+            }
+        });
+        try {
+            asked.answered.await(CONFIRM_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (confirmation == asked) {
+            confirmation = null;
+        }
+        main.post(() -> {
+            if (confirmListener != null) {
+                confirmListener.run();
+            }
+        });
+        return asked.yes;
+    }
+
+    /** The question a tool is waiting on, or null. */
+    String pendingConfirm() {
+        Confirmation asked = confirmation;
+        return asked == null ? null : asked.question;
+    }
+
+    void answerConfirm(boolean yes) {
+        Confirmation asked = confirmation;
+        if (asked != null) {
+            asked.yes = yes;
+            asked.answered.countDown();
+        }
+    }
+
+    /** Runs on the main thread when a question is answered or times out; null to stop. */
+    void setConfirmListener(Runnable listener) {
+        confirmListener = listener;
+    }
+
+    Runnable confirmListener() {
+        return confirmListener;
+    }
+
+    // --- Speech ----------------------------------------------------------------------------------
+
+    /**
+     * Reads text aloud with the system TTS engine. Held here, not by the panel, so replies are
+     * spoken after it closes; released after a minute of silence. Main thread only.
+     */
+    void speak(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return;
+        }
+        main.removeCallbacks(ttsShutdown);
+        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        if (tts == null) {
+            ttsReady = false;
+            tts = new TextToSpeech(app, status -> {
+                if (tts == null) {
+                    return;
+                }
+                ttsReady = status == TextToSpeech.SUCCESS;
+                if (ttsReady && ttsPending != null) {
+                    tts.speak(ttsPending, TextToSpeech.QUEUE_FLUSH, null, "reply");
+                }
+                ttsPending = null;
+            });
+        }
+        if (ttsReady) {
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply");
+        } else {
+            ttsPending = text;
+        }
+    }
+
+    /** Before listening, so the microphone doesn't hear the last reply. */
+    void stopSpeaking() {
+        ttsPending = null;
+        if (tts != null && ttsReady) {
+            tts.stop();
+        }
+    }
+
+    private void shutdownTtsWhenIdle() {
+        if (tts == null) {
+            return;
+        }
+        if (tts.isSpeaking()) {
+            main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+            return;
+        }
+        tts.shutdown();
+        tts = null;
+        ttsReady = false;
+        ttsPending = null;
+    }
+}

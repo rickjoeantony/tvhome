@@ -32,7 +32,8 @@ import java.util.List;
  *
  * Patterns and pictures are drawn once into a screen-sized bitmap with the dim baked in, so the
  * window draws a single opaque bitmap per frame. The last one is kept, keyed by everything it was
- * drawn from, so recreating Home doesn't draw it again.
+ * drawn from, so recreating Home doesn't draw it again. Text sits straight on the wallpaper, so a
+ * picture too bright for the theme's text is dimmed more than the user asked (legibleDim).
  */
 final class Wallpaper {
 
@@ -48,6 +49,10 @@ final class Wallpaper {
     static final List<String> IDS = List.of(GRADIENT, AURORA, MESH, SPOTLIGHT, SOLID, STRIPES, DOTS, CUSTOM);
 
     private static final String[] EXTENSIONS = {"jpg", "png", "webp"};
+    /** The most dim legibleDim adds; past the user's 80 % maximum, as a white photo needs ~85. */
+    private static final int MAX_LEGIBLE_DIM = 90;
+    private static final int SAMPLE_WIDTH = 32;
+    private static final int SAMPLE_HEIGHT = 18;
 
     private static String cachedKey;
     private static Bitmap cached;
@@ -89,12 +94,12 @@ final class Wallpaper {
         int height = Math.min(metrics.widthPixels, metrics.heightPixels);
         String key = id + '|' + dim + '|' + blur + '|' + width + 'x' + height + '|' + theme.backgroundTop + ','
                 + theme.backgroundBottom + ',' + theme.surface + ',' + theme.accent + ',' + theme.live
-                + ',' + theme.text + (image == null ? "" : '|' + image.getPath() + ','
-                + image.lastModified() + ',' + image.length());
+                + ',' + theme.text + ',' + theme.textSecondary + (image == null ? "" : '|' + image.getPath()
+                + ',' + image.lastModified() + ',' + image.length());
         if (!key.equals(cachedKey)) {
             cached = null; // let the old one go before drawing the new one
             cached = blur > 0 ? renderBlurred(theme, id, dim, image, width, height, blur)
-                    : render(theme, id, dim, image, width, height);
+                    : render(theme, id, dim, image, width, height, true);
             cachedKey = key;
             if (cached != null) {
                 cached.prepareToDraw(); // upload to the GPU now, not on the first frame
@@ -122,7 +127,7 @@ final class Wallpaper {
         if (CUSTOM.equals(id) && image == null) {
             return null;
         }
-        return render(theme, id, 0, image, width, height);
+        return render(theme, id, 0, image, width, height, false);
     }
 
     /** A small picture of wallpaper id in theme, for the settings list; null if there's no custom image. */
@@ -135,7 +140,7 @@ final class Wallpaper {
             }
             int blur = Prefs.backgroundBlur(context);
             return blur > 0 ? renderBlurred(theme, id, dim, image, width, height, blur)
-                    : render(theme, id, dim, image, width, height);
+                    : render(theme, id, dim, image, width, height, true);
         }
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         plain.setBounds(0, 0, width, height);
@@ -195,7 +200,9 @@ final class Wallpaper {
         return gradient;
     }
 
-    private static Bitmap render(Theme theme, String id, int dim, File image, int width, int height) {
+    /** legible: dim more than asked where the picture is too bright (or dark) for the theme's text. */
+    private static Bitmap render(Theme theme, String id, int dim, File image, int width, int height,
+            boolean legible) {
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         if (image != null) {
@@ -205,11 +212,43 @@ final class Wallpaper {
         } else {
             drawPattern(canvas, theme, id);
         }
+        if (legible) {
+            dim = legibleDim(bitmap, theme, dim);
+        }
         // Dimmed towards the theme's darkest colour: black on dark themes, so text stays readable.
         canvas.drawColor((Math.round(dim * 2.55f) << 24) | (theme.backgroundBottom & 0xFFFFFF));
         // Every wallpaper fills the screen: marked opaque, the window isn't blended as translucent.
         bitmap.setHasAlpha(false);
         return bitmap;
+    }
+
+    /**
+     * The least dim, from the user's own up to MAX_LEGIBLE_DIM, at which nine in ten points of the
+     * picture keep the theme's text at 4.5:1 and its secondary text at 3:1. A bright photo is
+     * darkened (on a light theme, a dark one is washed out) only as far as the text needs.
+     */
+    private static int legibleDim(Bitmap bitmap, Theme theme, int dim) {
+        Bitmap sample = Bitmap.createScaledBitmap(bitmap, SAMPLE_WIDTH, SAMPLE_HEIGHT, true);
+        int[] pixels = new int[SAMPLE_WIDTH * SAMPLE_HEIGHT];
+        sample.getPixels(pixels, 0, SAMPLE_WIDTH, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        if (sample != bitmap) {
+            sample.recycle();
+        }
+        while (dim < MAX_LEGIBLE_DIM && !readable(pixels, theme, dim)) {
+            dim += 5;
+        }
+        return Math.min(dim, MAX_LEGIBLE_DIM);
+    }
+
+    private static boolean readable(int[] pixels, Theme theme, int dim) {
+        int unreadable = 0;
+        for (int pixel : pixels) {
+            int shown = Theme.blend(pixel | 0xFF000000, theme.backgroundBottom, dim / 100f);
+            if (Theme.contrast(theme.text, shown) < 4.5 || Theme.contrast(theme.textSecondary, shown) < 3) {
+                unreadable++;
+            }
+        }
+        return unreadable * 10 <= pixels.length;
     }
 
     /**
@@ -222,7 +261,7 @@ final class Wallpaper {
         int factor = strength >= 2 ? 16 : 8;
         int smallWidth = Math.max(8, width / factor);
         int smallHeight = Math.max(8, height / factor);
-        Bitmap small = render(theme, id, dim, image, smallWidth, smallHeight);
+        Bitmap small = render(theme, id, dim, image, smallWidth, smallHeight, true);
         if (small == null) {
             return null;
         }
