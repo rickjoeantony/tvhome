@@ -13,6 +13,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -26,6 +27,7 @@ import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.method.PasswordTransformationMethod;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -618,6 +620,10 @@ final class SettingsDialog {
                 testStatus != null && testStatus.startsWith("OK") ? theme.accentText : theme.text);
         result.setVisibility(testStatus == null ? View.GONE : View.VISIBLE);
         rows.addView(result);
+        if (testStatus != null) { // under the focused Test row, which may sit at the bottom edge
+            result.post(() -> result.requestRectangleOnScreen(
+                    new Rect(0, 0, result.getWidth(), result.getHeight()), Prefs.reducedMotion(activity)));
+        }
 
         groupLabel(rows, "Behaviour");
         quietToggle(rows, "Send screenshots to the model", "Vision models see the screen; off keeps pictures on the TV",
@@ -660,6 +666,9 @@ final class SettingsDialog {
                 AgentPrefs.listenOnOpen(activity), on -> AgentPrefs.setListenOnOpen(activity, on));
         quietToggle(rows, "Chime when listening starts", "A soft tone the moment you can speak",
                 AgentPrefs.listenChime(activity), on -> AgentPrefs.setListenChime(activity, on));
+        quietToggle(rows, "Instant commands",
+                "Simple requests such as channel 755, volume up or open YouTube run at once, without the AI",
+                AgentPrefs.instantCommands(activity), on -> AgentPrefs.setInstantCommands(activity, on));
 
         groupLabel(rows, "Reply voice");
         quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",
@@ -817,7 +826,7 @@ final class SettingsDialog {
         String key = AgentPrefs.apiKey(activity, provider);
         // The field starts empty: the saved key never goes on screen, where get_screen could read it.
         LinearLayout rows = textEntry("API key", key.isEmpty() ? "Type or paste the key" : "Current key " + masked(key),
-                "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
                         | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, text -> {
                     if (!text.isEmpty()) {
                         AgentPrefs.setApiKey(activity, provider, text);
@@ -1052,6 +1061,9 @@ final class SettingsDialog {
             field.setRawInputType(inputType & ~InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         } else {
             field.setSingleLine(true);
+            if ((inputType & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD) {
+                field.setTransformationMethod(PasswordTransformationMethod.getInstance()); // setSingleLine dropped it
+            }
         }
         field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
@@ -1438,7 +1450,7 @@ final class SettingsDialog {
         current.setGravity(Gravity.CENTER);
         current.setSingleLine(true);
         current.setEllipsize(TextUtils.TruncateAt.END);
-        current.setMinWidth(px(104));
+        current.setMinWidth(px(128)); // fits "Claude compatible", so the arrows line up row to row
         value.addView(current, new LinearLayout.LayoutParams(WRAP, WRAP));
         value.addView(arrow("›", index < names.length - 1), new LinearLayout.LayoutParams(px(24), WRAP));
         View row = row(rows, null, label, null, value, () -> choose.accept((index + 1) % names.length));

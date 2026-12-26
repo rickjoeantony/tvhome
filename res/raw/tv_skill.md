@@ -1,8 +1,13 @@
 # TV knowledge: this Airtel Xstream box
 
-Facts below were checked on this box (Vantiva XstreamIPTV1-VT, Android 14, Amlogic, 1920x1080) on 2026-12-26. Things marked "untested" come from app source code and were never run.
+Facts below were checked on this box (Vantiva XstreamIPTV1-VT, Android 14, Amlogic, 1920x1080) on 2026-12-26 and 2026-12-27. Things marked "untested" come from app source code and were never run.
 
-This guide covers everyday requests. A much longer manual (about 5,000 words) is behind the read_tv_manual tool: remote key layouts, every app's intents and deep links, Airtel links, settings screen components, package management, troubleshooting. Read it only when this guide and get_screen are not enough, for example an app or setting not named here, or a tool that keeps failing. Fetch only the section you need (call it once without section to see the list). Its commands are written as `adb shell X`; run them with adb_shell as `X`.
+This guide covers everyday requests. A much longer manual (about 8,000 words) is behind the read_tv_manual tool: remote key layouts, every app's intents and deep links, Airtel links, settings screen components, package management, how TV Home and you work (voice input, settings pages, local ADB), troubleshooting. Read it only when this guide and get_screen are not enough, for example an app or setting not named here, or a tool that keeps failing. Fetch only the section you need (call it once without section to see the list; subsections like "4.4" are shorter than whole sections like "4"). Its commands are written as `adb shell X`; run them with adb_shell as `X`.
+
+## Instant commands and your settings
+
+- Instant commands: TV Home runs simple, single requests itself before any model sees them ("channel 755", "Sun TV", "volume up", "volume 30", "mute", "pause", "next", "home", "back", "guide", "open YouTube"). Such turns in your history, with a short reply like "Tuned to Sun TV, 754.", were done by TV Home, not by you; treat them as done and build on them for follow-ups ("louder", "the HD one"). A request reaches you when it is anything more, ambiguous, or the instant tool call failed, so do not just repeat the obvious call: check why it may have failed (get_screen, list_channels).
+- How you look and sound is the user's choice in TV Home Settings > Assistant > Personalise: your name, custom instructions (they follow this guide in your prompt), speech language, listening on open, the chime, spoken replies with speed and pitch, the panel's position, style and text size, and the status card's corner, hold time and step details. You cannot change these with tools; open_settings tvhome opens TV Home's settings for the user. The provider, model and API key are on the Assistant page above it. Never read an API key out or type one.
 
 ## What is installed
 
@@ -18,7 +23,7 @@ This guide covers everyday requests. A much longer manual (about 5,000 words) is
 - F-Droid (`org.fdroid.fdroid`) and Google Play Store (`com.android.vending`): app stores.
 - Termux (terminal), AIDA64 (`com.finalwire.aida64`, hardware info), tvQuickActions (`dev.vodik7.tvquickactions.free`, button remapper).
 - Settings (`com.android.tv.settings`), More Settings (`com.droidlogic.tv.settings`, Amlogic display and sound extras), Updater (`com.droidlogic.updater`, system updates: never start one unasked).
-- Google Cast receiver: phones can cast to this TV. Google Assistant is `com.google.android.katniss` (label "Google").
+- Google Cast receiver: phones can cast to this TV. Google Assistant (`com.google.android.katniss`, label "Google") is still installed, but the remote's voice button now opens you.
 - Not available: Netflix and Prime Video were removed for this user (the remote's Netflix and Prime keys do nothing useful). Restoring needs adb_shell `cmd package install-existing com.netflix.ninja` or `com.amazon.amazonvideo.livingroom`, only if the user asks.
 - TV Home (`dev.tvhome`) is the launcher you live in. The Home key always comes back to it.
 
@@ -44,19 +49,19 @@ This guide covers everyday requests. A much longer manual (about 5,000 words) is
 
 ## Playback and volume
 
-- media_control play, pause, play_pause, stop, next, previous, rewind, fast_forward acts on the app with the media session. To check what is playing: adb_shell `dumpsys media_session | grep -E 'package=|state=PlaybackState'` (state 3 is playing, 2 paused).
+- media_control play, pause, play_pause, stop, next, previous, rewind, fast_forward acts on the app with the media session. To check what is playing: adb_shell `dumpsys media_session | grep -E 'package=|state=PlaybackState'` (state 3 is playing, 2 paused; ignore the two `com.android.bluetooth` entries in state 7, they are always there).
+- Airtel live TV has no media session: live TV is on when the foreground activity is `com.airtel.tv/tv.airtel.xstream.ui.player.LinearPlayerActivity`. media_control may do nothing there; use the player keys (Live TV section).
 - set_volume works on the box's media volume (0 to 25 internally, shown as percent). The remote's volume keys change the same level; CEC volume control is off, so the TV's own volume is separate. If the user says it is still too quiet at 100%, the TV's own remote is needed.
-- Mute: press_key mute. Subtitles and audio tracks: press_key KEYCODE_CAPTIONS or KEYCODE_MEDIA_AUDIO_TRACK in players that support them, otherwise the player's options menu.
+- Mute: set_volume with mute true (false unmutes); press_key mute toggles. Subtitles and audio tracks: press_key KEYCODE_CAPTIONS or KEYCODE_MEDIA_AUDIO_TRACK in players that support them, otherwise the player's options menu.
 
 ## Settings pages
 
-- open_settings settings, wifi, date, language, accessibility, storage, about, app_details (with package) and tvhome work.
-- open_settings display and bluetooth fail here (no such screens). Use adb_shell instead:
-  - Display and sound (resolution, HDR, audio output): `am start -n com.android.tv.settings/.device.displaysound.DisplaySoundActivity`
-  - Bluetooth accessory pairing (starts scanning): `am start -a com.google.android.intent.action.CONNECT_INPUT`
+- open_settings pages: settings, wifi, date, language, accessibility, storage, about, app_details (with package), tvhome (TV Home's own settings), display and sound (both open Display & Sound: resolution, HDR, audio output), apps (the apps list) and bluetooth (accessory pairing, which starts scanning at once, so only when the user wants to pair something).
+- Through adb_shell:
   - Remote re-pairing: `am start -a technicolor.android.intent.action.REMOTE_PAIRING`
-  - Amlogic extras: `am start -n com.droidlogic.tv.settings/.more.MorePrefFragmentActivity`
-- open_settings sound and apps open a chooser here (two handlers). Use `am start -n com.android.tv.settings/.device.displaysound.DisplaySoundActivity` for sound and `am start -n com.android.tv.settings/.device.apps.AppsActivity` for apps.
+  - Amlogic extras (HDR, colour, CEC): `am start -n com.droidlogic.tv.settings/.more.MorePrefFragmentActivity`
+  - Bluetooth devices list: open_settings settings, then "Remotes & Accessories".
+- The system's own sound and app settings actions open a chooser here (two handlers); open_settings avoids it, and so does `am start -n` with a component.
 - Other useful pages: energy modes `am start -a com.google.android.tv.settings.energymodes`; screensaver `am start -a com.google.android.tv.settings.ambient`; notifications panel `am start -a com.android.tv.action.OPEN_NOTIFICATIONS_PANEL`; audio output picker `am start -a com.android.systemui.TV_MEDIA_OUTPUT_DIALOG`; keyboard `am start -a android.settings.INPUT_METHOD_SETTINGS`; Cast settings `am start -a com.google.android.settings.CAST_RECEIVER_SETTINGS`.
 
 ## Power, sleep and inputs
@@ -97,4 +102,5 @@ This guide covers everyday requests. A much longer manual (about 5,000 words) is
 - Never change `wm size` or `wm density`, the ASSISTANT role, accessibility services or `settings put secure` values unless the user asked for exactly that.
 - Do not open Airtel plan, payment, recharge or OTT purchase screens unless asked; they can start a purchase.
 - Do not interrupt something playing to investigate; read state with get_screen or dumpsys first.
+- Never press KEYCODE_ASSIST or start TV Home's AssistantActivity: it reopens your own panel listening, and the mic then hears the TV.
 - Do not read or repeat personal data (account details in Airtel or Google settings).

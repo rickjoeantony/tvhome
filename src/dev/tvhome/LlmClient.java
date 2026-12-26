@@ -586,7 +586,14 @@ final class LlmClient {
         if (!system.isEmpty()) {
             systemBlocks.put(textBlock(system));
         }
+        // Prompt caching: every step re-sends the system prompt, the tools and the conversation so
+        // far (about 9k tokens), so their ends are marked and later steps read them from cache.
+        // Servers without caching ignore the marks.
+        cacheMark(systemBlocks);
         body.put("system", systemBlocks);
+        if (messages.length() > 0) {
+            cacheMark(messages.getJSONObject(messages.length() - 1).getJSONArray("content"));
+        }
         body.put("messages", messages);
         if (tools != null) {
             JSONArray list = new JSONArray();
@@ -594,9 +601,17 @@ final class LlmClient {
                 list.put(new JSONObject().put("name", tool.name).put("description", or(tool.description, tool.name))
                         .put("input_schema", schema(tool)));
             }
+            cacheMark(list);
             body.put("tools", list);
         }
         return body;
+    }
+
+    /** Marks the last item of blocks as the end of a cached prefix. */
+    private static void cacheMark(JSONArray blocks) throws JSONException {
+        if (blocks.length() > 0) {
+            blocks.getJSONObject(blocks.length() - 1).put("cache_control", new JSONObject().put("type", "ephemeral"));
+        }
     }
 
     private static JSONObject textBlock(String text) throws JSONException {

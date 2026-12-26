@@ -203,10 +203,12 @@ final class AgentTools {
                 "limit", param("integer", "Most channels to list, 1 to 200. Default 40.")));
         tools.add(tool("open_guide", "Opens the Airtel TV programme guide (what is on each channel).",
                 required()));
-        tools.add(tool("set_volume", "Sets the TV box's media volume to a level, or changes it by delta.",
+        tools.add(tool("set_volume", "Sets the TV box's media volume to a level, changes it by delta, or"
+                        + " mutes or unmutes it.",
                 required(),
                 "level", param("integer", "Volume 0 to 100 (percent)."),
-                "delta", param("integer", "Change in percent points, e.g. 10 or -20.")));
+                "delta", param("integer", "Change in percent points, e.g. 10 or -20."),
+                "mute", param("boolean", "true mutes, false unmutes.")));
         tools.add(tool("media_control", "Controls the video or music that is playing.",
                 required("action"),
                 "action", param("string", "What to do.", MEDIA_ACTIONS)));
@@ -589,7 +591,13 @@ final class AgentTools {
         AudioManager audio = context.getSystemService(AudioManager.class);
         int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
         int target;
-        if (args.has("level") && !args.isNull("level")) {
+        if (args.has("mute") && !args.isNull("mute")) {
+            // Explicit, unlike the mute key, which toggles.
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    args.optBoolean("mute") ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
+                    AudioManager.FLAG_SHOW_UI);
+            return volume(audio);
+        } else if (args.has("level") && !args.isNull("level")) {
             target = Math.round(Math.max(0, Math.min(100, args.getInt("level"))) * max / 100f);
         } else if (args.has("delta") && !args.isNull("delta")) {
             int delta = args.getInt("delta");

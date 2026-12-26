@@ -275,6 +275,15 @@ final class AgentPrefs {
         putBoolean(c, "listen_chime", on);
     }
 
+    /** Simple requests ("channel 755", "volume up", "open YouTube") run at once, without the AI. */
+    static boolean instantCommands(Context c) {
+        return prefs(c).getBoolean("instant_commands", true);
+    }
+
+    static void setInstantCommands(Context c, boolean on) {
+        putBoolean(c, "instant_commands", on);
+    }
+
     /** The panel shows the last few requests and replies above the new one. */
     static boolean showEarlierTurns(Context c) {
         return prefs(c).getBoolean("show_earlier_turns", true);

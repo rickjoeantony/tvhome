@@ -6,6 +6,7 @@ import android.content.Context;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.SpannableString;
@@ -206,6 +207,11 @@ final class AgentOverlay {
         params.x = px(48);
         params.y = px(27);
         params.setTitle("TV Home assistant");
+        if (Build.VERSION.SDK_INT >= 34) {
+            // The system slides a window to its new place when it resizes: a card that grows would
+            // first stick out past the screen edge, then glide back into the safe area.
+            params.setCanPlayMoveAnimation(false);
+        }
         card.setAlpha(motion ? 0f : 1f);
         windows.addView(card, params);
         attached = true;

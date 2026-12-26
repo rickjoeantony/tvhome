@@ -124,8 +124,62 @@ final class AgentLoop {
             tools.setConfirm(this::confirm);
         }
         int run = generation;
-        worker = new Thread(() -> loop(run, request, listener), "assistant");
+        worker = new Thread(() -> {
+            if (!instant(run, request, listener)) {
+                loop(run, request, listener);
+            }
+        }, "assistant");
         worker.start();
+    }
+
+    /**
+     * Runs a simple request QuickCommands recognises without the model, reported and remembered as
+     * the model's runs are. False to ask the model instead: not recognised, turned off, or a tool failed.
+     */
+    private boolean instant(int run, String request, Listener listener) {
+        QuickCommands.Match match;
+        try {
+            match = AgentPrefs.instantCommands(app) ? QuickCommands.parse(request, QuickCommands.catalog(app)) : null;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Instant command parsing failed", e);
+            match = null;
+        }
+        if (match == null) {
+            return false;
+        }
+        List<LlmClient.Message> messages;
+        synchronized (this) {
+            if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
+                history.clear();
+            }
+            messages = new ArrayList<>(history);
+        }
+        messages.add(LlmClient.Message.user(request));
+        messages.add(LlmClient.Message.assistant(null, match.calls));
+        String lastResult = null;
+        for (LlmClient.ToolCall call : match.calls) {
+            if (run != generation) {
+                return true;
+            }
+            post(run, () -> listener.onStatus(describe(call.name, call.argsJson)));
+            LlmClient.Message result = runTool(call);
+            if (run != generation) {
+                return true; // cancelled mid-tool: report nothing, ask no model
+            }
+            if (QuickCommands.failed(result.text)) {
+                return false;
+            }
+            messages.add(result);
+            String resultText = result.text;
+            lastResult = resultText;
+            post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
+        }
+        String text = match.reply(lastResult);
+        messages.add(LlmClient.Message.assistant(text, null));
+        trim(messages);
+        commit(run, messages);
+        post(run, () -> listener.onReply(text));
+        return true;
     }
 
     /** Stops the current run; it reports nothing more. Main thread only. */

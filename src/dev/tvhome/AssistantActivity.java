@@ -65,6 +65,8 @@ public class AssistantActivity extends Activity {
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private static final int MIC_REQUEST = 1;
     private static final int CONTROL_DP = 52;
+    /** The card keeps this far from the top and bottom of the screen (TV safe area). */
+    private static final int SAFE_Y_DP = 27;
     /** Buttons follow the Corner radius setting up to this; the text field stays a pill. */
     private static final int BUTTON_RADIUS_DP = 16;
     private static final String PROMPT = "Ask for a channel, an app or a show";
@@ -76,6 +78,7 @@ public class AssistantActivity extends Activity {
     private static AssistantActivity current;
 
     private final Runnable onConfirmChanged = this::confirmChanged;
+    private final Runnable fit = this::fit;
     private Theme theme;
     /** The card's fill, and error text that reads on it. */
     private int fill;
@@ -89,6 +92,7 @@ public class AssistantActivity extends Activity {
     private String look;
     /** Width of the YOU / name labels in front of turns, so their text lines up. */
     private int labelWidth;
+    private LinearLayout panel;
     private GradientDrawable cardBackground;
     private Orb orb;
     private LinearLayout conversation;
@@ -151,12 +155,22 @@ public class AssistantActivity extends Activity {
         if (confirmOnly) {
             showConfirm();
         } else if (wantsVoice(intent)) {
-            speakButton.requestFocus();
+            takeFocus(speakButton);
             if (AgentPrefs.listenOnOpen(this)) {
                 startListening();
             }
         } else {
-            field.requestFocus();
+            takeFocus(field);
+        }
+    }
+
+    /**
+     * Focuses view. In onCreate the panel isn't attached yet and Android 14 won't focus a detached
+     * view, so it tries again once it is.
+     */
+    private static void takeFocus(View view) {
+        if (!view.requestFocus()) {
+            view.post(view::requestFocus);
         }
     }
 
@@ -296,7 +310,7 @@ public class AssistantActivity extends Activity {
         cancelListening();
         if (!voiceInput.available()) {
             idle("Voice input isn't available on this TV. Type your request instead");
-            field.requestFocus();
+            takeFocus(field);
             return;
         }
         earlier = loop.recentTurns();
@@ -445,6 +459,7 @@ public class AssistantActivity extends Activity {
                     hint.setText("Got it");
                 }
         }
+        refit();
     }
 
     /** 0..1 loudness while LISTENING or HEARING. */
@@ -570,6 +585,7 @@ public class AssistantActivity extends Activity {
             liveStep = null;
             steps.setVisibility(steps.getChildCount() > 0 ? View.VISIBLE : View.GONE);
         }
+        refit();
     }
 
     private void showPrompt() {
@@ -581,6 +597,10 @@ public class AssistantActivity extends Activity {
         transcript.setText(value);
         transcript.setTextColor(colour);
         transcript.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * textScale);
+        // Replies and questions come in the smaller size and get more lines; fit() trims them
+        // where the card has no room.
+        transcript.setMaxLines(sp < 26 ? side ? 8 : 5 : side ? 5 : 3);
+        refit();
     }
 
     /** The finished turns from the last three minutes, when they're on; not while a run works. */
@@ -591,11 +611,55 @@ public class AssistantActivity extends Activity {
             for (int i = Math.max(0, earlier.size() - turns); i < earlier.size(); i++) {
                 String[] turn = earlier.get(i);
                 conversation.addView(turnLine("You", turn[0], theme.textSecondary, theme.textSecondary, 14));
-                conversation.addView(turnLine(name, turn[1], theme.accentText, theme.text, 14),
-                        margins(MATCH, WRAP, 2));
+                LinearLayout reply = turnLine(name, turn[1], theme.accentText, theme.text, 14);
+                if (side) { // a second line, as the side panel is narrow
+                    TextView words = (TextView) reply.getChildAt(1);
+                    words.setSingleLine(false);
+                    words.setMaxLines(2);
+                }
+                conversation.addView(reply, margins(MATCH, WRAP, 2));
             }
         }
         conversation.setVisibility(conversation.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        refit();
+    }
+
+    private void refit() {
+        panel.removeCallbacks(fit);
+        panel.post(fit);
+    }
+
+    /**
+     * Keeps the card inside the TV safe area when its words outgrow it (Extra large text, the
+     * narrow side panel, a long reply or many steps): drops earlier turns, oldest first, then the
+     * hint, then shortens the transcript to two lines, then drops the oldest finished steps.
+     */
+    private void fit() {
+        int room = ((View) panel.getParent()).getHeight() - px(2 * SAFE_Y_DP);
+        if (panel.getWidth() == 0 || room <= 0) {
+            return;
+        }
+        int width = View.MeasureSpec.makeMeasureSpec(panel.getWidth(), View.MeasureSpec.EXACTLY);
+        int height = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        hint.setVisibility(View.VISIBLE);
+        panel.measure(width, height);
+        while (panel.getMeasuredHeight() > room) {
+            if (conversation.getChildCount() > 1) {
+                conversation.removeViewAt(0); // a turn is two lines: YOU, then the reply
+                conversation.removeViewAt(0);
+            } else if (hint.getVisibility() == View.VISIBLE) {
+                hint.setVisibility(View.GONE);
+            } else if (transcript.getMaxLines() > 2) {
+                transcript.setMaxLines(transcript.getMaxLines() - 1);
+            } else if (steps.getChildCount() > (liveRow != null ? 1 : 0)) {
+                steps.removeViewAt(0);
+            } else {
+                break;
+            }
+            panel.measure(width, height);
+        }
+        conversation.setVisibility(conversation.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        panel.requestLayout();
     }
 
     /** YOU and the request above the hairline that sets the reply apart. */
@@ -615,6 +679,7 @@ public class AssistantActivity extends Activity {
             liveStep.setText(text);
         }
         steps.setVisibility(View.VISIBLE);
+        refit();
     }
 
     private void addStep(String text, boolean failed) {
@@ -629,6 +694,7 @@ public class AssistantActivity extends Activity {
             liveStep.setText("Thinking"); // until the next step says what it does
         }
         steps.setVisibility(View.VISIBLE);
+        refit();
     }
 
     private void clearSteps() {
@@ -655,7 +721,7 @@ public class AssistantActivity extends Activity {
         setTranscript(question, theme.text, 22);
         hint.setText("Answer within 30 seconds, or it's cancelled");
         confirmRow.setVisibility(View.VISIBLE);
-        noButton.requestFocus(); // the safe answer
+        takeFocus(noButton); // the safe answer
     }
 
     private void answer(boolean yes) {
@@ -718,7 +784,7 @@ public class AssistantActivity extends Activity {
         root.addView(scrim, side ? new FrameLayout.LayoutParams(metrics.widthPixels * 3 / 5, MATCH, Gravity.END)
                 : new FrameLayout.LayoutParams(MATCH, metrics.heightPixels * 3 / 5, top ? Gravity.TOP : Gravity.BOTTOM));
 
-        LinearLayout panel = new LinearLayout(this);
+        panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(px(side ? 24 : 28), px(20), px(side ? 24 : 28), px(20));
         cardBackground = rounded(fill, Math.min(theme.cornerRadiusDp, 24));
@@ -727,7 +793,7 @@ public class AssistantActivity extends Activity {
         FrameLayout.LayoutParams panelParams = side
                 ? new FrameLayout.LayoutParams(Math.round(metrics.widthPixels * 0.4f), MATCH, Gravity.END)
                 : new FrameLayout.LayoutParams(MATCH, WRAP, top ? Gravity.TOP : Gravity.BOTTOM);
-        panelParams.setMargins(px(48), px(27), px(48), px(27)); // TV safe area
+        panelParams.setMargins(px(48), px(SAFE_Y_DP), px(48), px(SAFE_Y_DP)); // TV safe area
         root.addView(panel, panelParams);
 
         // The orb leads the text in a wide panel, and heads it beside the name in the side panel.
