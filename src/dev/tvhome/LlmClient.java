@@ -137,11 +137,18 @@ final class LlmClient {
     /** One tool call the model asked for. argsJson is the raw JSON object text. */
     static final class ToolCall {
         final String id, name, argsJson;
+        /** Provider round-trip data, e.g. Gemini's extra_content.thought_signature. */
+        final JSONObject extra;
 
         ToolCall(String id, String name, String argsJson) {
+            this(id, name, argsJson, null);
+        }
+
+        ToolCall(String id, String name, String argsJson, JSONObject extra) {
             this.id = id;
             this.name = name;
             this.argsJson = argsJson;
+            this.extra = extra;
         }
     }
 
@@ -309,6 +316,9 @@ final class LlmClient {
                 for (int i = 0; data != null && i < data.length(); i++) {
                     JSONObject m = data.optJSONObject(i);
                     String id = m == null ? "" : str(m, "id");
+                    if (id.startsWith("models/") && config.baseUrl.contains("generativelanguage.googleapis.com")) {
+                        id = id.substring("models/".length());
+                    }
                     if (!id.isEmpty() && chatModel(id)) {
                         // Groq calls it context_window, Together context_length, most servers neither.
                         models.add(new Model(id, id, m.optInt("context_length", m.optInt("context_window")),
@@ -1361,9 +1371,13 @@ final class LlmClient {
                 if (m.toolCalls != null && !m.toolCalls.isEmpty()) {
                     JSONArray calls = new JSONArray();
                     for (ToolCall call : m.toolCalls) {
-                        calls.put(new JSONObject().put("id", call.id).put("type", "function")
+                        JSONObject encoded = new JSONObject().put("id", call.id).put("type", "function")
                                 .put("function", new JSONObject().put("name", call.name)
-                                        .put("arguments", object(call.argsJson).toString())));
+                                        .put("arguments", object(call.argsJson).toString()));
+                        if (call.extra != null) {
+                            encoded.put("extra_content", call.extra);
+                        }
+                        calls.put(encoded);
                     }
                     message.put("content", text(m).isEmpty() ? JSONObject.NULL : text(m)).put("tool_calls", calls);
                 } else {
@@ -1432,7 +1446,8 @@ final class LlmClient {
             Object args = function.opt("arguments");
             String argsJson = args instanceof JSONObject ? args.toString()
                     : args instanceof String && !((String) args).trim().isEmpty() ? (String) args : "{}";
-            calls.add(new ToolCall(or(str(call, "id"), newId()), str(function, "name"), argsJson));
+            calls.add(new ToolCall(or(str(call, "id"), newId()), str(function, "name"), argsJson,
+                    call.optJSONObject("extra_content")));
         }
         return new Reply(stripThink(content(message.opt("content"))), calls, str(choice, "finish_reason"));
     }

@@ -593,11 +593,12 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.11, versionCode 13 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.12, versionCode 14 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer, always-on bubble, reading-time reply hold and reply voice picker;
-  2.10 was code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
-  code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  selectable speech recognizer, always-on bubble, reading-time reply hold, reply voice picker and
+  Gemini thought-signature round-trip; 2.11 was code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10,
+  2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -743,6 +744,14 @@ tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
   when `isFree` is true or its id ends `:free`; free models have `mayTrainOnYourPrompts: true` and
   share a per-IP quota. Requests send `Authorization: Bearer` only when a key is set, plus
   `HTTP-Referer`/`X-Title`.
+- Current TV provider (2026-12-27): OpenAI compatible, base
+  `https://generativelanguage.googleapis.com/v1beta/openai`, model `gemini-4-hydrogen`, Gemini API
+  key from AI Studio. Gemini's OpenAI-compatible endpoint requires each function call's
+  `extra_content.thought_signature` to be sent back with the assistant tool call on the next turn;
+  `LlmClient.ToolCall.extra` stores `extra_content` from `openaiReply` and `openAiBody` writes it
+  back, verified with a multi-step TV Home tool request on the emulator (2.12). Gemini model ids
+  from its `/models` list arrive as `models/<id>` and are stripped for the picker. `gemini-3.8-flash`
+  returned 503 high demand; `gemini-4-hydrogen` answered tools and text free-tier.
 - Assistant key bindings [V live 2026-12-27, emulator]: Settings > Assistant > Assistant keys has
   Primary key (default "Voice assistant", meaning the built-in remotes' voice key) and Secondary key
   (default "None"). OK on either row opens a press-a-key page; the next non-reserved remote key is

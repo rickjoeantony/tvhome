@@ -116,8 +116,9 @@ final class LlmClient {
         final String id, name; final int contextLength;
         final boolean free, tools, images;
     }
-    /** One tool call the model asked for. argsJson is the raw JSON object text. */
-    static final class ToolCall { final String id, name, argsJson; }
+    /** One tool call the model asked for. argsJson is the raw JSON object text; extra is provider
+     * round-trip data such as Gemini's extra_content.thought_signature. */
+    static final class ToolCall { final String id, name, argsJson; final JSONObject extra; }
     /**
      * One conversation turn in a provider-neutral form.
      * role: "user" | "assistant" | "tool". For "tool": toolCallId + text (result), optional image.
