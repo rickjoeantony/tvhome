@@ -1126,7 +1126,8 @@ final class ChannelBrowser {
         background.setCornerRadius(theme.cornerRadiusDp * dp);
         background.setStroke(px(dp, 1), Theme.blend(theme.surface, theme.text, 0.15f));
         card.setBackground(background);
-        card.setClickable(true);
+        card.setClickable(true); // taps on the card don't close it
+        card.setFocusable(false); // clickable would make it focusable: focus belongs on the rows
 
         TextView heading = menuText(activity, title, 20, theme.text, MEDIUM);
         heading.setPadding(px(dp, 12), 0, px(dp, 12), px(dp, note != null ? 4 : 12));
