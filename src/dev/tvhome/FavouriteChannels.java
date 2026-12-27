@@ -45,6 +45,16 @@ final class FavouriteChannels {
         return channels;
     }
 
+    /** As channels(), but never queries the TV provider: names and logos only once ChannelStore has loaded. */
+    static List<Channel> channelsNow(Context context) {
+        List<Channel> channels = new ArrayList<>();
+        for (String number : numbers(context)) {
+            Channel channel = ChannelStore.peek(number);
+            channels.add(channel != null ? channel : new Channel(number, "", "", null));
+        }
+        return channels;
+    }
+
     static boolean contains(Context context, String number) {
         return numbers(context).contains(number);
     }

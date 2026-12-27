@@ -30,16 +30,21 @@ final class ChannelStore {
     static final String OTHER = "Other";
 
     private static final long STALE_MS = 10 * 60 * 1000;
+    /** An empty list (no READ_TV_LISTINGS, or before Airtel's first sync) is queried again after this. */
+    private static final long EMPTY_RETRY_MS = 30 * 1000;
     /** Tab order, most useful first; genres not listed here follow, A to Z, then OTHER. */
     private static final List<String> GENRE_ORDER = Arrays.asList("News", "Entertainment", "Movies",
             "Sports", "Kids", "Music", "Infotainment", "Regional", "Devotional", "Lifestyle",
             "International", "Airtel Special");
 
     private static List<Channel> channels;
-    private static Map<String, Channel> byNumber;
+    /** Volatile so peek() can read it without waiting for a query that holds the lock. */
+    private static volatile Map<String, Channel> byNumber;
     private static List<String> genres;
     private static long loadedAt;
     private static boolean reloading;
+    /** When a query last came back empty; 0 after a non-empty one. */
+    private static long emptyAt;
 
     private ChannelStore() {
     }
@@ -48,10 +53,17 @@ final class ChannelStore {
     static synchronized List<Channel> all(Context context) {
         Context app = context.getApplicationContext();
         if (channels == null) {
+            if (emptyAt != 0 && SystemClock.elapsedRealtime() - emptyAt < EMPTY_RETRY_MS) {
+                return Collections.emptyList();
+            }
             List<Channel> loaded = query(app);
             if (loaded.isEmpty()) {
-                return loaded; // not kept: Airtel may publish its list any moment
+                // Kept briefly: Airtel may publish its list any moment, but each digit typed on Home
+                // and each favourite looked up would otherwise query the provider again.
+                emptyAt = SystemClock.elapsedRealtime();
+                return loaded;
             }
+            emptyAt = 0;
             set(loaded);
         }
         if (!reloading && SystemClock.elapsedRealtime() - loadedAt > STALE_MS) {
@@ -78,6 +90,21 @@ final class ChannelStore {
     /** Drops the cached list; the next call queries the provider again. */
     static synchronized void refresh() {
         channels = null;
+        emptyAt = 0;
+    }
+
+    /**
+     * The channel with this number from the list already in memory, or null; never queries, so the
+     * main thread can call it while a load runs elsewhere.
+     */
+    static Channel peek(String number) {
+        Map<String, Channel> numbers = byNumber;
+        return numbers == null ? null : numbers.get(normalize(number));
+    }
+
+    /** Whether a channel list has been loaded, so peek() can find names. */
+    static boolean loaded() {
+        return byNumber != null;
     }
 
     /** The channel with this number ("0755" finds 755), or null. */

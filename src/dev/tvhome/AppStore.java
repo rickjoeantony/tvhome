@@ -1,5 +1,7 @@
 package dev.tvhome;
 
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -24,12 +26,15 @@ import java.util.Set;
  * Choices about apps that aren't installed are kept but ignored, so an app that comes back
  * (reinstalled, or briefly missing mid-update) is as it was.
  *
- * Home asks for load(), recent(), pinned() and hidden() together, so one package scan serves them
- * all for SCAN_TTL_MS. Banners and icons load only when a tile asks for them.
+ * One package scan serves every instance for SCAN_TTL_MS, or until invalidate() (Home calls it on
+ * package broadcasts). Banners and icons load only when a tile asks for them. Safe to call from a
+ * background thread; Home builds its lists on one.
  */
 final class AppStore {
 
-    private static final long SCAN_TTL_MS = 2000;
+    private static final long SCAN_TTL_MS = 5 * 60 * 1000;
+    /** How far back recent() looks in the system's usage stats. */
+    private static final long RECENT_WINDOW_MS = 14L * 24 * 60 * 60 * 1000;
     private static final String KEY_PINNED = "pinned";
     private static final String KEY_HIDDEN = "hidden";
     /** "package:lastOpenedMillis:timesOpened,..." */
@@ -48,9 +53,10 @@ final class AppStore {
     private final Context context;
     private final PackageManager pm;
     private final SharedPreferences prefs;
-    /** Launchable apps by package, in label order. */
-    private Map<String, Launchable> scan;
-    private long scannedAt;
+    /** Launchable apps by package, in label order, shared by every instance. */
+    private static Map<String, Launchable> scan;
+    private static long scannedAt;
+    private static int scanGeneration;
     /** KEY_USAGE parsed: package to {LAST_OPENED, TIMES_OPENED}. Only this instance writes it. */
     private Map<String, long[]> usage;
 
@@ -85,16 +91,47 @@ final class AppStore {
         return apps;
     }
 
-    /** Up to max apps opened from Home, last opened first, leaving out hidden ones. */
-    List<AppEntry> recent(int max) {
-        List<AppEntry> recent = new ArrayList<>();
-        for (AppEntry app : load("recent")) {
-            if (recent.size() == max || used(app)[LAST_OPENED] == 0) {
-                break;
+    /**
+     * Up to max apps, last used first, leaving out hidden ones. Use counts launches from anywhere
+     * (remote hotkeys, the assistant, other apps) from the system's usage stats when the
+     * GET_USAGE_STATS app-op allows, and launches from Home either way. An IPC: call it off the
+     * main thread.
+     */
+    List<Recent> recent(int max) {
+        Map<String, Long> system = systemLastUsed();
+        List<Recent> recent = new ArrayList<>();
+        for (AppEntry app : load("az")) {
+            Long seen = system.get(app.packageName);
+            long at = Math.max(used(app)[LAST_OPENED], seen != null ? seen : 0);
+            if (at > 0) {
+                recent.add(new Recent(app, at));
             }
-            recent.add(app);
         }
-        return recent;
+        recent.sort((a, b) -> Long.compare(b.at, a.at));
+        return recent.size() > max ? new ArrayList<>(recent.subList(0, max)) : recent;
+    }
+
+    /** Package to when it was last in front, from the system; empty without the usage stats app-op. */
+    private Map<String, Long> systemLastUsed() {
+        Map<String, Long> last = new HashMap<>();
+        UsageStatsManager usage = context.getSystemService(UsageStatsManager.class);
+        if (usage == null) {
+            return last;
+        }
+        long now = System.currentTimeMillis();
+        try {
+            for (UsageStats stats : usage.queryUsageStats(UsageStatsManager.INTERVAL_BEST,
+                    now - RECENT_WINDOW_MS, now)) {
+                long at = stats.getLastTimeUsed();
+                Long before = last.get(stats.getPackageName());
+                if (at > 0 && at <= now && (before == null || at > before)) {
+                    last.put(stats.getPackageName(), at);
+                }
+            }
+        } catch (RuntimeException e) {
+            // SecurityException on builds that check the permission too: Home's own records remain
+        }
+        return last;
     }
 
     /** Installed pinned apps, in the user's order. */
@@ -208,11 +245,16 @@ final class AppStore {
         return false;
     }
 
-    private synchronized Map<String, Launchable> scan() {
-        long now = SystemClock.elapsedRealtime();
-        if (scan != null && now - scannedAt < SCAN_TTL_MS) {
-            return scan;
+    /** The shared scan while fresh, else a new one, made outside the lock so no caller waits on another. */
+    private Map<String, Launchable> scan() {
+        int generation;
+        synchronized (AppStore.class) {
+            if (scan != null && SystemClock.elapsedRealtime() - scannedAt < SCAN_TTL_MS) {
+                return scan;
+            }
+            generation = scanGeneration;
         }
+        long startedAt = SystemClock.elapsedRealtime();
         Map<String, ResolveInfo> byPackage = new LinkedHashMap<>();
         for (String category : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
             Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category);
@@ -228,16 +270,23 @@ final class AppStore {
             apps.add(new Launchable(info, String.valueOf(info.loadLabel(pm))));
         }
         apps.sort((a, b) -> a.label.compareToIgnoreCase(b.label));
-        scan = new LinkedHashMap<>();
+        Map<String, Launchable> fresh = new LinkedHashMap<>();
         for (Launchable app : apps) {
-            scan.put(app.packageName, app);
+            fresh.put(app.packageName, app);
         }
-        scannedAt = now;
-        return scan;
+        synchronized (AppStore.class) {
+            if (generation == scanGeneration) { // not invalidated while it ran
+                scan = fresh;
+                scannedAt = startedAt;
+            }
+        }
+        return fresh;
     }
 
-    private synchronized void invalidate() {
+    /** Makes the next call scan again: an app was installed, removed, updated or turned on or off. */
+    static synchronized void invalidate() {
         scan = null;
+        scanGeneration++;
     }
 
     /** Pinned packages that are installed, in the user's order. */
@@ -280,12 +329,12 @@ final class AppStore {
     }
 
     /** {LAST_OPENED, TIMES_OPENED} for an app; zeros when it was never opened from Home. */
-    private long[] used(AppEntry app) {
+    private synchronized long[] used(AppEntry app) {
         long[] used = usage().get(app.packageName);
         return used != null ? used : NEVER_OPENED;
     }
 
-    private Map<String, long[]> usage() {
+    private synchronized Map<String, long[]> usage() {
         if (usage == null) {
             usage = new HashMap<>();
             for (String item : Prefs.getString(prefs, KEY_USAGE, "").split(",")) {
@@ -302,7 +351,7 @@ final class AppStore {
         return usage;
     }
 
-    private void recordLaunch(String packageName) {
+    private synchronized void recordLaunch(String packageName) {
         Map<String, long[]> usage = usage();
         long[] before = usage.get(packageName);
         usage.put(packageName, new long[]{System.currentTimeMillis(), before != null ? before[TIMES_OPENED] + 1 : 1});
@@ -312,6 +361,19 @@ final class AppStore {
                     .append(':').append(app.getValue()[TIMES_OPENED]).append(',');
         }
         prefs.edit().putString(KEY_USAGE, saved.toString()).apply();
+    }
+
+    /** An app and when it was last used. */
+    static final class Recent {
+
+        final AppEntry app;
+        /** System.currentTimeMillis() of its last use. */
+        final long at;
+
+        Recent(AppEntry app, long at) {
+            this.app = app;
+            this.at = at;
+        }
     }
 
     /** One app from a scan. */

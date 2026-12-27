@@ -53,7 +53,7 @@ final class TileView extends FrameLayout {
     final String title;
     final String detail;
 
-    private final float focusedScale;
+    private float focusedScale;
     private final float radius;
     private final float ringGap;
     private final float bandWidth;
@@ -106,6 +106,11 @@ final class TileView extends FrameLayout {
         setFocusable(true);
         setDefaultFocusHighlightEnabled(false);
         setContentDescription(title);
+    }
+
+    /** Caps the focus zoom, for wide, short tiles such as Home's suggestion chips. */
+    void limitZoom(float max) {
+        focusedScale = Math.min(focusedScale, max);
     }
 
     /** Draws the ring and glow (and no actual focus) for the Appearance preview card. */

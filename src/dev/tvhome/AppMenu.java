@@ -111,7 +111,7 @@ final class AppMenu {
         showList(activity, app.label, null, new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
     }
 
-    /** The menu for a favourite channel; onChanged runs after it is moved or removed. */
+    /** The menu for a channel tile on Home; onChanged runs after it is added, moved or removed. */
     static void showChannel(Activity activity, String number, String title, Runnable onChanged) {
         Map<String, Runnable> items = new LinkedHashMap<>();
         items.put("Watch", () -> AirtelTv.tune(activity, number));
@@ -136,6 +136,11 @@ final class AppMenu {
         }
         if (FavouriteChannels.contains(activity, number)) {
             items.put("Remove from favourites", () -> {
+                FavouriteChannels.toggle(activity, number);
+                onChanged.run();
+            });
+        } else {
+            items.put("Add to favourites", () -> { // from Continue on Home
                 FavouriteChannels.toggle(activity, number);
                 onChanged.run();
             });

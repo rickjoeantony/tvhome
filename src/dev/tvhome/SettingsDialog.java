@@ -103,6 +103,8 @@ final class SettingsDialog {
     private static final String[] CLOCK_STYLE_NAMES = {"Large", "Compact", "Hidden"};
     private static final String[] APP_SORTS = {"az", "recent", "most"};
     private static final String[] APP_SORT_NAMES = {"A–Z", "Recent", "Most used"};
+    private static final int[] IDLE_CLOCK_MINS = {0, 5, 10, 30};
+    private static final String[] IDLE_CLOCK_NAMES = {"Off", "After 5 min", "After 10 min", "After 30 min"};
     private static final int[] SLEEP_MINS = {0, 15, 30, 45, 60, 90};
     private static final String[] SLEEP_NAMES = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
     private static final String[] PROVIDERS = {AgentPrefs.ANTHROPIC, AgentPrefs.OPENAI, AgentPrefs.OPENROUTER,
@@ -476,6 +478,12 @@ final class SettingsDialog {
             toggleRow(rows, "24-hour clock", Prefs.clock24h(activity), on -> Prefs.setClock24h(activity, on));
         }
         toggleRow(rows, "Network status", Prefs.showNetwork(activity), on -> Prefs.setShowNetwork(activity, on));
+        // Home with no key press for a while dims under a large clock; any key brings it back.
+        choiceRow(rows, "Idle clock", IDLE_CLOCK_NAMES, nearest(IDLE_CLOCK_MINS, Prefs.idleClockMinutes(activity)),
+                i -> {
+                    Prefs.setIdleClockMinutes(activity, IDLE_CLOCK_MINS[i]);
+                    saved();
+                });
         focus(rows, null);
     }
 
@@ -486,7 +494,8 @@ final class SettingsDialog {
     /** focusId and focusPart: after a move, the section and button to focus (-1 up, 1 down). */
     private void showSections(String focusId, int focusPart) {
         LinearLayout rows = page("Sections", this::showSections, this::showLayout);
-        rows.addView(line("OK shows or hides a row. ↑ and ↓ move it.", 14, theme.textSecondary));
+        rows.addView(line("OK shows or hides a row. ↑ and ↓ move it. Assistant suggestions are the chips"
+                + " that open the assistant with a request.", 14, theme.textSecondary));
         List<String> order = Prefs.sectionOrder(activity);
         View target = null;
         for (int i = 0; i < order.size(); i++) {
@@ -2233,7 +2242,7 @@ final class SettingsDialog {
         titles.addView(caps("Airtel Xstream", 10, theme.accentText));
         titles.addView(text("Live TV", 24, theme.text, MEDIUM));
         String last = AirtelTv.lastChannel(activity);
-        Channel resumed = ChannelStore.find(activity, last);
+        Channel resumed = ChannelStore.peek(last);
         String resumedLabel = resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last;
         TextView detail = text("Watch now  ·  Continue  " + resumedLabel, 13, theme.textSecondary);
         detail.setSingleLine(true);
@@ -2260,7 +2269,7 @@ final class SettingsDialog {
         clock.setVisibility("hidden".equals(Prefs.clockStyle(activity)) ? View.GONE : View.VISIBLE);
         content.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        List<Channel> favourites = FavouriteChannels.channels(activity);
+        List<Channel> favourites = FavouriteChannels.channelsNow(activity);
         LinearLayout tiles = new LinearLayout(activity);
         tiles.setClipChildren(false);
         tiles.setClipToPadding(false);
@@ -2750,7 +2759,8 @@ final class SettingsDialog {
     private static String sectionName(String id) {
         switch (id) {
             case "live": return "Live TV";
-            case "recent": return "Recently used";
+            case "suggestions": return "Assistant suggestions";
+            case "recent": return "Continue";
             case "favourites": return "My apps";
             default: return "All apps";
         }

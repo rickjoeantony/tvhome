@@ -26,8 +26,11 @@ final class Prefs {
 
     static final int MIN_COLUMNS = 5;
     static final int MAX_COLUMNS = 7;
-    /** Every Home section, in the default order. */
-    static final List<String> SECTION_IDS = List.of("live", "recent", "favourites", "apps");
+    /**
+     * Every Home section, in the default order. "suggestions" is the assistant's chips; "recent" is
+     * the Continue row, named for the Recently used row it replaced.
+     */
+    static final List<String> SECTION_IDS = List.of("live", "suggestions", "recent", "favourites", "apps");
 
     private static final String KEY_THEME = "theme";
     private static final String KEY_CLOCK_24H = "clock_24h";
@@ -49,6 +52,7 @@ final class Prefs {
     private static final String KEY_WALLPAPER_ENABLED = "wallpaper_enabled";
     private static final String KEY_BACKGROUND_BLUR = "background_blur";
     private static final String KEY_TRANSLUCENT = "translucent_panels";
+    private static final String KEY_IDLE_CLOCK = "idle_clock_minutes";
 
     private static final String KEY_TIPS_SEEN = "tips_seen";
     private static final String KEY_RECENT_CHANNELS = "recent_channels";
@@ -109,7 +113,7 @@ final class Prefs {
 
     // --- Home layout -----------------------------------------------------------------------------
 
-    /** Home sections top to bottom: ids "live", "recent", "favourites", "apps". Hidden ones are left out. */
+    /** Home sections top to bottom, ids from SECTION_IDS. Hidden ones are left out. */
     static List<String> sections(Context context) {
         List<String> shown = new ArrayList<>();
         for (String id : sectionOrder(context)) {
@@ -120,7 +124,7 @@ final class Prefs {
         return shown;
     }
 
-    /** All four section ids in the user's order, hidden ones included. */
+    /** Every section id in the user's order, hidden ones included. */
     static List<String> sectionOrder(Context context) {
         List<String> order = new ArrayList<>();
         for (String id : getString(prefs(context), KEY_SECTION_ORDER, "").split(",")) {
@@ -128,9 +132,12 @@ final class Prefs {
                 order.add(id);
             }
         }
-        for (String id : SECTION_IDS) {
+        // A section added in a later version (or every one, with no order saved yet) goes after the
+        // section it follows by default.
+        for (int i = 0; i < SECTION_IDS.size(); i++) {
+            String id = SECTION_IDS.get(i);
             if (!order.contains(id)) {
-                order.add(id); // a section added in a later version, or no order saved yet
+                order.add(i == 0 ? 0 : order.indexOf(SECTION_IDS.get(i - 1)) + 1, id);
             }
         }
         return order;
@@ -160,13 +167,32 @@ final class Prefs {
 
     /** Channel numbers tuned from TV Home, newest first, at most 12. */
     static List<String> recentChannels(Context context) {
-        List<String> numbers = new ArrayList<>();
-        for (String number : getString(prefs(context), KEY_RECENT_CHANNELS, "").split(",")) {
-            if (!number.isEmpty() && !numbers.contains(number)) {
-                numbers.add(number);
+        return new ArrayList<>(recentChannelTimes(context).keySet());
+    }
+
+    /**
+     * Channel numbers tuned from TV Home, newest first, each with when it was tuned
+     * (System.currentTimeMillis(), 0 for tunes saved before times were kept). Stored as
+     * "755@1735300000000,453@...".
+     */
+    static Map<String, Long> recentChannelTimes(Context context) {
+        Map<String, Long> recent = new LinkedHashMap<>();
+        for (String item : getString(prefs(context), KEY_RECENT_CHANNELS, "").split(",")) {
+            int at = item.indexOf('@');
+            String number = at < 0 ? item : item.substring(0, at);
+            long time = 0;
+            if (at >= 0) {
+                try {
+                    time = Long.parseLong(item.substring(at + 1));
+                } catch (NumberFormatException e) {
+                    // an edited entry still counts as tuned, just not when
+                }
+            }
+            if (!number.isEmpty() && !recent.containsKey(number)) {
+                recent.put(number, time);
             }
         }
-        return numbers;
+        return recent;
     }
 
     /** Records a tune: newest first, no duplicates, capped at 12. */
@@ -174,13 +200,17 @@ final class Prefs {
         if (number == null || number.isEmpty()) {
             return;
         }
-        List<String> numbers = recentChannels(context);
-        numbers.remove(number);
-        numbers.add(0, number);
-        while (numbers.size() > MAX_RECENT_CHANNELS) {
-            numbers.remove(numbers.size() - 1);
+        Map<String, Long> before = recentChannelTimes(context);
+        before.remove(number);
+        List<String> items = new ArrayList<>();
+        items.add(number + '@' + System.currentTimeMillis());
+        for (Map.Entry<String, Long> entry : before.entrySet()) {
+            if (items.size() == MAX_RECENT_CHANNELS) {
+                break;
+            }
+            items.add(entry.getKey() + '@' + entry.getValue());
         }
-        prefs(context).edit().putString(KEY_RECENT_CHANNELS, String.join(",", numbers)).apply();
+        prefs(context).edit().putString(KEY_RECENT_CHANNELS, String.join(",", items)).apply();
     }
 
     /** When the sleep timer fires (System.currentTimeMillis()), or 0 when it's off. */
@@ -225,6 +255,15 @@ final class Prefs {
 
     static void setShowChannelLogos(Context context, boolean on) {
         putBoolean(context, KEY_CHANNEL_LOGOS, on);
+    }
+
+    /** Minutes on Home with no key press before the idle clock covers it; 0 (the default) is never. */
+    static int idleClockMinutes(Context context) {
+        return Math.max(0, Math.min(120, getInt(prefs(context), KEY_IDLE_CLOCK, 0)));
+    }
+
+    static void setIdleClockMinutes(Context context, int minutes) {
+        prefs(context).edit().putInt(KEY_IDLE_CLOCK, minutes).apply();
     }
 
     // --- Motion ----------------------------------------------------------------------------------

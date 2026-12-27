@@ -2,7 +2,11 @@ package dev.tvhome;
 
 import android.animation.TimeInterpolator;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -14,6 +18,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -40,6 +45,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Home screen for the Airtel Xstream IPTV box.
@@ -49,10 +57,14 @@ import java.util.Map;
  * (tv.airtel.xstream.widget.GlobalKeyReceiver).
  *
  * Layout (DESIGN.md): a fixed header (the shelf naming whatever is focused, clock, network, settings)
- * over scrolling sections of equal 16:9 tiles, in the order Prefs.sections gives: Live TV with the
- * favourite channels (Live TV, Guide, All channels, then favourites), recently used apps, My apps,
- * all apps. An ambient glow behind the top
- * of the screen takes the focused tile's colour.
+ * over scrolling sections, in the order Prefs.sections gives: Live TV with the favourite channels
+ * (Live TV, Favourites, All channels, then favourites), the assistant's suggestion chips, Continue
+ * (recent channels and apps), My apps and all apps. An ambient glow behind the top of the screen
+ * takes the focused tile's colour.
+ *
+ * The package scan, usage stats, channel list and app art are worked out on a background thread
+ * and posted back, so returning to Home never waits on them; a section that is still empty stays
+ * hidden until its tiles arrive.
  */
 public class HomeActivity extends Activity {
 
@@ -69,14 +81,31 @@ public class HomeActivity extends Activity {
     private static final TimeInterpolator EASE = new PathInterpolator(0f, 0f, 0.2f, 1f);
     /** Rows are cached once focus and scrolling have been still this long: past a tile's 250 ms shrink. */
     private static final long SETTLE_MS = 300;
-    /** Glow colours worked out from app and logo art, by package or logo url; 0 when too grey. */
-    private static final Map<String, Integer> ART_COLOURS = new HashMap<>();
+    /** Glow colours worked out from channel logos, by logo url; 0 when too grey. */
+    private static final Map<String, Integer> LOGO_COLOURS = new HashMap<>();
+    /** Each app's tile art, worked out once and kept across recreates; dropped when the app changes. */
+    private static final Map<String, Art> APP_ART = new ConcurrentHashMap<>();
+    /** Package scans, usage stats, the channel list and app art, one job at a time off the main thread. */
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> new Thread(r, "home"));
+    /** String extra for AssistantActivity: a request to run as if it had been spoken. */
+    private static final String EXTRA_REQUEST = "request";
+    /** A new Home waits this long for loadHome (channel names, apps) before showing Live TV without them. */
+    private static final long FIRST_ROWS_WAIT_MS = 500;
+    /** Set while Home recreates itself after Settings: the new instance skips the slide-in. */
+    private static boolean recreating;
+    /** The tag of the tile focused when Home recreated itself, focused again once it is built. */
+    private static String focusAfterRecreate;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable sleepRunnable = this::onSleepDeadline;
     private final StringBuilder channelDigits = new StringBuilder();
     private final Runnable entryTimeout = this::clearChannelEntry;
     private final Runnable cacheRows = this::cacheRows;
+    private final Runnable firstRows = () -> {
+        reloadLive();
+        showRows();
+    };
+    private final Runnable idleClock = this::showIdleClock;
     private final Rect onScreen = new Rect();
     /** Each section's rows, top to bottom. */
     private final List<LinearLayout> sectionRows = new ArrayList<>();
@@ -87,6 +116,8 @@ public class HomeActivity extends Activity {
     private int[] liveColors;
     private int[] favColors;
     private boolean motion;
+    /** Sections slide in as they first appear: on a fresh start, not after a recreate. */
+    private boolean animateIn;
     private boolean showNetwork;
     private boolean showLogos;
     private boolean showLabels;
@@ -114,7 +145,10 @@ public class HomeActivity extends Activity {
     private LinearLayout recentRows;
     private LinearLayout pinnedRows;
     private LinearLayout appRows;
+    /** The assistant's suggestion chips, or null when turned off. */
+    private LinearLayout chipRow;
     /** What each section was last built from, so an unchanged one isn't rebuilt. */
+    private String chipsShown;
     private String liveShown;
     private String recentShown;
     private String pinnedShown;
@@ -139,16 +173,30 @@ public class HomeActivity extends Activity {
     /** The key that woke Home from the sleep overlay, swallowed with its repeats and up. */
     private int sleepSwallowKey;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private BroadcastReceiver packageReceiver;
+    /** Counts loadHome() calls, so only the latest one's result is shown. */
+    private int homeLoads;
+    /** First focus fell back to the gear before any tile existed; the first tiles built take it. */
+    private boolean focusPending;
+    /** Stopped since the last resume, so the Home key is bringing Home back from another app. */
+    private boolean leftHome;
+    /** Prefs.idleClockMinutes in ms; 0 when the idle clock is off. */
+    private long idleClockMs;
+    private View idleOverlay;
+    /** The key that closed the idle clock, swallowed with its repeats and up. */
+    private int idleSwallowKey;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        ChannelStore.preload(this); // warm the channel list off the UI thread
         theme = Theme.current(this);
         surfaceColors = new int[]{Theme.blend(theme.surface, theme.text, 0.05f), theme.surface};
         liveColors = theme.liveFill();
         favColors = theme.accentFill();
         motion = !Prefs.reducedMotion(this);
+        animateIn = motion && !recreating;
+        recreating = false;
+        idleClockMs = Prefs.idleClockMinutes(this) * 60_000L;
         showNetwork = Prefs.showNetwork(this);
         showLogos = Prefs.showChannelLogos(this);
         showLabels = Prefs.showAppLabels(this);
@@ -176,6 +224,7 @@ public class HomeActivity extends Activity {
         scroll.setSmoothScrollingEnabled(motion);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setVerticalFadingEdgeEnabled(false);
+        scroll.setVisibility(View.INVISIBLE); // until the first rows are built: showRows
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         // The top padding fits the first row's zoom, ring and glow (~22 dp) inside the scroller's clip.
@@ -224,15 +273,43 @@ public class HomeActivity extends Activity {
         scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> settleLater());
         setContentView(root);
 
-        if (motion) {
-            // Sections rise in one after another on first draw.
-            for (int i = 0; i < column.getChildCount(); i++) {
-                View section = column.getChildAt(i);
-                section.setAlpha(0f);
-                section.setTranslationY(px(12));
-                section.animate().alpha(1f).translationY(0).setStartDelay(60L * i).setDuration(260)
-                        .setInterpolator(EASE).start();
+        listenForPackages();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (packageReceiver != null) {
+            unregisterReceiver(packageReceiver);
+        }
+        handler.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
+    /** Installs, removes, updates and apps turned on or off: scan again and redraw that app's art. */
+    private void listenForPackages() {
+        packageReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                Uri data = intent.getData();
+                if (data != null) {
+                    APP_ART.remove(data.getSchemeSpecificPart());
+                }
+                AppStore.invalidate();
+                if (resumed) {
+                    loadHome();
+                }
             }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        filter.addDataScheme("package");
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(packageReceiver, filter, Context.RECEIVER_NOT_EXPORTED); // system broadcasts still arrive
+        } else {
+            registerReceiver(packageReceiver, filter);
         }
     }
 
@@ -265,6 +342,7 @@ public class HomeActivity extends Activity {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
             networkCallback = null;
         }
+        leftHome = true;
         super.onStop();
     }
 
@@ -275,6 +353,8 @@ public class HomeActivity extends Activity {
     protected void onPause() {
         resumed = false;
         handler.removeCallbacks(sleepRunnable);
+        handler.removeCallbacks(idleClock);
+        hideIdleClock();
         super.onPause();
     }
 
@@ -282,24 +362,31 @@ public class HomeActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (!Theme.current(this).id.equals(theme.id)) {
-            recreate(); // the assistant's set_theme changed it while Home was hidden
+            recreateKeepingFocus(); // the assistant's set_theme changed it while Home was hidden
             return;
         }
         resumed = true;
+        leftHome = false;
         if (getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
             getIntent().removeExtra(EXTRA_OPEN_SETTINGS); // the assistant's open_settings "tvhome"
             openSettings();
         }
-        // Refreshed every time Home shows, so installs, uninstalls, launches and Airtel's channel list
-        // appear without a receiver. Sections that haven't changed are left alone.
-        reloadLive();
-        loadApps();
+        // Refreshed every time Home shows, so launches, Airtel's channel list and anything a package
+        // broadcast missed appear. Sections that haven't changed are left alone.
+        if (scroll.getVisibility() != View.VISIBLE) {
+            // First build: loadHome brings every row at once, with channel names, in a moment; if
+            // the TV provider is slow, Live TV shows without them first.
+            handler.postDelayed(firstRows, FIRST_ROWS_WAIT_MS);
+        } else {
+            reloadLive();
+        }
+        reloadChips();
+        loadHome();
         if (getCurrentFocus() == null) { // first resume: the window isn't attached, so no focus callback
-            TileView first = firstTile();
-            first.requestFocus();
-            showInShelf(first);
+            placeFocus();
         }
         scheduleSleep();
+        idleLater();
         settleLater();
     }
 
@@ -318,14 +405,19 @@ public class HomeActivity extends Activity {
         ChannelBrowser.dismissOpen();
         AppMenu.dismissOpen();
         if (isFinishing() || isDestroyed()) {
-            return; // a closed panel may have asked Home to recreate
+            return;
         }
         if (sleepOverlay != null && sleepOverlay.getVisibility() == View.VISIBLE) {
             hideSleepOverlay();
             Prefs.setSleepDeadline(this, 0);
             sleepArmed = false;
         }
+        hideIdleClock();
         clearChannelEntry();
+        if (leftHome) {
+            return; // back from an app: keep the tile it was opened from
+        }
+        // Home pressed on Home: back to the top row.
         if (motion) {
             scroll.smoothScrollTo(0, 0);
         } else {
@@ -362,6 +454,30 @@ public class HomeActivity extends Activity {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 sleepSwallowKey = 0;
             }
+        }
+        if (idleOverlay != null && idleOverlay.getVisibility() == View.VISIBLE) {
+            if (pressed) {
+                hideIdleClock();
+                idleSwallowKey = keyCode;
+            }
+            return true;
+        }
+        if (idleSwallowKey != 0) {
+            if (keyCode == idleSwallowKey) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    idleSwallowKey = 0;
+                    idleLater();
+                }
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                idleSwallowKey = 0;
+            }
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            focusPending = false; // the user is driving now: rows arriving late don't take focus
+            focusAfterRecreate = null;
+            idleLater();
         }
         TileView.keyRepeating = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() > 0;
         switch (keyCode) {
@@ -420,7 +536,50 @@ public class HomeActivity extends Activity {
 
     private void openSettings() {
         dismissTips();
-        SettingsDialog.show(this, this::recreate);
+        SettingsDialog.show(this, this::recreateKeepingFocus);
+    }
+
+    /** Rebuilds Home in new settings, coming back on the tile (or gear) that had focus. */
+    private void recreateKeepingFocus() {
+        View focused = getCurrentFocus();
+        focusAfterRecreate = focused != null && focused.getTag() instanceof String ? (String) focused.getTag() : null;
+        recreating = true;
+        recreate();
+    }
+
+    /**
+     * Focus on a new instance, and again when rows arrive while focusPending: the tile focused
+     * before a recreate once it exists, else the first tile.
+     */
+    private void placeFocus() {
+        View target = focusAfterRecreate != null ? root.findViewWithTag(focusAfterRecreate) : null;
+        if (target != null) {
+            focusAfterRecreate = null;
+            focusPending = false;
+        } else {
+            target = firstTile();
+            focusPending = target == gear; // no tile built yet
+        }
+        target.requestFocus();
+        if (target instanceof TileView) {
+            showInShelf((TileView) target);
+        }
+    }
+
+    /**
+     * After a section above the focus grows or shrinks, scrolls the focused tile back into view
+     * once the new layout is done, with the same room HomeScrollView keeps for D-pad moves.
+     */
+    private void keepFocusInView() {
+        View focused = getCurrentFocus();
+        if (focused == null || !contains(column, focused)) {
+            return;
+        }
+        focused.post(() -> {
+            if (focused.isAttachedToWindow() && focused.isFocused()) {
+                focused.requestRectangleOnScreen(new Rect(0, 0, focused.getWidth(), focused.getHeight()), !motion);
+            }
+        });
     }
 
     // --- Sleep timer ------------------------------------------------------------------------------
@@ -529,7 +688,7 @@ public class HomeActivity extends Activity {
         shortcuts.setPadding(0, px(12), 0, 0);
         String[][] items = {
                 {"0–9", "Type a channel number, then OK to tune"},
-                {"Hold OK", "Add to My apps or edit a favourite"},
+                {"Hold OK", "Pin to My apps or edit a favourite"},
                 {"Options", "Open the focused tile's menu"},
                 {"Back", "Hide these tips for good"},
         };
@@ -601,25 +760,31 @@ public class HomeActivity extends Activity {
                 params.rightMargin = -side;
                 section("Live TV", liveRows, scroller, params);
                 break;
+            case "suggestions":
+                column.addView(chipsSection());
+                break;
             case "recent":
                 recentRows = rows();
-                section("Recently used", recentRows, recentRows, null);
+                section("Continue", recentRows, recentRows, null).setVisibility(View.GONE);
                 break;
             case "favourites":
                 pinnedRows = rows();
-                section("My apps", pinnedRows, pinnedRows, null);
+                section("My apps", pinnedRows, pinnedRows, null).setVisibility(View.GONE);
                 break;
             case "apps":
                 appRows = rows();
-                section("All apps", appRows, appRows, null);
+                section("All apps", appRows, appRows, null).setVisibility(View.GONE);
                 break;
             default:
                 break;
         }
     }
 
-    /** A title over content (the rows, or the row scroller holding them), added to the column. */
-    private void section(String title, LinearLayout rows, View content, LinearLayout.LayoutParams params) {
+    /**
+     * A title over content (the rows, or the row scroller holding them), added to the column. App
+     * sections start hidden; fillSection shows them once their tiles arrive.
+     */
+    private View section(String title, LinearLayout rows, View content, LinearLayout.LayoutParams params) {
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
         section.setClipChildren(false);
@@ -629,6 +794,42 @@ public class HomeActivity extends Activity {
         section.addView(content, params != null ? params : new LinearLayout.LayoutParams(MATCH, WRAP));
         column.addView(section);
         sectionRows.add(rows);
+        return section;
+    }
+
+    /** A section's rise and fade in, after the sections above it. */
+    private void riseIn(View section, int index) {
+        section.setAlpha(0f);
+        section.setTranslationY(px(12));
+        section.animate().alpha(1f).translationY(0).setStartDelay(60L * index).setDuration(260)
+                .setInterpolator(EASE).start();
+    }
+
+    /** Shows a section that was waiting for its tiles, rising in on a fresh start. */
+    private void reveal(View section) {
+        if (section.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        section.setVisibility(View.VISIBLE);
+        if (animateIn && scroll.getVisibility() == View.VISIBLE) {
+            riseIn(section, column.indexOfChild(section));
+        }
+    }
+
+    /** Shows the rows once the first are built; on a fresh start the sections rise in one after another. */
+    private void showRows() {
+        if (scroll.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        scroll.setVisibility(View.VISIBLE);
+        if (animateIn) {
+            for (int i = 0; i < column.getChildCount(); i++) {
+                View section = column.getChildAt(i);
+                if (section.getVisibility() == View.VISIBLE) {
+                    riseIn(section, i);
+                }
+            }
+        }
     }
 
     /** The first tile of the first section that has any, else the settings button. */
@@ -709,14 +910,18 @@ public class HomeActivity extends Activity {
         if (liveRows == null) {
             return;
         }
-        List<Channel> favourites = FavouriteChannels.channels(this);
+        // Names and logos only from a list already loaded: loadHome loads it off the main thread
+        // and calls this again.
+        List<Channel> favourites = FavouriteChannels.channelsNow(this);
         // The Live TV tile resumes the last channel tuned from TV Home; its name comes from
         // ChannelStore once Airtel has synced the list. Both are in the key so returning from a
-        // tune rebuilds the row once.
-        String last = AirtelTv.lastChannel(this);
-        Channel resumed = ChannelStore.find(this, last);
-        String resumedLabel = resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last;
-        String liveDetail = "Watch now  ·  Continue  " + resumedLabel;
+        // tune rebuilds the row once. Before anything was tuned it would be Airtel's default.
+        String liveDetail = "Watch now";
+        if (!Prefs.recentChannels(this).isEmpty()) {
+            String last = AirtelTv.lastChannel(this);
+            Channel resumed = ChannelStore.peek(last);
+            liveDetail += "  ·  Continue  " + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
+        }
         StringBuilder shown = new StringBuilder(liveDetail).append('|');
         for (Channel channel : favourites) {
             shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl)
@@ -732,9 +937,13 @@ public class HomeActivity extends Activity {
         tiles.add(favouritesTile(favourites.size()));
         tiles.add(allChannelsTile());
         for (Channel channel : favourites) {
-            tiles.add(channelTile(channel));
+            tiles.add(channelTile(channel, "channel:", "Favourite channel"));
         }
         fillRows(liveRows, tiles, tiles.size());
+        showRows();
+        if (focusPending) {
+            placeFocus();
+        }
     }
 
     private TileView liveTile(String detail) {
@@ -793,16 +1002,19 @@ public class HomeActivity extends Activity {
      * the name either way. Each is tinted with a hue from its name, so channels are easy to tell
      * apart (DESIGN.md 6.5).
      */
-    private TileView channelTile(Channel channel) {
+    private TileView channelTile(Channel channel, String tagPrefix, String kind) {
         String number = channel.number;
         String title = channel.name.isEmpty() ? "Channel " + number : channel.name;
         String detail = channel.name.isEmpty() ? CHANNEL_DETAIL : "Channel " + number + "  ·  " + CHANNEL_DETAIL;
         int hue = Color.HSVToColor(new float[]{Math.floorMod(title.hashCode(), 360), 0.55f, 0.75f});
-        TileView tile = tile("channel:" + number, theme.hueFill(hue), "Favourite channel", title, detail,
+        TileView tile = tile(tagPrefix + number, theme.hueFill(hue), kind, title, detail,
                 () -> AirtelTv.tune(this, number));
         tile.setGlow(hue);
         tile.setOnLongClickListener(v -> {
-            AppMenu.showChannel(this, number, title, this::reloadLive);
+            AppMenu.showChannel(this, number, title, () -> {
+                reloadLive();
+                loadHome();
+            });
             return true;
         });
         if (showLogos && channel.logoUrl != null) {
@@ -853,7 +1065,7 @@ public class HomeActivity extends Activity {
         LogoCache.into(logo, url, () -> {
             standIn.setVisibility(View.INVISIBLE);
             // The glow takes the logo's colour, unless it's mostly grey.
-            int colour = artColour("logo:" + url, logo.getDrawable());
+            int colour = logoColour(url, logo.getDrawable());
             if (colour != 0) {
                 tile.setGlow(colour);
                 if (tile == shelfTile) {
@@ -872,8 +1084,11 @@ public class HomeActivity extends Activity {
             small = caps("Channel", tsp(13), theme.text); // textSecondary fell under 3:1 on some hues
         } else {
             small = text(name, tsp(14), theme.text, MEDIUM);
-            small.setSingleLine(false);
-            small.setMaxLines(2);
+            // Two lines ran into the number on short tiles (6 or 7 columns) or with Large text.
+            if (tileHeight >= px(80) && uiScale <= 1f) {
+                small.setSingleLine(false);
+                small.setMaxLines(2);
+            }
         }
         big.setIncludeFontPadding(false);
         small.setIncludeFontPadding(false);
@@ -923,7 +1138,7 @@ public class HomeActivity extends Activity {
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         channelNumber.setText(typed);
-        Channel channel = ChannelStore.find(this, channelDigits.toString());
+        Channel channel = ChannelStore.peek(channelDigits.toString());
         String name = channel != null ? channel.name : "";
         channelName.setText(name);
         channelName.setVisibility(name.isEmpty() ? View.GONE : View.VISIBLE);
@@ -956,44 +1171,126 @@ public class HomeActivity extends Activity {
         channelEntry.setVisibility(View.GONE);
     }
 
-    // --- Apps ------------------------------------------------------------------------------------
+    // --- Apps and Continue -----------------------------------------------------------------------
 
-    private void loadApps() {
-        if (recentRows != null) {
-            List<AppEntry> recent = appStore.recent(columns);
-            String shown = names(recent) + "|" + recent.isEmpty();
-            if (!shown.equals(recentShown)) {
-                recentShown = shown;
-                fillSection(recentRows, recent.isEmpty()
-                        ? tiles(ghostTile("ghost:recent", "Recently used", "Nothing here yet",
-                                "Apps you open from TV Home will show up here", this::focusFirstApp))
-                        : appTiles(recent, "Recently used", "recent:"));
+    /**
+     * Works out the channel list, Continue, My apps and All apps with each app's art on the worker,
+     * then shows them. Cheap when nothing changed: the package scan is shared and cached until a
+     * package broadcast, and art is kept per app.
+     */
+    private void loadHome() {
+        int load = ++homeLoads;
+        Context app = getApplicationContext();
+        AppStore store = appStore;
+        String sort = appSort;
+        int max = columns;
+        boolean recent = recentRows != null;
+        boolean pinned = pinnedRows != null;
+        boolean all = appRows != null;
+        WORKER.execute(() -> {
+            ChannelStore.all(app); // names and logos for Live TV and Continue; quick once loaded
+            HomeLists lists = new HomeLists();
+            List<AppEntry> shown = new ArrayList<>();
+            if (recent) {
+                lists.recent = continueItems(app, store, max);
+                for (ContinueItem item : lists.recent) {
+                    if (item.app != null) {
+                        shown.add(item.app);
+                    }
+                }
+            }
+            if (pinned) {
+                lists.pinned = store.pinned();
+                shown.addAll(lists.pinned);
+            }
+            if (all) {
+                lists.apps = store.load(sort);
+                lists.hidden = store.hidden().size();
+                shown.addAll(lists.apps);
+            }
+            for (AppEntry entry : shown) {
+                artOf(entry);
+            }
+            handler.post(() -> {
+                if (load == homeLoads && !isDestroyed()) {
+                    showHome(lists);
+                }
+            });
+        });
+    }
+
+    /**
+     * Continue, newest first: channels tuned from TV Home and apps used from anywhere, max in all.
+     * Airtel's app is left out; its channels stand for it. On the worker.
+     */
+    private static List<ContinueItem> continueItems(Context context, AppStore store, int max) {
+        List<ContinueItem> items = new ArrayList<>();
+        for (Map.Entry<String, Long> tuned : Prefs.recentChannelTimes(context).entrySet()) {
+            Channel channel = ChannelStore.peek(tuned.getKey());
+            items.add(new ContinueItem(channel != null ? channel : new Channel(tuned.getKey(), "", "", null),
+                    null, tuned.getValue()));
+        }
+        for (AppStore.Recent used : store.recent(max + 1)) {
+            if (!AirtelTv.PACKAGE.equals(used.app.packageName)) {
+                items.add(new ContinueItem(null, used.app, used.at));
             }
         }
-        if (pinnedRows != null) {
-            List<AppEntry> pinned = appStore.pinned();
-            String shown = names(pinned) + "|" + pinned.isEmpty();
+        items.sort((a, b) -> Long.compare(b.at, a.at)); // stable: tunes saved without a time stay in order, last
+        return items.size() > max ? new ArrayList<>(items.subList(0, max)) : items;
+    }
+
+    private void showHome(HomeLists lists) {
+        handler.removeCallbacks(firstRows);
+        reloadLive(); // the channel list may have just loaded
+        reloadChips();
+        showRows();
+        if (lists.recent != null) {
+            StringBuilder shown = new StringBuilder();
+            for (ContinueItem item : lists.recent) {
+                if (item.app != null) {
+                    shown.append(item.app.packageName).append('=').append(item.app.label);
+                } else {
+                    Channel channel = item.channel;
+                    shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl);
+                }
+                shown.append(',');
+            }
+            if (!shown.toString().equals(recentShown)) {
+                recentShown = shown.toString();
+                List<View> tiles = new ArrayList<>();
+                for (ContinueItem item : lists.recent) {
+                    tiles.add(item.app != null ? appTile(item.app, "Recently used", "continue:app:")
+                            : channelTile(item.channel, "continue:channel:", "Watched recently"));
+                }
+                fillSection(recentRows, tiles);
+            }
+        }
+        if (lists.pinned != null) {
+            String shown = names(lists.pinned);
             if (!shown.equals(pinnedShown)) {
                 pinnedShown = shown;
-                fillSection(pinnedRows, pinned.isEmpty()
-                        ? tiles(ghostTile("ghost:apps", "My apps", "Pin your favourite apps",
-                                "Hold OK on any app  ·  Pin to My apps", this::focusFirstApp))
-                        : appTiles(pinned, "Pinned app", "pinned:"));
+                // With nothing pinned, one tile that adds apps keeps pinning easy to find.
+                fillSection(pinnedRows, lists.pinned.isEmpty()
+                        ? tiles(addAppsTile()) : appTiles(lists.pinned, "Pinned app", "pinned:"));
             }
         }
-        if (appRows != null) {
-            List<AppEntry> apps = appStore.load(appSort);
-            int hidden = appStore.hidden().size();
-            String shown = names(apps) + "|" + hidden;
+        if (lists.apps != null) {
+            String shown = names(lists.apps) + "|" + lists.hidden;
             if (!shown.equals(appsShown)) {
                 appsShown = shown;
-                List<View> tiles = appTiles(apps, "App", "app:");
-                if (hidden > 0) {
-                    tiles.add(hiddenAppsTile(hidden));
+                List<View> tiles = appTiles(lists.apps, "App", "app:");
+                if (lists.hidden > 0) {
+                    tiles.add(hiddenAppsTile(lists.hidden));
                 }
                 fillSection(appRows, tiles);
             }
         }
+        animateIn = false; // later arrivals just appear
+        if (focusPending || focusAfterRecreate != null) {
+            placeFocus();
+        }
+        focusAfterRecreate = null; // a tile that is gone now isn't waited for
+        keepFocusInView();
     }
 
     private static String names(List<AppEntry> apps) {
@@ -1018,60 +1315,38 @@ public class HomeActivity extends Activity {
         return tiles;
     }
 
-    /**
-     * A placeholder tile for an empty row: the row stays on screen, explains itself, and OK moves
-     * on to the All apps row when it is shown.
-     */
-    private TileView ghostTile(String tag, String kind, String title, String detail, Runnable onClick) {
-        TileView tile = tile(tag, surfaceColors, kind, title, detail, onClick);
-        tile.setGlow(theme.textSecondary);
-        TextView label = text(title, tsp(16), theme.textSecondary, MEDIUM);
-        label.setGravity(Gravity.CENTER);
-        label.setSingleLine(false);
-        label.setMaxLines(2);
-        label.setPadding(tpx(12), 0, tpx(12), 0);
-        tile.addView(label, new FrameLayout.LayoutParams(MATCH, MATCH));
+    /** My apps with nothing pinned: OK lists the apps to pin. */
+    private TileView addAppsTile() {
+        TileView tile = tile("pin", surfaceColors, "My apps", "Add apps",
+                "Pick apps for this row  ·  or hold OK on any app", () -> {
+                    dismissTips();
+                    AppMenu.showPinApps(this, appStore, this::loadHome);
+                });
+        iconAndTitle(tile, R.drawable.ic_add, "Add apps");
         return tile;
-    }
-
-    /** Moves focus from an empty-row hint to the first All apps tile, when All apps is shown. */
-    private void focusFirstApp() {
-        if (appRows == null || appRows.getChildCount() == 0) {
-            return;
-        }
-        View section = (View) appRows.getParent();
-        if (section == null || section.getVisibility() != View.VISIBLE) {
-            return;
-        }
-        View first = ((ViewGroup) appRows.getChildAt(0)).getChildAt(0);
-        if (first != null) {
-            first.requestFocus();
-        }
     }
 
     private TileView appTile(AppEntry app, String kind, String tagPrefix) {
         TileView tile = tile(tagPrefix + app.packageName, surfaceColors, kind, app.label, APP_DETAIL, () -> {
             if (!appStore.launch(app.packageName)) {
                 Toast.makeText(this, "Can't open " + app.label, Toast.LENGTH_SHORT).show();
-                loadApps(); // it may have been uninstalled
+                loadHome(); // it may have been uninstalled
             }
         });
         tile.setOnLongClickListener(v -> {
-            AppMenu.show(this, appStore, app, this::loadApps);
+            AppMenu.show(this, appStore, app, this::loadHome);
             return true;
         });
-        Drawable banner = app.banner();
-        Bitmap bannerBitmap = bannerShaped(banner) ? bitmapOf(banner) : null;
-        int colour = artColour(app.packageName, bannerBitmap != null ? banner : app.icon());
-        tile.setGlow(colour != 0 ? colour : theme.accent);
-        if (bannerBitmap != null) {
+        Art art = artOf(app); // normally worked out by loadHome already
+        tile.setGlow(art.colour != 0 ? art.colour : theme.accent);
+        if (art.banner != null) {
             // Within 3% of 16:9 a banner is stretched over the whole tile, so the tile's own fill
             // would only be overdrawn. Others are fitted, not cropped: some (F-Droid) lost their edges.
-            boolean fills = Math.abs(bannerBitmap.getWidth() * 9f / (16f * bannerBitmap.getHeight()) - 1) <= 0.03f;
+            boolean fills = Math.abs(art.banner.getWidth() * 9f / (16f * art.banner.getHeight()) - 1) <= 0.03f;
             if (fills) {
                 tile.setBackground(null);
             }
-            tile.setBanner(bannerBitmap, fills);
+            tile.setBanner(art.banner, fills);
             if (showLabels) {
                 bannerLabel(tile, app.label);
             }
@@ -1079,6 +1354,24 @@ public class HomeActivity extends Activity {
             iconAndLabel(tile, app.icon(), app.label);
         }
         return tile;
+    }
+
+    /**
+     * An app's banner and glow colour, decoded once and kept in APP_ART; for an icon tile the
+     * entry's icon is loaded too. Called on the worker, so building tiles decodes nothing.
+     */
+    private static Art artOf(AppEntry app) {
+        Art art = APP_ART.get(app.packageName);
+        if (art == null) {
+            Drawable banner = app.banner();
+            Bitmap bitmap = bannerShaped(banner) ? bitmapOf(banner) : null;
+            art = new Art(bitmap, GlowView.colourOf(bitmap != null ? banner : app.icon()));
+            APP_ART.put(app.packageName, art);
+        }
+        if (art.banner == null) {
+            app.icon();
+        }
+        return art;
     }
 
     /** TV banners are wide; some apps put a square image there, which would crop badly. */
@@ -1106,12 +1399,12 @@ public class HomeActivity extends Activity {
         }
     }
 
-    /** The art's own colour, worked out once per key; 0 when the art is too grey to have one. */
-    private static int artColour(String key, Drawable art) {
-        Integer colour = ART_COLOURS.get(key);
+    /** A logo's own colour, worked out once per url; 0 when the logo is too grey to have one. */
+    private static int logoColour(String url, Drawable logo) {
+        Integer colour = LOGO_COLOURS.get(url);
         if (colour == null) {
-            colour = art != null ? GlowView.colourOf(art) : 0;
-            ART_COLOURS.put(key, colour);
+            colour = logo != null ? GlowView.colourOf(logo) : 0;
+            LOGO_COLOURS.put(url, colour);
         }
         return colour;
     }
@@ -1119,9 +1412,204 @@ public class HomeActivity extends Activity {
     private TileView hiddenAppsTile(int count) {
         TileView tile = tile("hidden", surfaceColors, "TV Home", "Hidden apps",
                 count + (count == 1 ? " app is" : " apps are") + " hidden  ·  Press OK to show one again",
-                () -> AppMenu.showHiddenApps(this, appStore, this::loadApps));
+                () -> AppMenu.showHiddenApps(this, appStore, this::loadHome));
         iconAndLabel(tile, tinted(R.drawable.ic_hidden), "Hidden apps");
         return tile;
+    }
+
+    /** An app's tile art: its banner as a bitmap (null to use the icon) and its glow colour (0 for none). */
+    private static final class Art {
+
+        final Bitmap banner;
+        final int colour;
+
+        Art(Bitmap banner, int colour) {
+            this.banner = banner;
+            this.colour = colour;
+        }
+    }
+
+    /** One Continue tile: a channel or an app, and when it was last watched or used. */
+    private static final class ContinueItem {
+
+        final Channel channel;
+        final AppEntry app;
+        final long at;
+
+        ContinueItem(Channel channel, AppEntry app, long at) {
+            this.channel = channel;
+            this.app = app;
+            this.at = at;
+        }
+    }
+
+    /** What loadHome worked out on the worker; a list is null when its section is turned off. */
+    private static final class HomeLists {
+
+        List<ContinueItem> recent;
+        List<AppEntry> pinned;
+        List<AppEntry> apps;
+        int hidden;
+    }
+
+    // --- Assistant suggestions -------------------------------------------------------------------
+
+    /** The chips row, full width like Live TV so it can slide when the chips don't fit. */
+    private View chipsSection() {
+        chipRow = new LinearLayout(this);
+        chipRow.setPadding(side, 0, side, px(24));
+        chipRow.setClipChildren(false);
+        chipRow.setClipToPadding(false); // the first chip's ring reaches into the side margin
+        RowScrollView scroller = new RowScrollView(this, side);
+        scroller.setSmoothScrollingEnabled(motion);
+        scroller.addView(chipRow);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+        params.leftMargin = -side;
+        params.rightMargin = -side;
+        scroller.setLayoutParams(params);
+        return scroller;
+    }
+
+    /** Fills the chips row when what it would say changed: an Ask chip, then requests to try. */
+    private void reloadChips() {
+        if (chipRow == null) {
+            return;
+        }
+        List<String> requests = suggestions();
+        String shown = String.join("|", requests);
+        if (shown.equals(chipsShown)) {
+            return;
+        }
+        chipsShown = shown;
+        View focused = getCurrentFocus();
+        Object focusedTag = focused != null && focused.getParent() == chipRow ? focused.getTag() : null;
+        chipRow.removeAllViews();
+        addChip(chip("chip:ask", "Ask", "Press OK, then speak", R.drawable.ic_mic, null));
+        for (int i = 0; i < requests.size(); i++) {
+            addChip(chip("chip:" + i, requests.get(i), "Press OK to ask the assistant", 0, requests.get(i)));
+        }
+        if (focusedTag != null) {
+            View again = chipRow.findViewWithTag(focusedTag);
+            (again != null ? again : chipRow.getChildAt(0)).requestFocus();
+        }
+    }
+
+    /** Things the household might not think to ask; the first names a favourite channel once its name is known. */
+    private List<String> suggestions() {
+        List<String> requests = new ArrayList<>();
+        for (Channel channel : FavouriteChannels.channelsNow(this)) {
+            if (!channel.name.isEmpty()) {
+                requests.add("Put on " + channel.name);
+                break;
+            }
+        }
+        requests.add("What's on now?");
+        requests.add("Play Tamil songs on YouTube");
+        requests.add("Sleep in 30 minutes");
+        return requests;
+    }
+
+    private void addChip(TileView chip) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, px(40));
+        if (chipRow.getChildCount() > 0) {
+            params.leftMargin = px(12);
+        }
+        chipRow.addView(chip, params);
+    }
+
+    /** A short tile with an optional icon and the request; OK opens the assistant with it. */
+    private TileView chip(String tag, String title, String detail, int iconRes, String request) {
+        TileView chip = tile(tag, surfaceColors, "Ask the assistant", title, detail, () -> ask(request));
+        chip.limitZoom(1.05f); // as the channel tabs: a wide tile at 1.1 reaches its neighbour
+        LinearLayout content = new LinearLayout(this);
+        content.setGravity(Gravity.CENTER_VERTICAL);
+        content.setPadding(px(16), 0, px(18), 0);
+        if (iconRes != 0) {
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(tinted(iconRes));
+            LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(px(18), px(18));
+            iconParams.rightMargin = px(8);
+            content.addView(icon, iconParams);
+        }
+        content.addView(text(title, usp(15), theme.text, MEDIUM));
+        chip.addView(content, new FrameLayout.LayoutParams(WRAP, MATCH));
+        return chip;
+    }
+
+    /** Opens the assistant listening, or with request to run (AssistantActivity reads EXTRA_REQUEST). */
+    private void ask(String request) {
+        dismissTips();
+        Intent intent = new Intent(this, AssistantActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (request == null) {
+            intent.putExtra(AssistantActivity.EXTRA_VOICE, true);
+        } else {
+            intent.putExtra(EXTRA_REQUEST, request);
+        }
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "The assistant isn't available", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // --- Idle clock ------------------------------------------------------------------------------
+
+    /** Starts the wait for the idle clock again; Home must be in front and the clock turned on. */
+    private void idleLater() {
+        handler.removeCallbacks(idleClock);
+        if (idleClockMs > 0 && resumed) {
+            handler.postDelayed(idleClock, idleClockMs);
+        }
+    }
+
+    /** Dims Home under a large clock until the next key press, which only wakes it. */
+    private void showIdleClock() {
+        if (!resumed || (sleepOverlay != null && sleepOverlay.getVisibility() == View.VISIBLE)) {
+            return;
+        }
+        if (!hasWindowFocus()) {
+            idleLater(); // Settings, a menu or the assistant is open and taking the keys
+            return;
+        }
+        clearChannelEntry();
+        if (idleOverlay == null) {
+            FrameLayout overlay = new FrameLayout(this);
+            // Black at 85% on every theme, so Home shows faintly; light themes' dark text would vanish
+            // on it, so the clock is light there.
+            overlay.setBackgroundColor(0xD9000000);
+            int secondary = theme.light ? 0xFFBDBDBD : theme.textSecondary;
+            LinearLayout face = new LinearLayout(this);
+            face.setOrientation(LinearLayout.VERTICAL);
+            face.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextClock time = clock(Prefs.clock24h(this) ? "HH:mm" : "h:mm", 96, theme.light ? 0xFFF2F2F2 : theme.text,
+                    LIGHT);
+            time.setFontFeatureSettings("tnum");
+            face.addView(time);
+            face.addView(clock("EEEE, d MMMM", 20, secondary, MEDIUM));
+            TextView hint = text("Press any key", 14, secondary, Typeface.DEFAULT);
+            hint.setPadding(0, px(24), 0, 0);
+            face.addView(hint);
+            overlay.addView(face, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
+            // Added once, last but for the sleep overlay, so it covers everything else on Home.
+            root.addView(overlay, new FrameLayout.LayoutParams(MATCH, MATCH));
+            idleOverlay = overlay;
+        }
+        // Somewhere a little different each time, so nothing stays in one place on the panel.
+        View face = ((ViewGroup) idleOverlay).getChildAt(0);
+        face.setTranslationX((float) (Math.random() - 0.5) * px(240));
+        face.setTranslationY((float) (Math.random() - 0.5) * px(160));
+        idleOverlay.setVisibility(View.VISIBLE);
+        if (motion) {
+            idleOverlay.setAlpha(0f);
+            idleOverlay.animate().alpha(1f).setDuration(600).start();
+        }
+    }
+
+    private void hideIdleClock() {
+        if (idleOverlay != null) {
+            idleOverlay.animate().cancel();
+            idleOverlay.setVisibility(View.GONE);
+        }
     }
 
     // --- Header ----------------------------------------------------------------------------------
@@ -1192,7 +1680,7 @@ public class HomeActivity extends Activity {
         gear.setOnClickListener(v -> openSettings());
         gear.setOnLongClickListener(v -> {
             dismissTips();
-            AppMenu.showQuickSettings(this, this::recreate);
+            AppMenu.showQuickSettings(this, this::recreateKeepingFocus);
             return true;
         });
         ImageView icon = new ImageView(this);
@@ -1314,7 +1802,12 @@ public class HomeActivity extends Activity {
     /** Fills an app section in rows of columns; a section left with no tiles is hidden. */
     private void fillSection(LinearLayout rows, List<View> tiles) {
         fillRows(rows, tiles, columns);
-        ((View) rows.getParent()).setVisibility(tiles.isEmpty() ? View.GONE : View.VISIBLE);
+        View section = (View) rows.getParent();
+        if (tiles.isEmpty()) {
+            section.setVisibility(View.GONE);
+        } else {
+            reveal(section);
+        }
     }
 
     /**
