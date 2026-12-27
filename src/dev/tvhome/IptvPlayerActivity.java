@@ -177,6 +177,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private boolean launchTune;
     private boolean surfaceReady;
     private boolean waitingForSurface;
+    /** A new surface was asked for because setDisplay failed; failing again gives up. */
+    private boolean renewingSurface;
     private boolean prepared;
     private boolean played;
     private boolean watched;
@@ -186,6 +188,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private boolean radio;
     private boolean hls;
     private int reconnects;
+    /** Media server crashes on this tune: a stream that crashes it twice goes to the next player. */
+    private int serverDeaths;
     private long playingSince;
     private int videoWidth;
     private int videoHeight;
@@ -326,6 +330,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         missing = null;
         failure = null;
         reconnects = 0;
+        serverDeaths = 0;
         played = false;
         watched = false;
         probed = false;
@@ -484,6 +489,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     // --- Built-in player -------------------------------------------------------------------------
 
     private void startBuiltin() {
+        if (surface.getVisibility() != View.VISIBLE) {
+            surface.setVisibility(View.VISIBLE);
+        }
         if (!surfaceReady) {
             waitingForSurface = true;
             return;
@@ -522,10 +530,32 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         });
         try {
             mp.setDataSource(this, Uri.parse(url), headers);
-            mp.setDisplay(surface.getHolder());
-            mp.prepareAsync();
         } catch (IOException | RuntimeException e) {
             builtinFailed(ERROR_IO, false, "The stream address is not valid");
+            return;
+        }
+        try {
+            mp.setDisplay(surface.getHolder());
+            renewingSurface = false;
+        } catch (RuntimeException e) {
+            if (renewingSurface) {
+                renewingSurface = false;
+                builtinFailed(ERROR_IO, false, "Android's player couldn't use the screen");
+                return;
+            }
+            // Still tied to a media server that died: hiding the view gives a new surface.
+            renewingSurface = true;
+            player = null;
+            background(mp::release);
+            surface.setVisibility(View.GONE);
+            waitingForSurface = true;
+            handler.postDelayed(() -> surface.setVisibility(View.VISIBLE), 300);
+            return;
+        }
+        try {
+            mp.prepareAsync();
+        } catch (IllegalStateException e) {
+            builtinFailed(ERROR_IO, false, "Android's player wouldn't start");
             return;
         }
         handler.postDelayed(prepareTimeout, hls ? HLS_PREPARE_MS : TS_PREPARE_MS);
@@ -584,6 +614,15 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private boolean onError(MediaPlayer mp, int what, int extra) {
         if (mp != player) {
             return true;
+        }
+        if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
+            // The surface's buffer queue stays tied to the dead server; the next start makes a new one.
+            surface.setVisibility(View.GONE);
+            if (++serverDeaths >= 2) {
+                releasePlayer();
+                giveUp(NO_CODE, true, "This stream makes Android's media service crash");
+                return true;
+            }
         }
         if (played) {
             reconnect();
@@ -660,17 +699,22 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
     }
 
-    /**
-     * MediaPlayer couldn't start current. Once per tune the stream is fetched to see why (an HTTP
-     * error, a web page, a playlist at a URL without "m3u8", fMP4 or DASH); then the next player in
-     * the chain gets it. Stalker links are never fetched twice.
-     */
+    /** MediaPlayer failed: a channel that has played reconnects, one that never started gives up. */
     private void builtinFailed(int extra, boolean certain, String why) {
         releasePlayer();
         if (played) {
             reconnect();
             return;
         }
+        giveUp(extra, certain, why);
+    }
+
+    /**
+     * The built-in player can't play current. Once per tune the stream is fetched to see why (an
+     * HTTP error, a web page, a playlist at a URL without "m3u8", fMP4 or DASH); then the next
+     * player in the chain gets it. Stalker links are never fetched twice.
+     */
+    private void giveUp(int extra, boolean certain, String why) {
         failure = new String[]{"Couldn't play " + title(current), why + (extra == NO_CODE ? "." : " (error " + extra + ").")};
         if (!probed && ExternalPlayers.isHttp(stream.url) && !isStalker()) {
             probed = true;
@@ -967,7 +1011,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
         if (player != null) {
-            player.setDisplay(null);
+            try {
+                player.setDisplay(null);
+            } catch (RuntimeException e) {
+                // its media server is gone
+            }
         }
     }
 
