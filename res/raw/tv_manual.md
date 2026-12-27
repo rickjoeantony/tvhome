@@ -617,14 +617,14 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.17, versionCode 19 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.18, versionCode 20 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
   selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
   hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress,
-  screen-verified complex task rules and New chat; 2.16 was code 18, 2.15 code 17, 2.14 code 16,
-  2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9,
-  2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+  screen-verified complex task rules, New chat, Live conversation and JARVIS style; 2.17 was code
+  19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10
+  code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5,
+  2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -849,6 +849,20 @@ adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'wha
   to use a get_screen, act, get_screen loop for complex multi-step tasks (the Termux + nano + pkg
   install python + run hello world example is written out) and never claim opened/installed/written/
   done until the screen shows the result or verified output appears.
+- Live conversation (2.18, default off): Settings > Assistant > Personalise > Listening > Live
+  conversation, pref `live_conversation`; receiver extra `--ez live true`. Press the voice button
+  once and talk back and forth. Panel submits pass `live` to `Relay`; after a non-error reply,
+  `Relay.handoffAfterSpeech` waits for `AgentLoop.speak(text, onDone)` (TTS UtteranceProgressListener
+  id finish-N; estimated delay fallback) then opens AssistantActivity with `EXTRA_LIVE` listening.
+  Live follow-ups use a 25 s no-speech timeout (`VoiceInput.start(language, LIVE_IDLE_MS)`) and
+  closing the panel on NO_MATCH/SPEECH_TIMEOUT ends the session. Voice/assistant key interrupts TTS
+  and cancels handoff; BACK or leaving the panel cancels (`Relay.cancelHandoff`); errors stop live
+  continuation. Receiver extra `--ez live true`. Verified on the emulator: typed "Reply with OK"
+  with live on; TTS dispatched at 11:28:37.7 and AssistantActivity restarted listening at
+  11:28:39.1.
+- JARVIS style (2.18, default off): Personalise > Identity > JARVIS style, pref `jarvis_style`,
+  receiver extra `--ez jarvis true`; AgentLoop appends a style line to the system prompt asking for
+  concise, calm, lightly witty replies that call the user sir or by name.
 - New chat (2.17): the assistant panel header has a small "New chat" pill; OK clears AgentLoop
   history (cancel, reset, stopSpeaking, hide overlay), empties turns and the field, and returns to
   the idle prompt with focus in the text field. Settings > Assistant > Behaviour also has a New chat

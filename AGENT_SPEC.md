@@ -89,6 +89,10 @@ final class AgentPrefs {
     static void setTtsVoice(Context c, String name);
     static boolean speakProgress(Context c);         // short spoken updates, default true
     static void setSpeakProgress(Context c, boolean on);
+    static boolean liveConversation(Context c);      // auto-listen after replies, default false
+    static void setLiveConversation(Context c, boolean on);
+    static boolean jarvisStyle(Context c);           // concise witty JARVIS style, default false
+    static void setJarvisStyle(Context c, boolean on);
     static boolean anthropicBearer(Context c);      // send Authorization: Bearer instead of x-api-key
     static void setAnthropicBearer(Context c, boolean on);
     static boolean speakReplies(Context c);         // TextToSpeech, default true

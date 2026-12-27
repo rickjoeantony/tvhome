@@ -966,6 +966,9 @@ final class SettingsDialog {
         String instructions = AgentPrefs.customInstructions(activity);
         link(rows, "Custom instructions", instructions.isEmpty() ? "None. Say how you like replies, favourite channels…"
                 : instructions.replace('\n', ' '), instructions.isEmpty() ? "" : "Set", this::showInstructions);
+        quietToggle(rows, "JARVIS style",
+                "Concise, calm, lightly witty replies that call you sir, like Tony Stark's assistant",
+                AgentPrefs.jarvisStyle(activity), on -> AgentPrefs.setJarvisStyle(activity, on));
 
         groupLabel(rows, "Listening");
         choiceRow(rows, "Speech language", AgentPrefs.SPEECH_LANGUAGE_NAMES,
@@ -980,6 +983,9 @@ final class SettingsDialog {
         quietToggle(rows, "Instant commands",
                 "Simple requests such as channel 755, volume up or open YouTube run at once, without the AI",
                 AgentPrefs.instantCommands(activity), on -> AgentPrefs.setInstantCommands(activity, on));
+        quietToggle(rows, "Live conversation",
+                "Press the voice button once, then talk back and forth; BACK or 25 seconds of quiet ends it",
+                AgentPrefs.liveConversation(activity), on -> AgentPrefs.setLiveConversation(activity, on));
 
         groupLabel(rows, "Reply voice");
         quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",

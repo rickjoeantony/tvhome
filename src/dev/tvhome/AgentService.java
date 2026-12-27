@@ -101,11 +101,20 @@ public class AgentService extends AccessibilityService {
 
     /** Opens the assistant panel, listening; used by the key filter and the bubble. */
     void openAssistant() {
+        openAssistant(false);
+    }
+
+    /** liveFollowUp marks the automatic next listening turn of Live conversation mode. */
+    void openAssistant(boolean liveFollowUp) {
+        Intent intent = new Intent()
+                .setComponent(new ComponentName(getPackageName(), ASSISTANT))
+                .putExtra(AssistantActivity.EXTRA_VOICE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (liveFollowUp) {
+            intent.putExtra(AssistantActivity.EXTRA_LIVE, true);
+        }
         try {
-            startActivity(new Intent()
-                    .setComponent(new ComponentName(getPackageName(), ASSISTANT))
-                    .putExtra("voice", true)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            startActivity(intent);
         } catch (ActivityNotFoundException e) {
             // an old build without the assistant
         }

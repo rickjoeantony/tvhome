@@ -56,6 +56,9 @@ public class AssistantActivity extends Activity {
 
     static final String EXTRA_VOICE = "voice";
     static final String EXTRA_CONFIRM = "confirm";
+    static final String EXTRA_LIVE = "live_followup";
+    /** How long an automatic live follow-up waits for speech before closing the session. */
+    private static final long LIVE_IDLE_MS = 25000;
     static final int VOICE_IDLE = 0, VOICE_PREPARING = 1, VOICE_LISTENING = 2, VOICE_HEARING = 3;
     /** Orb looks beyond the voice states. */
     private static final int ORB_WORKING = 4, ORB_ERROR = 5;
@@ -125,6 +128,8 @@ public class AssistantActivity extends Activity {
     private boolean visible;
     /** Opened only to ask a confirm: close again once it's answered. */
     private boolean confirmOnly;
+    /** This panel is the automatic next listening turn of Live conversation mode. */
+    private boolean liveFollowUp;
     private boolean listenAfterPermission;
     private int voice = VOICE_IDLE;
     /** The transcript shows the user's words, not "Speak now" or a prompt. */
@@ -159,6 +164,7 @@ public class AssistantActivity extends Activity {
 
         Intent intent = getIntent();
         confirmOnly = intent.getBooleanExtra(EXTRA_CONFIRM, false);
+        liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
         if (confirmOnly) {
             showConfirm();
         } else if (wantsVoice(intent)) {
@@ -190,6 +196,7 @@ public class AssistantActivity extends Activity {
             recreate(); // Settings changed the look since this was drawn; onCreate reads the intent
             return;
         }
+        liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
         if (intent.getBooleanExtra(EXTRA_CONFIRM, false)) {
             showConfirm();
         } else if (wantsVoice(intent)) {
@@ -220,6 +227,7 @@ public class AssistantActivity extends Activity {
     protected void onResume() {
         super.onResume();
         AgentLoop.get(this).prepareSpeech(); // voice replies start with the text
+        Relay.cancelHandoff();
         AgentOverlay overlay = Relay.overlay();
         if (overlay != null) {
             overlay.hide(); // it would sit on top of this panel
@@ -237,6 +245,7 @@ public class AssistantActivity extends Activity {
             }
             idle(READY_HINT);
         }
+        Relay.cancelHandoff();
         AgentService.refreshBubble(); // back to the idle circle when closed
         super.onStop();
     }
@@ -254,6 +263,7 @@ public class AssistantActivity extends Activity {
         if (current == this) {
             current = null;
         }
+        Relay.cancelHandoff();
         AgentService.refreshBubble();
         super.onDestroy();
     }
@@ -273,6 +283,7 @@ public class AssistantActivity extends Activity {
             loop.cancel();
         }
         loop.stopSpeaking();
+        Relay.cancelHandoff();
         finish();
     }
 
@@ -312,6 +323,7 @@ public class AssistantActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
             return;
         }
+        Relay.cancelHandoff(); // a pending live turn must not reopen over this one
         AgentLoop loop = AgentLoop.get(this);
         loop.cancel(); // a run still going would press keys on this panel
         loop.stopSpeaking();
@@ -333,7 +345,9 @@ public class AssistantActivity extends Activity {
         showRequest(false);
         clearSteps();
         listening = true;
-        voiceInput.start(AgentPrefs.speechLanguage(this)); // reports PREPARING at once
+        long noSpeech = liveFollowUp && AgentPrefs.liveConversation(this)
+                ? LIVE_IDLE_MS : VoiceInput.NO_SPEECH_MS;
+        voiceInput.start(AgentPrefs.speechLanguage(this), noSpeech); // reports PREPARING at once
     }
 
     /** Ends the session without callbacks, so a late event from it can't reach the next one. */
@@ -405,6 +419,12 @@ public class AssistantActivity extends Activity {
                 return;
             }
             listening = false;
+            if (liveFollowUp && AgentPrefs.liveConversation(AssistantActivity.this)
+                    && (error == SpeechRecognizer.ERROR_NO_MATCH
+                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                finish(); // 25 s of quiet ends Live conversation mode
+                return;
+            }
             if (!heard) {
                 showPrompt();
             }
@@ -556,9 +576,10 @@ public class AssistantActivity extends Activity {
         AgentLoop loop = AgentLoop.get(this);
         earlier = loop.recentTurns();
         request = said;
+        boolean live = AgentPrefs.liveConversation(this);
         if (AgentService.instance() != null) {
             finish(); // before run(): progress then goes to the overlay, not this closing panel
-            loop.run(said, new Relay(getApplicationContext(), said));
+            loop.run(said, new Relay(getApplicationContext(), said, live));
             return;
         }
         working = true;
@@ -570,7 +591,7 @@ public class AssistantActivity extends Activity {
         orb.setMode(ORB_WORKING);
         hint.setText("Working on it. Stop cancels");
         stopButton.setText("Stop");
-        loop.run(said, new Relay(getApplicationContext(), said));
+        loop.run(said, new Relay(getApplicationContext(), said, live));
     }
 
     /** Stop while listening or working; Close when idle. */
@@ -1325,15 +1346,33 @@ public class AssistantActivity extends Activity {
         private final Context app;
         /** Heads the status card; null when the caller didn't say. */
         private final String request;
+        /** Live conversation mode: after the spoken reply, listen again automatically. */
+        private final boolean live;
+        private final Handler handler = new Handler(Looper.getMainLooper());
         private boolean begun;
+        private static Runnable liveCancel;
 
         Relay(Context app) {
-            this(app, null);
+            this(app, null, false);
         }
 
         Relay(Context app, String request) {
+            this(app, request, false);
+        }
+
+        Relay(Context app, String request, boolean live) {
             this.app = app;
             this.request = request;
+            this.live = live;
+        }
+
+        /** Cancels a pending Live conversation handoff (a manual open, BACK, or a new run). */
+        static void cancelHandoff() {
+            Runnable cancel = liveCancel;
+            liveCancel = null;
+            if (cancel != null) {
+                cancel.run();
+            }
         }
 
         @Override
@@ -1383,9 +1422,57 @@ public class AssistantActivity extends Activity {
             } else {
                 Toast.makeText(app, text, Toast.LENGTH_LONG).show();
             }
+            boolean continueLive = live && !error && AgentPrefs.liveConversation(app);
             if (AgentPrefs.speakReplies(app)) {
-                AgentLoop.get(app).speak(text);
+                if (continueLive) {
+                    handoffAfterSpeech(text);
+                } else {
+                    AgentLoop.get(app).speak(text);
+                }
+            } else if (continueLive) {
+                handoffAfterSpeech(null);
             }
+        }
+
+        /**
+         * Waits for the reply speech to finish, then reopens the panel listening for the next
+         * turn. A TTS done callback fires it promptly; a time estimate covers TTS failures.
+         */
+        private void handoffAfterSpeech(String text) {
+            cancelHandoff();
+            final boolean[] done = {false};
+            final Runnable fire = () -> {
+                if (done[0]) {
+                    return;
+                }
+                done[0] = true;
+                liveCancel = null;
+                handler.removeCallbacksAndMessages(null);
+                if (!AgentPrefs.liveConversation(app)) {
+                    return;
+                }
+                AgentService service = AgentService.instance();
+                if (service != null) {
+                    service.openAssistant(true);
+                } else {
+                    app.startActivity(new Intent(app, AssistantActivity.class)
+                            .putExtra(AssistantActivity.EXTRA_VOICE, true)
+                            .putExtra(AssistantActivity.EXTRA_LIVE, true)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                }
+            };
+            liveCancel = () -> {
+                done[0] = true;
+                handler.removeCallbacksAndMessages(null);
+            };
+            long fallback = 900;
+            if (AgentPrefs.speakReplies(app) && text != null) {
+                float speed = Math.max(0.5f, AgentPrefs.voiceSpeed(app));
+                long chars = text.codePointCount(0, text.length());
+                fallback = Math.max(3000L, (long) (chars * 95f / speed)) + 1800L;
+                AgentLoop.get(app).speak(text, fire);
+            }
+            handler.postDelayed(fire, fallback);
         }
 
         /** The status card, started for this run the first time it's used. */

@@ -224,6 +224,24 @@ final class AgentPrefs {
         putBoolean(c, "speak_progress", on);
     }
 
+    /** After each reply, listen again for a follow-up until BACK or 25 s of quiet. */
+    static boolean liveConversation(Context c) {
+        return prefs(c).getBoolean("live_conversation", false);
+    }
+
+    static void setLiveConversation(Context c, boolean on) {
+        putBoolean(c, "live_conversation", on);
+    }
+
+    /** Concise, dry-witted replies that call the user sir, like Tony Stark's assistant. */
+    static boolean jarvisStyle(Context c) {
+        return prefs(c).getBoolean("jarvis_style", false);
+    }
+
+    static void setJarvisStyle(Context c, boolean on) {
+        putBoolean(c, "jarvis_style", on);
+    }
+
     /** Ask on the TV before a shell command that could delete or change something. */
     static boolean confirmRisky(Context c) {
         return prefs(c).getBoolean("confirm_risky", true);

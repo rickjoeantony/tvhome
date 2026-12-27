@@ -6,6 +6,7 @@ import android.content.res.Resources;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.util.Log;
 
@@ -104,6 +105,9 @@ final class AgentLoop {
     /** Locale and chosen voice the current TTS connection uses, so the same pair isn't set twice. */
     private String ttsKey = "";
     private String ttsPending;
+    private String pendingDoneId;
+    private Runnable pendingDone;
+    private int utteranceSeq;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
     /** Spoken progress while a model run works, taken from the model's own line or the step. */
@@ -479,6 +483,11 @@ final class AgentLoop {
         if (!skillText.isEmpty()) {
             prompt.append("\n\n").append(skillText);
         }
+        if (AgentPrefs.jarvisStyle(app)) {
+            prompt.append("\n\nStyle: answer like JARVIS from Iron Man. Be concise, calm, capable and"
+                    + " lightly witty; call the user sir or by name occasionally; keep replies to one"
+                    + " or two short sentences; never be wordy or dramatic.");
+        }
         String custom = AgentPrefs.customInstructions(app);
         if (!custom.isEmpty()) {
             prompt.append("\n\nUser's instructions:\n").append(custom);
@@ -727,12 +736,27 @@ final class AgentLoop {
      * spoken after it closes; released after a minute of silence. Main thread only.
      */
     void speak(String text) {
+        speak(text, null);
+    }
+
+    /** Speaks text, then runs onDone on the main thread when the final utterance finishes. */
+    void speak(String text, Runnable onDone) {
         if (text == null || text.trim().isEmpty()) {
+            if (onDone != null) {
+                onDone.run();
+            }
             return;
         }
         prepareSpeech();
+        if (onDone != null) {
+            pendingDone = onDone;
+            pendingDoneId = "finish-" + (++utteranceSeq);
+        } else {
+            pendingDone = null;
+            pendingDoneId = null;
+        }
         if (ttsReady) {
-            say(text);
+            say(text, pendingDoneId != null ? pendingDoneId : "reply");
         } else {
             ttsPending = text;
         }
@@ -760,12 +784,42 @@ final class AgentLoop {
                     // Load the voice now, while the panel listens or the model works. Switching
                     // language at reply time made Google TTS load the en-in voice for 7 s first.
                     applyVoice(preferredLocale());
+                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                        @Override
+                        public void onStart(String utteranceId) {
+                        }
+
+                        @Override
+                        public void onDone(String utteranceId) {
+                            main.post(() -> utteranceDone(utteranceId));
+                        }
+
+                        @Override
+                        public void onError(String utteranceId) {
+                            main.post(() -> utteranceDone(utteranceId));
+                        }
+                    });
                 }
                 if (ttsReady && ttsPending != null) {
-                    say(ttsPending);
+                    say(ttsPending, pendingDoneId != null ? pendingDoneId : "reply");
+                } else if (!ttsReady) {
+                    pendingDone = null;
+                    pendingDoneId = null;
                 }
                 ttsPending = null;
             });
+        }
+    }
+
+    /** Fires the callback waiting for a final reply once its TTS utterance finishes. */
+    private void utteranceDone(String id) {
+        if (pendingDoneId != null && pendingDoneId.equals(id)) {
+            Runnable done = pendingDone;
+            pendingDone = null;
+            pendingDoneId = null;
+            if (done != null) {
+                done.run();
+            }
         }
     }
 
@@ -808,9 +862,9 @@ final class AgentLoop {
     }
 
     /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
-    private void say(String text) {
+    private void say(String text, String utteranceId) {
         applyVoice(voiceLocale(text));
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply");
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
     }
 
     /**
@@ -827,6 +881,8 @@ final class AgentLoop {
     /** Before listening, so the microphone doesn't hear the last reply. */
     void stopSpeaking() {
         ttsPending = null;
+        pendingDone = null;
+        pendingDoneId = null;
         if (tts != null && ttsReady) {
             tts.stop();
         }
@@ -871,7 +927,7 @@ final class AgentLoop {
         }
         lastProgressAt = now;
         lastProgress = line;
-        say(line);
+        say(line, "progress");
     }
 
     private static String progressLine(String text) {
@@ -906,5 +962,7 @@ final class AgentLoop {
         ttsReady = false;
         ttsKey = "";
         ttsPending = null;
+        pendingDone = null;
+        pendingDoneId = null;
     }
 }

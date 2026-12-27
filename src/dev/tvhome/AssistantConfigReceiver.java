@@ -67,6 +67,12 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
             AgentPrefs.setAssistantBubble(context, intent.getBooleanExtra("bubble", false));
             AgentService.refreshBubble();
         }
+        if (intent.hasExtra("live")) {
+            AgentPrefs.setLiveConversation(context, intent.getBooleanExtra("live", false));
+        }
+        if (intent.hasExtra("jarvis")) {
+            AgentPrefs.setJarvisStyle(context, intent.getBooleanExtra("jarvis", false));
+        }
         String request = intent.getStringExtra("request");
         if (request != null) {
             // Runs like a spoken request: progress and the reply on the overlay card.

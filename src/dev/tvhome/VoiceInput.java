@@ -87,7 +87,7 @@ final class VoiceInput {
     private static final int RATE = 16000;
     /** 100 ms of 16-bit mono audio. */
     private static final int CHUNK = RATE / 10 * 2;
-    private static final long NO_SPEECH_MS = 7000;
+    static final long NO_SPEECH_MS = 7000;
     /** The panel's start chime is 260 ms. */
     private static final long CHIME_MS = 350;
     /** Long enough for a paragraph or a long list of requests in one go. */
@@ -148,12 +148,17 @@ final class VoiceInput {
 
     /** Starts listening, in language (a BCP-47 tag) or the TV's language when empty. */
     void start(String language) {
+        start(language, NO_SPEECH_MS);
+    }
+
+    /** Starts listening, ending after noSpeechMs of silence when nobody speaks. */
+    void start(String language, long noSpeechMs) {
         cancel();
         String recognizer = AgentPrefs.recognizer(context);
         if (AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer)) {
-            session = new Session(language);
+            session = new Session(language, noSpeechMs);
         } else {
-            session = new CloudSession(recognizer, language);
+            session = new CloudSession(recognizer, language, noSpeechMs);
         }
         session.start();
     }
@@ -176,6 +181,7 @@ final class VoiceInput {
     private final class Session implements RecognitionListener, Engine {
 
         private final String language;
+        private final long noSpeechMs;
         /** Chunks recorded by the mic, waiting to be sent to the current recognizer segment. */
         private LinkedBlockingQueue<byte[]> audio = new LinkedBlockingQueue<>();
         private SpeechRecognizer recognizer;
@@ -237,8 +243,9 @@ final class VoiceInput {
             }
         };
 
-        Session(String language) {
+        Session(String language, long noSpeechMs) {
             this.language = language;
+            this.noSpeechMs = noSpeechMs;
         }
 
         @Override
@@ -374,7 +381,7 @@ final class VoiceInput {
                         main.post(() -> {
                             if (session == this && !closed) {
                                 listener.onListening();
-                                main.postDelayed(noSpeech, NO_SPEECH_MS);
+                                main.postDelayed(noSpeech, noSpeechMs);
                                 main.postDelayed(mute, CHIME_MS);
                             }
                         });
@@ -666,6 +673,7 @@ final class VoiceInput {
     private final class CloudSession implements Engine {
 
         private final String recognizer, language;
+        private final long noSpeechMs;
         private final ByteArrayOutputStream pcm = new ByteArrayOutputStream(64 * 1024);
         private AudioManager audioManager;
         private AudioFocusRequest focus;
@@ -700,9 +708,10 @@ final class VoiceInput {
             }
         };
 
-        CloudSession(String recognizer, String language) {
+        CloudSession(String recognizer, String language, long noSpeechMs) {
             this.recognizer = recognizer;
             this.language = language;
+            this.noSpeechMs = noSpeechMs;
         }
 
         @Override
@@ -756,7 +765,7 @@ final class VoiceInput {
                         main.post(() -> {
                             if (session == this && !closed) {
                                 listener.onListening();
-                                main.postDelayed(noSpeech, NO_SPEECH_MS);
+                                main.postDelayed(noSpeech, noSpeechMs);
                                 main.postDelayed(mute, CHIME_MS);
                             }
                         });
