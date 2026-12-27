@@ -621,6 +621,8 @@ final class AgentLoop {
                     if (failed(resultText)) {
                         state.retry = true;
                         skip = SKIPPED;
+                    } else if ("ask_user".equals(call.name)) {
+                        skip = "Skipped: decide again now that you have the user's answer.";
                     }
                     if (!"update_plan".equals(call.name) && !"ask_user".equals(call.name)) {
                         result.text = resultText + loopNote(state, call, resultText);
