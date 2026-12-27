@@ -4,7 +4,7 @@
 #   tools/iptv-config.sh add-xtream NAME SERVER USER PASS [OPTIONS]
 #   tools/iptv-config.sh add-stalker NAME PORTAL MAC [--login USER PASS] [OPTIONS]
 #   tools/iptv-config.sh set ID FIELD VALUE   # ID or name; FIELD: name url username password mac serial
-#       device_id device_id2 signature ua user_agent referer origin headers epg_url player enabled live_only
+#       device_id device_id2 signature ua user_agent referer origin headers epg_url player enabled live_only derive_ids adult
 #   tools/iptv-config.sh rm ID | ls | refresh [ID] | uas
 # OPTIONS: --ua TEMPLATE (uas lists them) or --ua-custom STRING, --referer URL, --origin URL,
 #   --header 'Name: value' (repeat it), --epg URL, --player auto|builtin|vlc|kodi, --all (keep films

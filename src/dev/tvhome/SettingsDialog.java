@@ -2374,6 +2374,15 @@ final class SettingsDialog {
         iptvLink(rows, "Device ID", source.deviceId.isEmpty() ? "Not sent" : source.deviceId, "device_id");
         iptvLink(rows, "Device ID 2", source.deviceId2.isEmpty() ? "Not sent" : source.deviceId2, "device_id2");
         iptvLink(rows, "Signature", source.signature.isEmpty() ? "Not sent" : source.signature, "signature");
+        quietToggle(rows, "Derive IDs from the MAC", "Only if the portal asks for IDs and you have none to copy",
+                source.deriveIds, on -> {
+                    source.deriveIds = on;
+                    saveIptv(source);
+                });
+        quietToggle(rows, "Include adult channels", "Lists parental-locked genres too", source.adult, on -> {
+            source.adult = on;
+            saveIptv(source);
+        });
         rows.addView(line(iptvEasier(source, "device_id"), 14, theme.textSecondary));
         focus(rows, null);
     }

@@ -34,7 +34,7 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
     /** The fields a source has, as the script's set subcommand and Settings name them. */
     static final String[] FIELDS = {"type", "name", "url", "username", "password", "mac", "serial", "device_id",
             "device_id2", "signature", "ua", "user_agent", "referer", "origin", "headers", "epg_url", "player",
-            "enabled", "live_only"};
+            "enabled", "live_only", "derive_ids", "adult"};
     static final String[] PLAYERS = {IptvSource.PLAYER_AUTO, IptvSource.PLAYER_BUILTIN, IptvSource.PLAYER_VLC,
             IptvSource.PLAYER_KODI};
 
@@ -240,15 +240,21 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
                 }
                 return "player must be auto, builtin, vlc or kodi";
             case "enabled":
-            case "live_only": {
+            case "live_only":
+            case "derive_ids":
+            case "adult": {
                 Boolean on = bool(text);
                 if (on == null) {
                     return field + " must be true or false";
                 }
                 if (field.equals("enabled")) {
                     source.enabled = on;
-                } else {
+                } else if (field.equals("live_only")) {
                     source.liveOnly = on;
+                } else if (field.equals("derive_ids")) {
+                    source.deriveIds = on;
+                } else {
+                    source.adult = on;
                 }
                 return null;
             }
