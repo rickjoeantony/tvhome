@@ -56,6 +56,8 @@ public class AssistantActivity extends Activity {
 
     static final String EXTRA_VOICE = "voice";
     static final String EXTRA_CONFIRM = "confirm";
+    /** AgentLoop's ask_user: show and speak its question, then listen for the answer. */
+    static final String EXTRA_ASK = "ask";
     static final String EXTRA_LIVE = "live_followup";
     /** How long an automatic live follow-up waits for speech before closing the session. */
     private static final long LIVE_IDLE_MS = 25000;
@@ -174,6 +176,8 @@ public class AssistantActivity extends Activity {
         liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
         if (confirmOnly) {
             showConfirm();
+        } else if (intent.getBooleanExtra(EXTRA_ASK, false)) {
+            showQuestion();
         } else if (wantsVoice(intent)) {
             takeFocus(speakButton);
             if (liveFollowUp || AgentPrefs.listenOnOpen(this)) {
@@ -206,6 +210,8 @@ public class AssistantActivity extends Activity {
         liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
         if (intent.getBooleanExtra(EXTRA_CONFIRM, false)) {
             showConfirm();
+        } else if (intent.getBooleanExtra(EXTRA_ASK, false)) {
+            showQuestion();
         } else if (wantsVoice(intent)) {
             voiceKey();
         }
@@ -245,6 +251,7 @@ public class AssistantActivity extends Activity {
     @Override
     protected void onStop() {
         visible = false;
+        AgentLoop.get(this).resume(); // a run paused while the panel was up goes on
         if (listening) {
             cancelListening();
             if (!heard) {
@@ -293,6 +300,7 @@ public class AssistantActivity extends Activity {
         if (working) {
             loop.cancel();
         }
+        loop.answerQuestion(""); // a waiting ask_user hears that the user closed it
         loop.stopSpeaking();
         Relay.cancelHandoff();
         finish();
@@ -348,7 +356,12 @@ public class AssistantActivity extends Activity {
         }
         Relay.cancelHandoff(); // a pending live turn must not reopen over this one
         AgentLoop loop = AgentLoop.get(this);
-        loop.cancel(); // a run still going would press keys on this panel
+        // A run still going waits rather than press keys on this panel; a new request or Stop
+        // cancels it, closing the panel lets it go on.
+        loop.pause();
+        if (loop.pendingConfirm() != null) {
+            loop.answerConfirm(false);
+        }
         loop.stopSpeaking();
         loop.prepareSpeech(); // TTS is ready before the reply arrives
         hideKeyboard();
@@ -371,6 +384,10 @@ public class AssistantActivity extends Activity {
         long noSpeech = liveFollowUp && AgentPrefs.liveConversation(this)
                 ? LIVE_IDLE_MS : VoiceInput.NO_SPEECH_MS;
         voiceInput.start(AgentPrefs.speechLanguage(this), noSpeech); // reports PREPARING at once
+        String running = loop.runningRequest();
+        if (running != null && loop.pendingQuestion() == null) {
+            status("Paused: " + quoted(running));
+        }
     }
 
     /** Ends the session without callbacks, so a late event from it can't reach the next one. */
@@ -610,6 +627,17 @@ public class AssistantActivity extends Activity {
         hideKeyboard();
         field.setText("");
         AgentLoop loop = AgentLoop.get(this);
+        if (AgentLoop.isStop(said) && loop.runningRequest() != null) {
+            loop.cancel(); // only the run: "stop" is not a media key here
+            request = said;
+            done("Stopped.", false);
+            return;
+        }
+        // The answer to the run's ask_user question goes to that run, which carries on.
+        boolean answer = loop.answerQuestion(said);
+        if (answer) {
+            loop.resume();
+        }
         earlier = loop.recentTurns();
         request = said;
         boolean live = spoken && AgentPrefs.liveConversation(this); // typing means the room is quiet
@@ -617,7 +645,9 @@ public class AssistantActivity extends Activity {
         if (AgentService.instance() != null) {
             submitted = true;
             finish(); // before run(): progress then goes to the overlay, not this closing panel
-            loop.run(said, new Relay(getApplicationContext(), said, live));
+            if (!answer) {
+                loop.run(said, new Relay(getApplicationContext(), said, live));
+            }
             return;
         }
         working = true;
@@ -629,7 +659,9 @@ public class AssistantActivity extends Activity {
         orb.setMode(ORB_WORKING);
         hint.setText("Working on it. Stop cancels");
         stopButton.setText("Stop");
-        loop.run(said, new Relay(getApplicationContext(), said, live));
+        if (!answer) {
+            loop.run(said, new Relay(getApplicationContext(), said, live));
+        }
     }
 
     /** Stop while listening or working; Close when idle. */
@@ -640,7 +672,7 @@ public class AssistantActivity extends Activity {
                 showPrompt();
             }
             idle(READY_HINT);
-        } else if (working) {
+        } else if (working || AgentLoop.get(this).runningRequest() != null) {
             AgentLoop.get(this).cancel();
             idle("Stopped");
         } else {
@@ -667,8 +699,10 @@ public class AssistantActivity extends Activity {
         working = false;
         voiceState(VOICE_IDLE);
         hint.setText(hintText);
-        stopButton.setText("Close");
-        if (liveRow != null) {
+        // A run paused under this panel keeps its status and Stop, which cancels it.
+        boolean running = AgentLoop.get(this).runningRequest() != null;
+        stopButton.setText(running ? "Stop" : "Close");
+        if (liveRow != null && !running) {
             steps.removeView(liveRow);
             liveRow = null;
             liveStep = null;
@@ -816,6 +850,39 @@ public class AssistantActivity extends Activity {
     private void answer(boolean yes) {
         AgentLoop.get(this).answerConfirm(yes);
         closeConfirm();
+    }
+
+    /**
+     * The run's ask_user question: shown and spoken, then the panel listens. What the user says or
+     * types goes back to the run (submit), which keeps going; the question stays among the turns.
+     */
+    private void showQuestion() {
+        AgentLoop loop = AgentLoop.get(this);
+        String question = loop.pendingQuestion();
+        if (question == null) {
+            return; // already answered or timed out
+        }
+        confirmOnly = false;
+        cancelListening();
+        hideKeyboard();
+        earlier = loop.recentTurns();
+        request = null;
+        working = false;
+        clearSteps();
+        showTurns();
+        showRequest(false);
+        setTranscript(question, theme.text, 22);
+        hint.setText("Answer by voice, or type below");
+        takeFocus(speakButton);
+        if (AgentPrefs.speakReplies(this)) {
+            loop.speak(question, () -> {
+                if (!isFinishing() && !listening && loop.pendingQuestion() != null) {
+                    startListening();
+                }
+            });
+        } else {
+            startListening();
+        }
     }
 
     /** AgentLoop's question was answered elsewhere or timed out. */
@@ -1431,13 +1498,32 @@ public class AssistantActivity extends Activity {
         @Override
         public void onStep(String toolName, String args, String result) {
             String step = AgentLoop.describe(toolName, args);
-            boolean failed = result != null && result.startsWith("Error");
+            boolean failed = AgentLoop.failed(result);
             AssistantActivity panel = panel();
             AgentOverlay overlay = panel == null ? card() : null;
             if (panel != null) {
                 panel.addStep(step, failed);
             } else if (overlay != null) {
                 overlay.step(step, failed);
+            }
+        }
+
+        /** The panel's status line says which step is next; the overlay lists the plan. */
+        @Override
+        public void onPlan(List<String> steps) {
+            int next = 0;
+            while (next < steps.size() && (steps.get(next).startsWith("✓") || steps.get(next).startsWith("!"))) {
+                next++;
+            }
+            String line = next >= steps.size() ? "All " + steps.size() + " steps done"
+                    : "Step " + (next + 1) + " of " + steps.size() + ": " + steps.get(next).substring(2);
+            AssistantActivity panel = panel();
+            AgentOverlay overlay = panel == null ? card() : null;
+            if (panel != null) {
+                panel.status(line);
+            } else if (overlay != null) {
+                overlay.plan(steps);
+                overlay.show(AgentPrefs.assistantName(app), line);
             }
         }
 
@@ -1453,6 +1539,14 @@ public class AssistantActivity extends Activity {
 
         private void end(String text, boolean error) {
             AssistantActivity panel = panel();
+            if (panel != null && panel.listening) {
+                // The user opened the panel while this ran and is speaking now: the reply joins the
+                // turns above without taking the microphone or the transcript from them.
+                panel.earlier = AgentLoop.get(app).recentTurns();
+                panel.clearSteps();
+                panel.showTurns();
+                return;
+            }
             AgentOverlay overlay = panel == null ? card() : null;
             long hold = AgentPrefs.replyHoldMs(app, text);
             if (panel != null) {

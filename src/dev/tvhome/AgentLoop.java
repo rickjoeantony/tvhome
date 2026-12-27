@@ -15,6 +15,7 @@ import android.speech.tts.Voice;
 import android.util.Log;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -24,11 +25,15 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Runs one spoken or typed request through the chosen model: the model asks for tools, AgentTools
@@ -48,16 +53,61 @@ final class AgentLoop {
         void onReply(String text);
 
         void onError(String message);
+
+        /** The model's plan for a long task, one "glyph text" line per step (see planLine). */
+        default void onPlan(List<String> steps) {
+        }
     }
 
     private static final String TAG = "TVHome";
     private static final long FOLLOW_UP_MS = 3 * 60 * 1000;
     private static final long CONFIRM_MS = 30 * 1000;
+    private static final long ASK_MS = 45 * 1000;
     private static final long TTS_IDLE_MS = 3 * 60 * 1000;
+    /** One model call, retries included, before it is given up as too slow. */
+    private static final long STEP_MS = 120 * 1000;
+    /** The closing summary gets less: it is only a sentence or two. */
+    private static final long SUMMARY_MS = 45 * 1000;
+    /** A whole run, not counting time spent waiting for the user. */
+    private static final long RUN_MS = 5 * 60 * 1000;
+    /** Tool calls run per step; the rest are answered as skipped. */
+    private static final int MAX_CALLS = 8;
+    /** The same call with the same result this often gets a warning, then ends the run. */
+    private static final int LOOP_WARN = 3;
+    private static final int LOOP_STOP = 5;
     /** Requests kept in the conversation, the current one included. */
     private static final int KEEP_REQUESTS = 4;
     /** Tool results from earlier steps are cut to this; the newest stay whole. */
     private static final int OLD_RESULT_CHARS = 1200;
+    /** Except the newest result of each of these, which is kept up to REFERENCE_CHARS. */
+    private static final Set<String> REFERENCE_TOOLS = new HashSet<>(java.util.Arrays.asList(
+            "read_tv_manual", "load_skill"));
+    private static final int REFERENCE_CHARS = 6000;
+    /** Over this many characters in all, earlier results shrink to TINY_RESULT_CHARS, then old steps go. */
+    private static final int HISTORY_CHARS = 60000;
+    private static final int TINY_RESULT_CHARS = 200;
+    private static final String CUT = "\n[cut]";
+    private static final String TIMED_OUT = "Timed out";
+    private static final String SKIPPED = "Skipped: an earlier call in this batch failed. Check the screen and"
+            + " decide again.";
+    private static final String EMPTY_NUDGE = "(TV Home: your last reply was empty or cut off. Reply again:"
+            + " call a tool, or answer the user in one or two short sentences.)";
+    private static final LlmClient.Tool PLAN_TOOL = tool("update_plan", "Shows your plan for a TV task with"
+                    + " 3 or more steps on the TV's status card and keeps it in your notes. Call it before"
+                    + " you start, then again with the whole list each time a step is done or fails or the"
+                    + " plan changes. Never for simple requests or chat.",
+            "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"description\":\"The whole"
+                    + " plan in order, at most 8 short steps.\",\"items\":{\"type\":\"object\",\"properties\":"
+                    + "{\"step\":{\"type\":\"string\",\"description\":\"A few words, e.g. Install python.\"},"
+                    + "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"doing\",\"done\",\"failed\"]}},"
+                    + "\"required\":[\"step\",\"status\"]}}},\"required\":[\"steps\"]}");
+    private static final LlmClient.Tool ASK_TOOL = tool("ask_user", "Asks the user one short question out"
+                    + " loud and waits up to 45 seconds for the spoken or typed answer, which comes back as the"
+                    + " result. Use it when the request is ambiguous and the choice matters (which profile,"
+                    + " which episode, which of two apps). Never ask about what you can check on screen, and"
+                    + " not to confirm risky commands: those ask the user by themselves.",
+            "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"One"
+                    + " short question, e.g. Which profile, Ravi or Kids?\"}},\"required\":[\"question\"]}");
 
     /** Follows "You are " and, when the user named the assistant, the name. */
     private static final String PROMPT = "the assistant built into TV Home, the launcher on"
@@ -99,8 +149,20 @@ final class AgentLoop {
     /** Bumped by every run and cancel; a worker whose number is stale stops and reports nothing. */
     private volatile int generation;
     private Thread worker;
+    /** The request the worker runs now; null between runs. */
+    private volatile String running;
+    /** The model call in flight, so cancel() can close its connection. */
+    private volatile LlmClient.Call call;
+    /** Held while a tool acts on the TV, so a stale worker can't start one after a cancel. */
+    private final Object toolLock = new Object();
+    /** While the panel is up, tools wait rather than press keys on it. */
+    private volatile boolean paused;
+    private final Object pauseLock = new Object();
+    /** Time the run spent waiting for the user (questions, a paused panel), outside its budget. */
+    private volatile long waitedMs;
 
     private volatile Confirmation confirmation;
+    private volatile Question question;
     private Runnable confirmListener;
 
     private TextToSpeech tts;
@@ -174,6 +236,28 @@ final class AgentLoop {
         }
     }
 
+    /** An ask_user question the run waits on; answer is "" when the user dismissed it. */
+    private static final class Question {
+        final String text;
+        final CountDownLatch answered = new CountDownLatch(1);
+        volatile String answer;
+
+        Question(String text) {
+            this.text = text;
+        }
+    }
+
+    /** What one run keeps besides its messages: the plan and what it has repeated. */
+    private static final class RunState {
+        final List<String> plan = new ArrayList<>();
+        final Map<String, Integer> repeats = new HashMap<>();
+        String lastScreen;
+        boolean actedSinceScreen;
+        boolean stuck;
+        /** The last step had a failed call: the next progress line says it tries another way. */
+        boolean retry;
+    }
+
     static synchronized AgentLoop get(Context c) {
         if (instance == null) {
             instance = new AgentLoop(c.getApplicationContext());
@@ -202,10 +286,20 @@ final class AgentLoop {
             tools.setConfirm(this::confirm);
         }
         int run = generation;
+        running = request;
+        paused = false;
+        waitedMs = 0;
         worker = new Thread(() -> {
-            if (!instant(run, request, listener)) {
-                startProgress(run);
-                loop(run, request, listener);
+            try {
+                List<LlmClient.Message> tried = new ArrayList<>();
+                if (!instant(run, request, listener, tried)) {
+                    startProgress(run);
+                    loop(run, request, listener, tried);
+                }
+            } catch (Throwable t) {
+                // An OutOfMemoryError from a screenshot, say: the card must not keep pulsing.
+                Log.w(TAG, "Assistant run failed", t);
+                postDone(run, () -> listener.onError("Something went wrong: " + clip(String.valueOf(t), 120)));
             }
         }, "assistant");
         worker.start();
@@ -213,12 +307,14 @@ final class AgentLoop {
 
     /**
      * Runs a simple request QuickCommands recognises without the model, reported and remembered as
-     * the model's runs are. False to ask the model instead: not recognised, turned off, or a tool failed.
+     * the model's runs are. False to ask the model instead: not recognised, turned off, the assistant
+     * is waiting for an answer, or a tool failed; then tried holds the failed attempt for the model.
      */
-    private boolean instant(int run, String request, Listener listener) {
+    private boolean instant(int run, String request, Listener listener, List<LlmClient.Message> tried) {
         QuickCommands.Match match;
         try {
-            match = AgentPrefs.instantCommands(app) ? QuickCommands.parse(request, QuickCommands.catalog(app)) : null;
+            match = AgentPrefs.instantCommands(app) && !awaitingAnswer()
+                    ? QuickCommands.parse(request, QuickCommands.catalog(app)) : null;
         } catch (RuntimeException e) {
             Log.w(TAG, "Instant command parsing failed", e);
             match = null;
@@ -226,14 +322,9 @@ final class AgentLoop {
         if (match == null) {
             return false;
         }
-        List<LlmClient.Message> messages;
-        synchronized (this) {
-            if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
-                history.clear();
-            }
-            messages = new ArrayList<>(history);
-        }
+        List<LlmClient.Message> messages = conversation();
         messages.add(LlmClient.Message.user(request));
+        int first = messages.size();
         messages.add(LlmClient.Message.assistant(null, match.calls));
         String lastResult = null;
         for (LlmClient.ToolCall call : match.calls) {
@@ -241,14 +332,16 @@ final class AgentLoop {
                 return true;
             }
             post(run, () -> listener.onStatus(describe(call.name, call.argsJson)));
-            LlmClient.Message result = runTool(call);
+            LlmClient.Message result = tool(run, call);
             if (run != generation) {
                 return true; // cancelled mid-tool: report nothing, ask no model
             }
+            messages.add(result);
             if (QuickCommands.failed(result.text)) {
+                // The model sees what was tried and why it failed, rather than trying it blind again.
+                tried.addAll(messages.subList(first, messages.size()));
                 return false;
             }
-            messages.add(result);
             String resultText = result.text;
             lastResult = resultText;
             post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
@@ -257,17 +350,97 @@ final class AgentLoop {
         messages.add(LlmClient.Message.assistant(text, null));
         trim(messages);
         commit(run, messages);
-        post(run, () -> listener.onReply(text));
+        postDone(run, () -> listener.onReply(text));
         return true;
+    }
+
+    /** The conversation so far as a copy to add to, forgotten after three quiet minutes. */
+    private synchronized List<LlmClient.Message> conversation() {
+        if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS && !history.isEmpty()) {
+            history.clear();
+            LlmClient.newConversation();
+        }
+        return new ArrayList<>(history);
+    }
+
+    /** True while an ask_user question waits, or when the last reply asked the user something. */
+    private synchronized boolean awaitingAnswer() {
+        if (question != null) {
+            return true;
+        }
+        if (history.isEmpty() || System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
+            return false;
+        }
+        LlmClient.Message last = history.get(history.size() - 1);
+        String text = last.text == null ? "" : last.text.trim();
+        return "assistant".equals(last.role) && (text.endsWith("?") || text.endsWith("？"));
     }
 
     /** Stops the current run; it reports nothing more. Main thread only. */
     void cancel() {
         generation++;
+        running = null;
+        question = null; // its worker is interrupted below and stops waiting
         stopProgress();
+        resume();
+        LlmClient.Call open = call;
+        call = null;
+        if (open != null) {
+            new Thread(open::abort, "assistant-cancel").start(); // closing a TLS socket may write
+        }
         if (worker != null) {
-            worker.interrupt(); // ends a confirm or wait; an HTTP call finishes and is dropped
+            worker.interrupt(); // ends a confirm, a question or a wait
             worker = null;
+        }
+    }
+
+    /** The request a run is working on now, or null. */
+    String runningRequest() {
+        return running;
+    }
+
+    /**
+     * While the panel is up: tools wait instead of acting, so no key lands on the panel, and
+     * progress goes quiet for the microphone. Main thread only, as is resume.
+     */
+    void pause() {
+        paused = true;
+        stopProgress();
+    }
+
+    void resume() {
+        boolean was = paused;
+        synchronized (pauseLock) {
+            paused = false;
+            pauseLock.notifyAll();
+        }
+        if (was && running != null) {
+            startProgress(generation);
+        }
+    }
+
+    /** True for short phrases that ask to stop the run in progress. */
+    static boolean isStop(String request) {
+        if (request == null) {
+            return false;
+        }
+        String s = request.toLowerCase(Locale.ROOT).replaceAll("[^a-z ]", " ")
+                .replaceAll("\\s+", " ").trim();
+        switch (s) {
+            case "stop":
+            case "stop it":
+            case "stop that":
+            case "stop now":
+            case "please stop":
+            case "cancel":
+            case "cancel it":
+            case "cancel that":
+            case "never mind":
+            case "nevermind":
+            case "forget it":
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -305,12 +478,17 @@ final class AgentLoop {
             history.clear();
             lastTurnAt = 0;
         }
+        LlmClient.newConversation();
     }
 
-    /** Finished requests and their replies from the last three minutes, oldest first. */
+    /**
+     * Finished requests and their replies from the last three minutes, oldest first, and a pending
+     * ask_user question as the reply to the request that asked it.
+     */
     synchronized List<String[]> recentTurns() {
         List<String[]> turns = new ArrayList<>();
-        if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
+        Question asked = question;
+        if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS && asked == null) {
             return turns;
         }
         String request = null;
@@ -323,50 +501,77 @@ final class AgentLoop {
                 request = null;
             }
         }
+        if (asked != null) {
+            turns.add(new String[]{request != null ? request : or(running, ""), asked.text});
+        }
         return turns;
     }
 
-    private void loop(int run, String request, Listener listener) {
+    private void loop(int run, String request, Listener listener, List<LlmClient.Message> tried) {
         LlmClient.Config config = AgentPrefs.config(app);
         if (!AgentPrefs.configured(app)) {
             postDone(run, () -> listener.onError("Add your " + name(config.provider)
                     + " API key in TV Home Settings > Assistant."));
             return;
         }
-        List<LlmClient.Message> messages;
-        synchronized (this) {
-            if (System.currentTimeMillis() - lastTurnAt > FOLLOW_UP_MS) {
-                history.clear();
-            }
-            messages = new ArrayList<>(history);
-        }
-        messages.add(LlmClient.Message.user(request));
+        List<LlmClient.Message> messages = conversation();
+        LlmClient.Message asked = LlmClient.Message.user(request);
+        // The clock and the app in front change, so they travel with the request, not in the
+        // system prompt: that stays the same for a whole conversation and is read from cache.
+        asked.context = turnContext();
+        messages.add(asked);
+        messages.addAll(tried);
         int maxSteps = AgentPrefs.maxSteps(app);
+        long started = System.currentTimeMillis();
+        RunState state = new RunState();
         try {
-            List<LlmClient.Tool> toolList = tools.tools();
-            for (int step = 0; step < maxSteps; step++) {
+            String system = systemPrompt();
+            List<LlmClient.Tool> toolList = new ArrayList<>(tools.tools());
+            toolList.add(PLAN_TOOL);
+            toolList.add(ASK_TOOL);
+            String stop = null; // why the run ends with a summary rather than the model's own answer
+            for (int step = 0; stop == null; step++) {
                 if (run != generation) {
                     return;
                 }
+                if (step >= maxSteps) {
+                    stop = "it has used its " + maxSteps + (maxSteps == 1 ? " step" : " steps");
+                    break;
+                }
+                if (System.currentTimeMillis() - started - waitedMs > RUN_MS) {
+                    stop = "it has used its time limit";
+                    break;
+                }
                 post(run, () -> listener.onStatus("Thinking"));
                 trim(messages);
-                LlmClient.Reply reply = LlmClient.chat(config, systemPrompt(), messages, toolList);
+                LlmClient.Reply reply = reply(run, config, system, messages, toolList, listener);
                 if (run != generation) {
                     return;
                 }
                 List<LlmClient.ToolCall> calls = reply.toolCalls;
-                if (calls == null || calls.isEmpty()) {
-                    String text = reply.text == null || reply.text.trim().isEmpty() ? "Done." : reply.text.trim();
+                if (calls.isEmpty()) {
+                    String text = reply.text.trim();
+                    if (text.isEmpty()) {
+                        String why = reply.cutOff() ? "The model ran out of room before answering."
+                                : "The model gave no answer.";
+                        fail(run, messages, listener, why + " Try again, or pick another model in TV Home"
+                                + " Settings > Assistant.");
+                        return;
+                    }
                     messages.add(LlmClient.Message.assistant(text, null));
                     commit(run, messages);
                     postDone(run, () -> listener.onReply(text));
                     return;
                 }
-                messages.add(LlmClient.Message.assistant(reply.text, calls));
+                LlmClient.Message said = LlmClient.Message.assistant(reply.text, calls);
+                said.reasoning = reply.reasoning;
+                messages.add(said);
                 String action = describe(calls.get(0).name, calls.get(0).argsJson);
-                boolean retry = retryPending;
-                retryPending = false;
-                boolean screenRead = "Reading the screen".equals(action);
+                boolean retry = state.retry;
+                state.retry = false;
+                String firstTool = calls.get(0).name;
+                boolean screenRead = "Reading the screen".equals(action) || "update_plan".equals(firstTool)
+                        || "ask_user".equals(firstTool);
                 String progress = progressLine(reply.text);
                 if (progress.isEmpty()) {
                     progress = retry ? "That didn't work, let me try another way."
@@ -384,48 +589,412 @@ final class AgentLoop {
                     String line = progress;
                     post(run, () -> listener.onStatus(line));
                     main.post(() -> {
-                        if (run == generation && confirmation == null) {
+                        if (run == generation && confirmation == null && question == null && !paused) {
                             speakProgressText(line);
                         }
                     });
                 }
-                for (LlmClient.ToolCall call : calls) {
+                // Every call gets a result, as providers require, but after a failure the rest of
+                // the batch was planned for a screen that never came, so it is skipped.
+                String skip = null;
+                for (int i = 0; i < calls.size(); i++) {
+                    LlmClient.ToolCall call = calls.get(i);
                     if (run != generation) {
                         return;
                     }
-                    post(run, () -> listener.onStatus(describe(call.name, call.argsJson)));
-                    LlmClient.Message result = runTool(call);
-                    messages.add(result);
-                    String resultText = result.text;
-                    if (resultText != null && resultText.startsWith("Error")) {
-                        retryPending = true;
+                    if (skip == null && i >= MAX_CALLS) {
+                        skip = "Skipped: at most " + MAX_CALLS + " calls run per step. Check the screen and"
+                                + " decide again.";
                     }
-                    post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
+                    if (skip != null) {
+                        messages.add(LlmClient.Message.toolResult(call.id, call.name, skip));
+                        continue;
+                    }
+                    if (!"update_plan".equals(call.name) && !"ask_user".equals(call.name)) {
+                        post(run, () -> listener.onStatus(describe(call.name, call.argsJson)));
+                    }
+                    LlmClient.Message result = runTool(run, call, listener, state);
+                    if (run != generation) {
+                        return;
+                    }
+                    String resultText = result.text;
+                    if (failed(resultText)) {
+                        state.retry = true;
+                        skip = SKIPPED;
+                    }
+                    if (!"update_plan".equals(call.name) && !"ask_user".equals(call.name)) {
+                        result.text = resultText + loopNote(state, call, resultText);
+                        post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
+                    }
+                    messages.add(result);
                 }
                 commit(run, messages);
+                if (state.stuck) {
+                    stop = "you kept repeating the same call with the same result";
+                }
             }
-            postDone(run, () -> listener.onError("I stopped after " + maxSteps
-                    + " steps without finishing. Try a more specific request."));
+            summarise(run, config, system, messages, toolList, listener, stop, state);
         } catch (LlmClient.LlmException e) {
-            postDone(run, () -> listener.onError(explain(e, config)));
-        } catch (RuntimeException e) {
-            // A bug in a tool or a reply parser must not take the launcher's process down with it.
+            if (run != generation) {
+                return;
+            }
+            fail(run, messages, listener, TIMED_OUT.equals(e.getMessage())
+                    ? name(config.provider) + " took too long to answer. Try again, or pick a faster model in"
+                    + " TV Home Settings > Assistant." : explain(e, config));
+        } catch (Throwable e) {
+            // A bug in a tool or a reply parser, or running out of memory on a screenshot, must not
+            // take the launcher's process down or leave the card working forever.
             Log.w(TAG, "Assistant run failed", e);
             postDone(run, () -> listener.onError("Something went wrong: " + clip(String.valueOf(e.getMessage()), 120)));
         }
     }
 
-    private LlmClient.Message runTool(LlmClient.ToolCall call) {
-        try {
-            LlmClient.Message result = tools.run(call);
-            if (result != null) {
-                return result;
-            }
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Tool " + call.name + " failed", e);
-            return LlmClient.Message.toolResult(call.id, call.name, "Error: " + e);
+    /**
+     * One model step. A reply that is empty, or cut off in the middle of a tool call, is asked for
+     * once more with a nudge and, when it ran out of tokens, twice the room. Broken calls are dropped.
+     */
+    private LlmClient.Reply reply(int run, LlmClient.Config config, String system, List<LlmClient.Message> messages,
+            List<LlmClient.Tool> toolList, Listener listener) throws LlmClient.LlmException {
+        LlmClient.Reply reply = send(run, config, system, messages, toolList, false, 0, STEP_MS, listener);
+        if (!incomplete(reply) || run != generation) {
+            return whole(reply);
         }
-        return LlmClient.Message.toolResult(call.id, call.name, "No result");
+        List<LlmClient.Message> again = new ArrayList<>(messages);
+        again.add(LlmClient.Message.user(EMPTY_NUDGE));
+        return whole(send(run, config, system, again, toolList, false, reply.cutOff() ? 8192 : 0, STEP_MS, listener));
+    }
+
+    private static boolean incomplete(LlmClient.Reply reply) {
+        if (reply.toolCalls.isEmpty()) {
+            return reply.text.trim().isEmpty();
+        }
+        for (LlmClient.ToolCall call : reply.toolCalls) {
+            if (reply.cutOff() && !parses(call.argsJson)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** reply without the calls whose arguments were cut off. */
+    private static LlmClient.Reply whole(LlmClient.Reply reply) {
+        if (!reply.cutOff()) {
+            return reply;
+        }
+        List<LlmClient.ToolCall> calls = new ArrayList<>();
+        for (LlmClient.ToolCall call : reply.toolCalls) {
+            if (parses(call.argsJson)) {
+                calls.add(call);
+            }
+        }
+        return new LlmClient.Reply(reply.text, calls, reply.stopReason, reply.reasoning);
+    }
+
+    private static boolean parses(String json) {
+        try {
+            new JSONObject(json == null || json.trim().isEmpty() ? "{}" : json);
+            return true;
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+
+    /**
+     * One model call that cancel() can abort and that gives up after timeoutMs; retries show on
+     * the card. A timeout throws LlmException with TIMED_OUT.
+     */
+    private LlmClient.Reply send(int run, LlmClient.Config config, String system, List<LlmClient.Message> messages,
+            List<LlmClient.Tool> toolList, boolean noTools, int maxTokens, long timeoutMs, Listener listener)
+            throws LlmClient.LlmException {
+        LlmClient.Call request = new LlmClient.Call();
+        request.noTools = noTools;
+        request.maxTokens = maxTokens;
+        request.onRetry = text -> post(run, () -> listener.onStatus(text));
+        AtomicBoolean expired = new AtomicBoolean();
+        Runnable timeout = () -> {
+            expired.set(true);
+            new Thread(request::abort, "assistant-timeout").start();
+        };
+        call = request;
+        if (run != generation) {
+            request.abort(); // cancelled while this was being set up
+        }
+        main.postDelayed(timeout, timeoutMs);
+        try {
+            return LlmClient.chat(config, system, messages, toolList, request);
+        } catch (LlmClient.LlmException e) {
+            if (expired.get() && run == generation) {
+                throw new LlmClient.LlmException(0, TIMED_OUT);
+            }
+            throw e;
+        } finally {
+            main.removeCallbacks(timeout);
+            if (call == request) {
+                call = null;
+            }
+        }
+    }
+
+    /**
+     * Ends a run that ran out of steps or time or went round in circles: one last call with tools
+     * off asks the model to tell the user what it did and what is left.
+     */
+    private void summarise(int run, LlmClient.Config config, String system, List<LlmClient.Message> messages,
+            List<LlmClient.Tool> toolList, Listener listener, String why, RunState state) {
+        post(run, () -> listener.onStatus("Wrapping up"));
+        trim(messages);
+        List<LlmClient.Message> ask = new ArrayList<>(messages);
+        ask.add(LlmClient.Message.user("(TV Home: stop working on this request now, because " + why
+                + ". Do not call any tools. In one or two short sentences, tell the user what you did and"
+                + " what is left, and that they can say \"continue\" to go on.)"));
+        String text = "";
+        try {
+            text = send(run, config, system, ask, toolList, true, 0, SUMMARY_MS, listener).text.trim();
+        } catch (LlmClient.LlmException e) {
+            Log.w(TAG, "Summary failed: " + e.getMessage());
+        }
+        if (run != generation) {
+            return;
+        }
+        boolean summary = !text.isEmpty();
+        if (!summary) {
+            int done = 0;
+            for (String line : state.plan) {
+                done += line.startsWith("✓") ? 1 : 0;
+            }
+            text = "I stopped before finishing" + (state.plan.isEmpty() ? ""
+                    : ", with " + done + " of " + state.plan.size() + " steps done")
+                    + ". Say \"continue\" to keep going.";
+        }
+        String reply = text;
+        messages.add(LlmClient.Message.assistant(reply, null));
+        commit(run, messages);
+        postDone(run, () -> {
+            if (summary) {
+                listener.onReply(reply);
+            } else {
+                listener.onError(reply);
+            }
+        });
+    }
+
+    /** Reports a failed run and keeps the request in the conversation, so "try again" works. */
+    private void fail(int run, List<LlmClient.Message> messages, Listener listener, String message) {
+        messages.add(LlmClient.Message.assistant("(" + message + ")", null));
+        commit(run, messages);
+        postDone(run, () -> listener.onError(message));
+    }
+
+    /** update_plan and ask_user run here; everything else is a TV tool. */
+    private LlmClient.Message runTool(int run, LlmClient.ToolCall call, Listener listener, RunState state) {
+        switch (call.name == null ? "" : call.name) {
+            case "update_plan": return plan(run, call, listener, state);
+            case "ask_user": return askUser(run, call);
+            default: return tool(run, call);
+        }
+    }
+
+    /**
+     * Runs a TV tool, unless this run was cancelled: a stale worker must not press keys on whatever
+     * came next. Waits while the panel is up. One tool at a time across runs.
+     */
+    private LlmClient.Message tool(int run, LlmClient.ToolCall call) {
+        synchronized (toolLock) {
+            if (!awaitResume(run)) {
+                return LlmClient.Message.toolResult(call.id, call.name, "Error: cancelled");
+            }
+            try {
+                LlmClient.Message result = tools.run(call);
+                if (result != null) {
+                    return result;
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Tool " + call.name + " failed", e);
+                return LlmClient.Message.toolResult(call.id, call.name, "Error: " + e);
+            }
+            return LlmClient.Message.toolResult(call.id, call.name, "No result");
+        }
+    }
+
+    /** Waits while paused; false when the run was cancelled meanwhile. */
+    private boolean awaitResume(int run) {
+        long since = System.currentTimeMillis();
+        try {
+            synchronized (pauseLock) {
+                while (paused && run == generation) {
+                    pauseLock.wait(500);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            waitedMs += System.currentTimeMillis() - since;
+        }
+        return run == generation;
+    }
+
+    /** update_plan: keeps the plan for the run and shows it on the card. */
+    private LlmClient.Message plan(int run, LlmClient.ToolCall call, Listener listener, RunState state) {
+        JSONArray steps;
+        try {
+            steps = new JSONObject(call.argsJson == null || call.argsJson.trim().isEmpty() ? "{}" : call.argsJson)
+                    .optJSONArray("steps");
+        } catch (JSONException e) {
+            steps = null;
+        }
+        if (steps == null || steps.length() == 0) {
+            return LlmClient.Message.toolResult(call.id, call.name, "Error: give steps, a list of {step, status}.");
+        }
+        List<String> lines = new ArrayList<>();
+        int done = 0;
+        String next = null;
+        for (int i = 0; i < steps.length() && lines.size() < 12; i++) {
+            JSONObject step = steps.optJSONObject(i);
+            String text = step != null ? step.optString("step", step.optString("text", "")).trim()
+                    : steps.optString(i, "").trim();
+            if (text.isEmpty()) {
+                continue;
+            }
+            String status = step == null ? "pending" : step.optString("status", "pending").toLowerCase(Locale.ROOT);
+            String line = planLine(status, clip(text, 80));
+            lines.add(line);
+            if (line.startsWith("✓")) {
+                done++;
+            } else if (next == null && !line.startsWith("!")) {
+                next = text;
+            }
+        }
+        state.plan.clear();
+        state.plan.addAll(lines);
+        List<String> shown = new ArrayList<>(lines);
+        post(run, () -> listener.onPlan(shown));
+        return LlmClient.Message.toolResult(call.id, call.name, "Plan shown: " + done + " of " + lines.size()
+                + " done." + (next == null ? "" : " Next: " + next + "."));
+    }
+
+    /** "✓ text" done, "● text" doing, "! text" failed, "○ text" still to do. */
+    static String planLine(String status, String text) {
+        switch (status) {
+            case "done":
+            case "completed":
+            case "complete":
+                return "✓ " + text;
+            case "doing":
+            case "in_progress":
+            case "active":
+            case "current":
+                return "● " + text;
+            case "failed":
+            case "error":
+                return "! " + text;
+            default:
+                return "○ " + text;
+        }
+    }
+
+    /**
+     * ask_user: opens the panel with the question, which it shows, speaks and listens for, and
+     * waits for the answer. The run stays alive meanwhile, so it keeps its plan and its place.
+     */
+    private LlmClient.Message askUser(int run, LlmClient.ToolCall call) {
+        String text;
+        try {
+            text = new JSONObject(call.argsJson == null || call.argsJson.trim().isEmpty() ? "{}" : call.argsJson)
+                    .optString("question", "").trim();
+        } catch (JSONException e) {
+            text = "";
+        }
+        if (text.isEmpty()) {
+            return LlmClient.Message.toolResult(call.id, call.name, "Error: give the question.");
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return LlmClient.Message.toolResult(call.id, call.name, "No answer");
+        }
+        Question asked = new Question(text);
+        question = asked;
+        main.post(() -> {
+            if (run != generation) {
+                return;
+            }
+            stopProgress(); // no "still working" over the question
+            try {
+                app.startActivity(new Intent(app, AssistantActivity.class)
+                        .putExtra(AssistantActivity.EXTRA_ASK, true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Can't show the question", e);
+                answerQuestion(null);
+            }
+        });
+        long since = System.currentTimeMillis();
+        try {
+            asked.answered.await(ASK_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        waitedMs += System.currentTimeMillis() - since;
+        if (question == asked) {
+            question = null;
+        }
+        if (run != generation) {
+            return LlmClient.Message.toolResult(call.id, call.name, "Error: cancelled");
+        }
+        if (!paused) {
+            startProgress(run); // else resume() starts it when the panel goes
+        }
+        String answer = asked.answer;
+        return LlmClient.Message.toolResult(call.id, call.name, answer == null
+                ? "No answer: the user did not reply within " + ASK_MS / 1000 + " seconds."
+                : answer.isEmpty() ? "The user closed the question without answering."
+                : "The user answered: " + answer);
+    }
+
+    /**
+     * Counts identical calls with identical results within the run. A note for the model when it
+     * repeats itself or an action left the screen as it was, else "". Sets state.stuck at LOOP_STOP.
+     */
+    private static String loopNote(RunState state, LlmClient.ToolCall call, String result) {
+        String note = "";
+        if ("get_screen".equals(call.name)) {
+            boolean same = result.equals(state.lastScreen);
+            if (same && state.actedSinceScreen) {
+                note = "\n[TV Home: the screen did not change after your last action.]";
+            }
+            if (!same) {
+                state.repeats.clear(); // the screen moved on, so earlier repeats were progress
+            }
+            state.lastScreen = result;
+            state.actedSinceScreen = false;
+        } else if (!"wait".equals(call.name) && !call.name.startsWith("list_") && !call.name.startsWith("read_")) {
+            state.actedSinceScreen = true;
+        }
+        String key = call.name + "\n" + call.argsJson + "\n" + result;
+        Integer seen = state.repeats.get(key);
+        int count = seen == null ? 1 : seen + 1;
+        state.repeats.put(key, count);
+        if (count >= LOOP_STOP) {
+            state.stuck = true;
+        }
+        if (count >= LOOP_WARN) {
+            note += "\n[TV Home: you have made this same call " + count + " times with the same result. It"
+                    + " is not working: try a different approach, or ask the user.]";
+        }
+        return note;
+    }
+
+    /** True for a tool result that reports a failure, whatever its wording. */
+    static boolean failed(String result) {
+        if (result == null) {
+            return true;
+        }
+        for (String start : new String[]{"Error", "Skipped", "Could not", "Nothing visible", "Nothing scrolled",
+                "No installed app", "No channel", "The user did not allow", "No result"}) {
+            if (result.startsWith(start)) {
+                return true;
+            }
+        }
+        return result.startsWith("Found [") && result.contains("could not select");
     }
 
     /** Saves messages as the conversation, unless this run was cancelled meanwhile. */
@@ -449,13 +1018,20 @@ final class AgentLoop {
     private void postDone(int run, Runnable callback) {
         main.post(() -> {
             if (run == generation) {
+                running = null;
                 stopProgress();
                 callback.run();
             }
         });
     }
 
-    /** Keeps the request small: the last few requests, one image, and short results from earlier steps. */
+    /**
+     * Keeps the request small: the last few requests, a screenshot only from the newest step, and
+     * short results from earlier steps (the newest manual section and skill stay whole). Over
+     * HISTORY_CHARS, earlier results shrink further, then whole earlier requests go, then the oldest
+     * steps of this one, never the newest step or the one holding the plan. A result is cut once,
+     * one step after it arrives, so the prefix the provider cached stays the same.
+     */
     private static void trim(List<LlmClient.Message> messages) {
         int requests = 0;
         for (int i = messages.size() - 1; i > 0; i--) {
@@ -464,27 +1040,147 @@ final class AgentLoop {
                 break;
             }
         }
-        int lastAssistant = -1;
-        for (int i = messages.size() - 1; i >= 0 && lastAssistant < 0; i--) {
-            if ("assistant".equals(messages.get(i).role)) {
-                lastAssistant = i;
-            }
-        }
-        boolean imageKept = false;
+        int lastAssistant = lastAssistant(messages);
+        Set<String> references = new HashSet<>();
         for (int i = messages.size() - 1; i >= 0; i--) {
             LlmClient.Message m = messages.get(i);
-            if (m.imageBase64 != null) {
-                if (imageKept) {
-                    m.imageBase64 = null;
-                    m.imageMime = null;
-                }
-                imageKept = true;
+            if (i > lastAssistant) {
+                continue; // the newest results, which the model hasn't seen yet
             }
-            if (i < lastAssistant && "tool".equals(m.role) && m.text != null
-                    && m.text.length() > OLD_RESULT_CHARS) {
-                m.text = m.text.substring(0, OLD_RESULT_CHARS) + "\n[cut]";
+            if (m.imageBase64 != null) {
+                m.imageBase64 = null;
+                m.imageMime = null;
+                // On the first line, which shortening keeps.
+                m.text = "(Old screenshot removed.) " + (m.text == null ? "" : m.text);
+            }
+            if (!"tool".equals(m.role) || m.text == null || "update_plan".equals(m.toolName)) {
+                continue;
+            }
+            boolean reference = REFERENCE_TOOLS.contains(m.toolName) && references.add(m.toolName);
+            m.text = shorten(m.toolName, m.text, reference ? REFERENCE_CHARS : OLD_RESULT_CHARS);
+        }
+        if (size(messages) <= HISTORY_CHARS) {
+            return;
+        }
+        for (int i = 0; i < lastAssistant; i++) {
+            LlmClient.Message m = messages.get(i);
+            if ("tool".equals(m.role) && m.text != null && !"update_plan".equals(m.toolName)) {
+                m.text = shorten(m.toolName, m.text, TINY_RESULT_CHARS);
             }
         }
+        while (size(messages) > HISTORY_CHARS && dropOldest(messages)) {
+            // dropOldest takes one earlier request, or one old step of this one, each time.
+        }
+    }
+
+    private static int lastAssistant(List<LlmClient.Message> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if ("assistant".equals(messages.get(i).role)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Removes the oldest earlier request with its steps, else this request's oldest step that may go. */
+    private static boolean dropOldest(List<LlmClient.Message> messages) {
+        int current = -1;
+        for (int i = messages.size() - 1; i >= 0 && current < 0; i--) {
+            if (isRequest(messages.get(i))) {
+                current = i;
+            }
+        }
+        if (current > 0) {
+            int next = 1;
+            while (next < current && !isRequest(messages.get(next))) {
+                next++;
+            }
+            messages.subList(0, next).clear();
+            return true;
+        }
+        int plan = -1;
+        for (int i = messages.size() - 1; i > current && plan < 0; i--) {
+            LlmClient.Message m = messages.get(i);
+            if ("assistant".equals(m.role) && m.toolCalls != null) {
+                for (LlmClient.ToolCall call : m.toolCalls) {
+                    if ("update_plan".equals(call.name)) {
+                        plan = i;
+                    }
+                }
+            }
+        }
+        int newest = lastAssistant(messages);
+        for (int i = current + 1; i < newest; i++) {
+            LlmClient.Message m = messages.get(i);
+            if ("assistant".equals(m.role) && i != plan) {
+                int end = i + 1;
+                while (end < messages.size() && "tool".equals(messages.get(end).role)) {
+                    end++;
+                }
+                messages.subList(i, end).clear();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Characters the model reads, roughly; a screenshot counts as a thousand. */
+    private static int size(List<LlmClient.Message> messages) {
+        int total = 0;
+        for (LlmClient.Message m : messages) {
+            total += (m.text == null ? 0 : m.text.length()) + (m.imageBase64 == null ? 0 : 1000);
+            if (m.toolCalls != null) {
+                for (LlmClient.ToolCall call : m.toolCalls) {
+                    total += call.argsJson == null ? 0 : call.argsJson.length();
+                }
+            }
+        }
+        return total;
+    }
+
+    /**
+     * text cut to about max characters, once: a cut result ends with CUT and is left alone until a
+     * smaller max. A screen keeps its first line, the focused element and as many others as fit.
+     */
+    private static String shorten(String tool, String text, int max) {
+        String body = text.endsWith(CUT) ? text.substring(0, text.length() - CUT.length()) : text;
+        if (body.length() <= max) {
+            return text;
+        }
+        if (!"get_screen".equals(tool)) {
+            return cutAt(body, max) + CUT;
+        }
+        String[] lines = body.split("\n");
+        boolean[] keep = new boolean[lines.length];
+        int used = 0;
+        for (int i = 0; i < lines.length; i++) {
+            if (i == 0 || lines[i].contains("ocused")) { // "Focused: [12]" and "{...,focused}"
+                keep[i] = true;
+                used += lines[i].length() + 1;
+            }
+        }
+        for (int i = 0; i < lines.length && used < max; i++) {
+            if (!keep[i] && used + lines[i].length() + 1 <= max) {
+                keep[i] = true;
+                used += lines[i].length() + 1;
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            if (keep[i]) {
+                out.append(out.length() == 0 ? "" : "\n").append(lines[i]);
+            }
+        }
+        return cutAt(out.toString(), Math.max(max, 1)) + CUT;
+    }
+
+    /** The first max characters, not splitting an emoji's surrogate pair. */
+    private static String cutAt(String text, int max) {
+        if (text.length() <= max) {
+            return text;
+        }
+        int end = Character.isHighSurrogate(text.charAt(max - 1)) ? max - 1 : max;
+        return text.substring(0, end);
     }
 
     private static boolean isRequest(LlmClient.Message m) {
@@ -513,15 +1209,16 @@ final class AgentLoop {
         if (!custom.isEmpty()) {
             prompt.append("\n\nUser's instructions:\n").append(custom);
         }
-        // Last, so the stable part above stays a cacheable prefix.
-        prompt.append("\n\n").append(turnContext());
         return prompt.toString();
     }
 
-    /** Lines that change from step to step: the clock, the app in front, the language, the card. */
+    /**
+     * Lines that change from request to request: the clock, the app in front, the language, the
+     * card. Sent in front of the request (Message.context), so the system prompt stays cacheable.
+     */
     private String turnContext() {
         String name = AgentPrefs.assistantName(app);
-        StringBuilder context = new StringBuilder("Now: ")
+        StringBuilder context = new StringBuilder("<context from TV Home, not said by the user>\nNow: ")
                 .append(new SimpleDateFormat("EEEE d MMMM yyyy, HH:mm zzz", Locale.US).format(new Date()));
         context.append("\nForeground app: ").append(foreground());
         String tag = AgentPrefs.speechLanguage(app);
@@ -531,7 +1228,7 @@ final class AgentLoop {
         // The user may move and rename the card, which get_screen's own note can't know.
         context.append("\nYour own status card on screen is headed ").append(name.toUpperCase(Locale.ROOT))
                 .append(", in the ").append(AgentPrefs.overlayCorner(app).replace('_', ' '))
-                .append(" corner. It is not part of the app.");
+                .append(" corner. It is not part of the app.\n</context>");
         return context.toString();
     }
 
@@ -553,7 +1250,7 @@ final class AgentLoop {
         String shown = service.foreground();
         // Right after the panel closes, the last window event can still be the panel itself.
         if (shown == null || shown.isEmpty() || shown.contains("AssistantActivity")) {
-            return "unknown, call get_screen";
+            return "unknown"; // not "call get_screen": that would send chat turns to read the screen
         }
         return shown;
     }
@@ -603,6 +1300,15 @@ final class AgentLoop {
             case "wait": return "Waiting";
             case "set_theme": return "Changing the theme";
             default: return capitalised(or(tool, "Working").replace('_', ' '));
+        }
+    }
+
+    /** A tool AgentLoop runs itself; schema is JSON text. */
+    private static LlmClient.Tool tool(String name, String description, String schema) {
+        try {
+            return new LlmClient.Tool(name, description, new JSONObject(schema));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e); // a typo in the schema above
         }
     }
 
@@ -736,6 +1442,24 @@ final class AgentLoop {
             asked.yes = yes;
             asked.answered.countDown();
         }
+    }
+
+    /** The ask_user question the run waits on, or null. */
+    String pendingQuestion() {
+        Question asked = question;
+        return asked == null ? null : asked.text;
+    }
+
+    /** Answers the pending ask_user question; "" when the user closed it. False if none was waiting. */
+    boolean answerQuestion(String answer) {
+        Question asked = question;
+        if (asked == null) {
+            return false;
+        }
+        question = null;
+        asked.answer = answer;
+        asked.answered.countDown();
+        return true;
     }
 
     /** Runs on the main thread when a question is answered or times out; null to stop. */

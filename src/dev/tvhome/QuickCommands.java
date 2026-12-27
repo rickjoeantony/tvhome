@@ -28,6 +28,11 @@ final class QuickCommands {
 
         /** Package to label of the launchable apps. */
         Map<String, String> apps();
+
+        /** The app in front as "package/.Activity" or a package; "" when unknown. */
+        default String foreground() {
+            return "";
+        }
     }
 
     /** The tool calls for a request and what to say when they all succeed. */
@@ -52,6 +57,7 @@ final class QuickCommands {
     }
 
     private static final AtomicInteger IDS = new AtomicInteger();
+    private static final String AIRTEL_TV = "com.airtel.tv";
     private static final Pattern VOLUME_RESULT = Pattern.compile("^Volume (\\d+)%");
     private static final Pattern NOT_WORD = Pattern.compile("[^\\p{L}\\p{M}\\p{N}]+");
     private static final Pattern FILLER_START = Pattern.compile("^(?:(?:hey|hi|hello|ok|okay|so|now|just|kindly"
@@ -158,6 +164,13 @@ final class QuickCommands {
                 }
                 return apps;
             }
+
+            @Override
+            public String foreground() {
+                AgentService service = AgentService.instance();
+                String shown = service == null ? null : service.foreground();
+                return shown == null ? "" : shown;
+            }
         };
     }
 
@@ -166,7 +179,10 @@ final class QuickCommands {
         return result == null || result.startsWith("Error") || result.startsWith("No ");
     }
 
-    /** The calls for request, or null when it isn't a simple command this is sure about. */
+    /**
+     * The calls for request, or null when it isn't a simple command this is sure about. Callers skip
+     * this while the assistant waits for an answer, so "thirty" or "stop" reach the model.
+     */
     static Match parse(String request, Catalog catalog) {
         String text = normalize(request);
         if (text.isEmpty()) {
@@ -174,6 +190,14 @@ final class QuickCommands {
         }
         for (int i = 0; i < FIXED.length; i++) {
             if (FIXED_PATTERNS[i].matcher(text).matches()) {
+                if ("media_control".equals(FIXED[i][1]) && catalog.foreground().startsWith(AIRTEL_TV)) {
+                    // Airtel's live player has no media session: media keys do nothing there.
+                    switch (FIXED[i][3]) {
+                        case "next": return new Match("Channel up.", "press_key", "key", "channel_up");
+                        case "previous": return new Match("Channel down.", "press_key", "key", "channel_down");
+                        default: return null;
+                    }
+                }
                 return new Match(FIXED[i][4], FIXED[i][1], FIXED[i][2], FIXED[i][3]);
             }
         }

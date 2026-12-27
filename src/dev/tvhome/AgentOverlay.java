@@ -39,6 +39,8 @@ final class AgentOverlay {
     private static final int FADE_MS = 250;
     /** Finished steps listed above the current one. */
     private static final int MAX_DONE = 2;
+    /** Lines of the model's plan shown in their place. */
+    private static final int MAX_PLAN = 6;
     private static final int STATUS = 0, REPLY = 1, ERROR = 2;
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
@@ -50,6 +52,8 @@ final class AgentOverlay {
     /** The run's request and its finished steps as {text, glyph}; main thread only. */
     private String request;
     private final List<String[]> done = new ArrayList<>();
+    /** The run's plan as "glyph text" lines (AgentLoop.planLine); main thread only. */
+    private final List<String> plan = new ArrayList<>();
     private LinearLayout card;
     private View dot;
     private TextView kicker;
@@ -75,6 +79,16 @@ final class AgentOverlay {
         main.post(() -> {
             request = requestText;
             done.clear();
+            plan.clear();
+        });
+    }
+
+    /** The model's plan, a checklist shown above the current status in place of the last steps. */
+    void plan(List<String> lines) {
+        List<String> copy = new ArrayList<>(lines);
+        main.post(() -> {
+            plan.clear();
+            plan.addAll(copy);
         });
     }
 
@@ -166,7 +180,20 @@ final class AgentOverlay {
         divider.setVisibility(asked && kind != STATUS ? View.VISIBLE : View.GONE);
 
         steps.removeAllViews();
-        if (kind == STATUS && details) {
+        if (kind == STATUS && details && !plan.isEmpty()) {
+            // Up to MAX_PLAN lines, starting a line before the first step not yet done.
+            int next = 0;
+            while (next < plan.size() && plan.get(next).startsWith("✓")) {
+                next++;
+            }
+            int from = Math.max(0, Math.min(next - 1, plan.size() - MAX_PLAN));
+            for (int i = from; i < Math.min(plan.size(), from + MAX_PLAN); i++) {
+                String line = plan.get(i);
+                String glyph = line.substring(0, 1);
+                int colour = glyph.equals("!") ? red : glyph.equals("○") ? theme.textSecondary : theme.accentText;
+                steps.addView(stepLine(glyph, line.substring(Math.min(2, line.length())), colour, theme, scale, width));
+            }
+        } else if (kind == STATUS && details) {
             for (String[] step : done) {
                 steps.addView(stepLine(step[1], step[0], step[1].equals("!") ? red : theme.accentText, theme,
                         scale, width));
