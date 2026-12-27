@@ -110,14 +110,30 @@ final class SettingsDialog {
     private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter",
             "Kilo Code", "OpenCode"};
     private static final String[] RECOGNIZERS = {AgentPrefs.RECOGNIZER_GOOGLE,
-            AgentPrefs.RECOGNIZER_GROQ, AgentPrefs.RECOGNIZER_DEEPGRAM, AgentPrefs.RECOGNIZER_GEMINI};
-    private static final String[] RECOGNIZER_NAMES = {"Google", "Groq Whisper", "Deepgram Nova-3", "Gemini"};
+            AgentPrefs.RECOGNIZER_GROQ, AgentPrefs.RECOGNIZER_DEEPGRAM, AgentPrefs.RECOGNIZER_GEMINI,
+            AgentPrefs.RECOGNIZER_SARVAM};
+    private static final String[] RECOGNIZER_NAMES = {"Google", "Groq Whisper", "Deepgram Nova-3", "Gemini",
+            "Sarvam Saaras"};
     private static final String[] GROQ_SPEECH_MODELS = {"whisper-large-v3-turbo", "whisper-large-v3"};
     private static final String[] GROQ_SPEECH_NAMES = {"Whisper large-v3 turbo", "Whisper large-v3"};
     private static final String[] GEMINI_SPEECH_MODELS = {"gemini-3.5-transcribe", "gemini-transcribe-1",
             "gemini-3.5-flash-lite", "gemini-2.5-flash"};
     private static final String[] GEMINI_SPEECH_NAMES = {"Gemini 3.5 Transcribe", "Gemini Transcribe 1",
             "Gemini 3.5 Flash-Lite", "Gemini 2.5 Flash"};
+    private static final String[] SARVAM_SPEECH_MODELS = {"saaras:v4", "saaras:v3"};
+    private static final String[] SARVAM_SPEECH_NAMES = {"Saaras v4 · Tanglish codemix", "Saaras v3"};
+    private static final String[] VOICE_ENGINES = {AgentPrefs.VOICE_SYSTEM, AgentPrefs.VOICE_SARVAM};
+    private static final String[] VOICE_ENGINE_NAMES = {"System voices", "Sarvam cloud"};
+    private static final String[] SARVAM_VOICES = {"", "meenakshi_ta_narration", "thenmozhi_ta_customer",
+            "nila_ta_customer", "gokul_ta_narration", "vijay_ta_narration", "aravind_ta_ads",
+            "arun_ta_customer", "ilango_ta_customer", "senthil_ta_documentary", "simran_en_conversation",
+            "aditi_en_stories", "shubh_en_narration", "dev_en_conversation"};
+    private static final String[] SARVAM_VOICE_NAMES = {"Auto (by language)",
+            "Meenakshi · Tamil narration", "Thenmozhi · Tamil customer", "Nila · Tamil customer",
+            "Gokul · Tamil narration", "Vijay · Tamil narration", "Aravind · Tamil ads",
+            "Arun · Tamil customer", "Ilango · Tamil customer", "Senthil · Tamil documentary",
+            "Simran · English conversation", "Aditi · English stories", "Shubh · English narration",
+            "Dev · English conversation"};
     private static final int[] MAX_STEPS = {10, 15, 25, 40};
     private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
     private static final float[] VOICE_SPEEDS = {0.8f, 1f, 1.2f, 1.4f};
@@ -654,7 +670,10 @@ final class SettingsDialog {
             String speechKey = AgentPrefs.speechApiKey(activity, recognizer);
             link(rows, "Speech API key",
                     AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)
-                            ? "Uses the assistant Gemini key when empty" : "Kept on this TV only, never in backups",
+                            ? "Uses the assistant Gemini key when empty"
+                            : AgentPrefs.RECOGNIZER_SARVAM.equals(recognizer)
+                            ? "Shared with Sarvam cloud voice; kept on this TV only, never in backups"
+                            : "Kept on this TV only, never in backups",
                     speechKey.isEmpty() ? "Not set" : masked(speechKey), this::showSpeechKey);
             if (AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)) {
                 choiceRow(rows, "Speech model", GROQ_SPEECH_NAMES,
@@ -673,6 +692,15 @@ final class SettingsDialog {
                         });
                 rows.addView(line("Gemini transcribes the recorded WAV through your Gemini API key."
                         + " Transcribe models are fastest; Flash models also work.", 14, theme.textSecondary));
+            } else if (AgentPrefs.RECOGNIZER_SARVAM.equals(recognizer)) {
+                choiceRow(rows, "Speech model", SARVAM_SPEECH_NAMES,
+                        indexOf(SARVAM_SPEECH_MODELS, AgentPrefs.speechModel(activity, recognizer)), i -> {
+                            AgentPrefs.setSpeechModel(activity, recognizer, SARVAM_SPEECH_MODELS[i]);
+                            redraw.run();
+                        });
+                rows.addView(line("Sarvam Saaras runs in the cloud and handles mixed Tamil + English"
+                        + " (Tanglish). Codemix keeps English words in English and Tamil in Tamil."
+                        + " Key from dashboard.sarvam.ai.", 14, theme.textSecondary));
             } else {
                 rows.addView(line("Deepgram Nova-3 runs in the cloud and comes with $200 free credit."
                         + " Get a key at console.deepgram.com.", 14, theme.textSecondary));
@@ -1002,8 +1030,12 @@ final class SettingsDialog {
             redraw.run();
         });
         String ttsVoice = AgentPrefs.ttsVoice(activity);
-        link(rows, "Voice", "Natural or on-device voices from the TV's speech engine",
-                ttsVoice.isEmpty() ? "Default" : ttsVoice, this::showReplyVoice);
+        boolean cloudVoice = AgentPrefs.VOICE_SARVAM.equals(AgentPrefs.ttsProvider(activity));
+        String voiceDetail = cloudVoice
+                ? "Sarvam " + sarvamVoiceName(AgentPrefs.ttsSarvamVoice(activity))
+                : (ttsVoice.isEmpty() ? "Default" : ttsVoice);
+        link(rows, "Voice", "Engine, voice and cloud provider for spoken replies",
+                voiceDetail, this::showReplyVoice);
         row(rows, null, "Hear a sample", "Speaks one line with this voice, speed and pitch", null, () ->
                 AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
                         + ". This is how my replies will sound."));
@@ -1055,9 +1087,28 @@ final class SettingsDialog {
         focus(rows, null);
     }
 
-    /** Lists the speech engine's voices for the speech language; picking one previews it. */
+    /** Picks the reply voice engine, then either system voices or Sarvam cloud voices. */
     private void showReplyVoice() {
         LinearLayout rows = page("Reply voice", this::showReplyVoice, this::showPersonalise);
+        String engine = AgentPrefs.ttsProvider(activity);
+        choiceRow(rows, "Voice engine", VOICE_ENGINE_NAMES, indexOf(VOICE_ENGINES, engine), i -> {
+            AgentPrefs.setTtsProvider(activity, VOICE_ENGINES[i]);
+            redraw.run();
+        });
+        if (AgentPrefs.VOICE_SARVAM.equals(engine)) {
+            String key = AgentPrefs.sarvamApiKey(activity);
+            link(rows, "Sarvam API key",
+                    "Shared with Sarvam speech input; kept on this TV only, never in backups",
+                    key.isEmpty() ? "Not set" : masked(key), this::showVoiceKey);
+            link(rows, "Sarvam voice", "Bulbul v4 Flash; natural Tamil, English and Tanglish",
+                    sarvamVoiceName(AgentPrefs.ttsSarvamVoice(activity)), this::showSarvamVoice);
+            rows.addView(line("Sarvam Bulbul is a cloud voice: replies need the internet and use the"
+                    + " shared Sarvam API key. If the cloud call fails, TV Home falls back to the TV's"
+                    + " own voice.", 14, theme.textSecondary));
+            link(rows, "Hear a sample", "Speaks one line with the selected voice", "", this::previewVoice);
+            focus(rows, null);
+            return;
+        }
         String current = AgentPrefs.ttsVoice(activity);
         link(rows, "Default voice", "Let the engine pick for the reply language",
                 current.isEmpty() ? "✓" : "", () -> {
@@ -1099,6 +1150,73 @@ final class SettingsDialog {
                 + " voices work offline. The selection applies to the next spoken reply.", 13,
                 theme.textSecondary));
         focus(rows, null);
+    }
+
+    /** Sarvam Bulbul v4 Flash speakers; Tamil voices first, then English. */
+    private void showSarvamVoice() {
+        LinearLayout rows = page("Sarvam voice", this::showSarvamVoice, this::showReplyVoice);
+        String current = AgentPrefs.ttsSarvamVoice(activity);
+        link(rows, SARVAM_VOICE_NAMES[0], "Pick the right voice for each reply language",
+                current.isEmpty() ? "✓" : "", () -> {
+                    AgentPrefs.setTtsSarvamVoice(activity, "");
+                    previewVoice();
+                    redraw.run();
+                });
+        groupLabel(rows, "Tamil voices");
+        for (int i = 1; i < SARVAM_VOICES.length; i++) {
+            if (!SARVAM_VOICES[i].contains("_ta_")) {
+                continue;
+            }
+            final String id = SARVAM_VOICES[i];
+            boolean chosen = id.equals(current);
+            link(rows, SARVAM_VOICE_NAMES[i], id, chosen ? "✓" : "", () -> {
+                AgentPrefs.setTtsSarvamVoice(activity, id);
+                previewVoice();
+                redraw.run();
+            });
+        }
+        groupLabel(rows, "English voices");
+        for (int i = 1; i < SARVAM_VOICES.length; i++) {
+            if (!SARVAM_VOICES[i].contains("_en_")) {
+                continue;
+            }
+            final String id = SARVAM_VOICES[i];
+            boolean chosen = id.equals(current);
+            link(rows, SARVAM_VOICE_NAMES[i], id, chosen ? "✓" : "", () -> {
+                AgentPrefs.setTtsSarvamVoice(activity, id);
+                previewVoice();
+                redraw.run();
+            });
+        }
+        rows.addView(line("Sarvam Bulbul v4 Flash speaks Tamil, English and code-mixed Tanglish."
+                + " Picking a voice previews it using your Sarvam key.", 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private static String sarvamVoiceName(String id) {
+        int index = indexOf(SARVAM_VOICES, id == null ? "" : id);
+        return index < 0 ? id : SARVAM_VOICE_NAMES[index];
+    }
+
+    private void showVoiceKey() {
+        String key = AgentPrefs.sarvamApiKey(activity);
+        LinearLayout rows = textEntry("Sarvam API key",
+                key.isEmpty() ? "Type or paste the key" : "Current key " + masked(key), "",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, text -> {
+                    if (!text.isEmpty()) {
+                        AgentPrefs.setSarvamApiKey(activity, text);
+                    }
+                }, this::showVoiceKey, this::showReplyVoice);
+        if (!key.isEmpty()) {
+            row(rows, null, "Remove key", "Speech input and cloud voice stop using Sarvam", null, () -> {
+                AgentPrefs.setSarvamApiKey(activity, "");
+                showReplyVoice();
+            });
+        }
+        rows.addView(line("One key covers Sarvam speech input and cloud voice output. Kept on this TV"
+                + " only, never in a settings backup. From a computer: tools/assistant-config.sh voice"
+                + " sarvam KEY [VOICE]", 14, theme.textSecondary));
     }
 
     private void loadVoices(Locale locale) {
@@ -1765,7 +1883,9 @@ final class SettingsDialog {
             case "Primary key": return "Press a key to open the assistant";
             case "Secondary key": return "Press an extra key to open the assistant";
             case "Speech API key": return "Key for the cloud speech recognizer";
+            case "Sarvam API key": return "Key for Sarvam speech input and cloud voice";
             case "Reply voice": return "Pick the voice replies speak with";
+            case "Sarvam voice": return "Pick a Bulbul cloud voice for replies";
             case "Base URL": return "Where the assistant sends its requests";
             case "API key": return "Your provider's key, kept on this TV only";
             case "Model": return "The model the assistant thinks with";

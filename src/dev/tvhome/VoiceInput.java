@@ -830,13 +830,13 @@ final class VoiceInput {
                     // never started
                 }
             }
-            byte[] wave;
+            byte[] raw;
             synchronized (pcm) {
                 if (pcm.size() < CHUNK * 2) {
                     finish(SpeechRecognizer.ERROR_NO_MATCH);
                     return;
                 }
-                wave = wav(pcm.toByteArray());
+                raw = pcm.toByteArray();
             }
             String key = AgentPrefs.speechApiKey(context, recognizer).trim();
             if (key.isEmpty()) {
@@ -846,10 +846,13 @@ final class VoiceInput {
             }
             String provider = recognizer;
             String model = AgentPrefs.speechModel(context, provider);
+            byte[] wave = wav(raw);
             new Thread(() -> {
                 try {
                     String text;
-                    if (AgentPrefs.RECOGNIZER_GROQ.equals(provider)) {
+                    if (AgentPrefs.RECOGNIZER_SARVAM.equals(provider)) {
+                        text = sarvamChunks(raw, key, model, language);
+                    } else if (AgentPrefs.RECOGNIZER_GROQ.equals(provider)) {
                         text = groq(wave, key, model);
                     } else if (AgentPrefs.RECOGNIZER_GEMINI.equals(provider)) {
                         text = gemini(wave, key, model);
@@ -1026,6 +1029,10 @@ final class VoiceInput {
             if (status == 401 || status == 403) {
                 throw new CloudError(status, provider + " rejected the API key. Check it in TV Home Settings > Assistant");
             }
+            if (status == 402) {
+                throw new CloudError(status, provider + " says the account is out of credit. Add credit or"
+                        + " switch speech provider in TV Home Settings > Assistant");
+            }
             if (status == 429) {
                 throw new CloudError(status, provider + " is rate limiting. Wait a minute and try again");
             }
@@ -1122,6 +1129,85 @@ final class VoiceInput {
             return said.toString();
         } catch (JSONException e) {
             throw new CloudError(0, "Gemini sent something unreadable. Try again");
+        }
+    }
+
+    /** Sarvam's REST endpoint accepts up to 30 s per clip; send 25 s pieces and join them. */
+    private static String sarvamChunks(byte[] raw, String key, String model, String language)
+            throws IOException, CloudError {
+        int maxBytes = RATE * 2 * 25;
+        StringBuilder said = new StringBuilder();
+        for (int start = 0; start < raw.length; start += maxBytes) {
+            int length = Math.min(maxBytes, raw.length - start);
+            if (length <= 1) {
+                break;
+            }
+            length -= length % 2;
+            byte[] piece = Arrays.copyOfRange(raw, start, start + length);
+            String part = sarvam(wav(piece), key, model, sarvamLanguage(language));
+            if (part.isEmpty()) {
+                continue;
+            }
+            if (said.length() > 0) {
+                said.append(' ');
+            }
+            said.append(part);
+        }
+        return said.toString();
+    }
+
+    private static String sarvamLanguage(String tag) {
+        if (tag == null || tag.isEmpty()) {
+            return "unknown";
+        }
+        if (tag.startsWith("en")) {
+            return "en-IN";
+        }
+        if (tag.startsWith("or")) {
+            return "od-IN";
+        }
+        return tag;
+    }
+
+    /**
+     * Sarvam Saaras v4/v3 in codemix mode: Tamil (and other Indic) words stay in their own script,
+     * English words stay English. Auto language detection handles mid-sentence code-switching.
+     */
+    private static String sarvam(byte[] wave, String key, String model, String language)
+            throws IOException, CloudError {
+        String boundary = "----TVHome" + System.nanoTime();
+        ByteArrayOutputStream body = new ByteArrayOutputStream(wave.length + 768);
+        String name = model == null || model.isEmpty() ? "saaras:v4" : model;
+        write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+                + name + "\r\n").getBytes(StandardCharsets.UTF_8));
+        write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\n"
+                + "codemix\r\n").getBytes(StandardCharsets.UTF_8));
+        write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"language_code\"\r\n\r\n"
+                + language + "\r\n").getBytes(StandardCharsets.UTF_8));
+        write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\";"
+                + " filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        write(body, wave);
+        write(body, ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        byte[] payload = body.toByteArray();
+        HttpURLConnection connection = (HttpURLConnection) new URL(
+                "https://api.sarvam.ai/speech-to-text").openConnection();
+        connection.setConnectTimeout(15000);
+        connection.setReadTimeout(45000);
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("api-subscription-key", key);
+        connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+        connection.setRequestProperty("Accept", "application/json");
+        connection.setRequestProperty("User-Agent", "TVHome/2.20 (Android)");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(payload.length);
+        try (OutputStream out = connection.getOutputStream()) {
+            out.write(payload);
+        }
+        String text = cloudReply(connection, "Sarvam");
+        try {
+            return new JSONObject(text).optString("transcript", "").trim();
+        } catch (JSONException e) {
+            throw new CloudError(0, "Sarvam sent something unreadable. Try again");
         }
     }
 

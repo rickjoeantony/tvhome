@@ -125,12 +125,14 @@ final class AgentPrefs {
     // --- Speech recognizer -----------------------------------------------------------------------
 
     static final String RECOGNIZER_GOOGLE = "google", RECOGNIZER_GROQ = "groq",
-            RECOGNIZER_DEEPGRAM = "deepgram", RECOGNIZER_GEMINI = "gemini";
+            RECOGNIZER_DEEPGRAM = "deepgram", RECOGNIZER_GEMINI = "gemini",
+            RECOGNIZER_SARVAM = "sarvam";
 
-    /** google (built in), groq (Whisper), deepgram (Nova-3) or gemini (cloud transcription). */
+    /** google (built in), groq (Whisper), deepgram (Nova-3), gemini or sarvam (Saaras). */
     static String recognizer(Context c) {
         return oneOf(prefs(c).getString("speech_recognizer", RECOGNIZER_GOOGLE),
-                RECOGNIZER_GOOGLE, RECOGNIZER_GROQ, RECOGNIZER_DEEPGRAM, RECOGNIZER_GEMINI);
+                RECOGNIZER_GOOGLE, RECOGNIZER_GROQ, RECOGNIZER_DEEPGRAM, RECOGNIZER_GEMINI,
+                RECOGNIZER_SARVAM);
     }
 
     static void setRecognizer(Context c, String recognizer) {
@@ -140,14 +142,19 @@ final class AgentPrefs {
     static String recognizerName(String recognizer) {
         return RECOGNIZER_GROQ.equals(recognizer) ? "Groq"
                 : RECOGNIZER_DEEPGRAM.equals(recognizer) ? "Deepgram"
-                : RECOGNIZER_GEMINI.equals(recognizer) ? "Gemini" : "Google";
+                : RECOGNIZER_GEMINI.equals(recognizer) ? "Gemini"
+                : RECOGNIZER_SARVAM.equals(recognizer) ? "Sarvam" : "Google";
     }
 
     /**
      * API key for a cloud speech recognizer, kept per provider and never backed up. Gemini speech
-     * falls back to the assistant's Gemini key when it is the OpenAI-compatible provider.
+     * falls back to the assistant's Gemini key when it is the OpenAI-compatible provider. Sarvam
+     * uses one key for speech input and cloud voice output.
      */
     static String speechApiKey(Context c, String recognizer) {
+        if (RECOGNIZER_SARVAM.equals(recognizer)) {
+            return sarvamApiKey(c);
+        }
         String key = prefs(c).getString("speech_" + recognizer + "_key", "").trim();
         if (key.isEmpty() && RECOGNIZER_GEMINI.equals(recognizer)
                 && baseUrl(c, OPENAI).contains("generativelanguage.googleapis.com")) {
@@ -157,6 +164,10 @@ final class AgentPrefs {
     }
 
     static void setSpeechApiKey(Context c, String recognizer, String key) {
+        if (RECOGNIZER_SARVAM.equals(recognizer)) {
+            setSarvamApiKey(c, key);
+            return;
+        }
         prefs(c).edit().putString("speech_" + recognizer + "_key", key == null ? "" : key.trim()).apply();
     }
 
@@ -172,12 +183,35 @@ final class AgentPrefs {
         if (RECOGNIZER_GEMINI.equals(recognizer)) {
             return "gemini-3.5-transcribe";
         }
+        if (RECOGNIZER_SARVAM.equals(recognizer)) {
+            return "saaras:v4";
+        }
         return RECOGNIZER_DEEPGRAM.equals(recognizer) ? "nova-3" : "";
     }
 
     static void setSpeechModel(Context c, String recognizer, String model) {
         prefs(c).edit().putString("speech_" + recognizer + "_model", model == null ? "" : model.trim())
                 .apply();
+    }
+
+    /** Shared Sarvam API key for Saaras speech input and Bulbul cloud voice output. */
+    static String sarvamApiKey(Context c) {
+        return prefs(c).getString("sarvam_api_key", "").trim();
+    }
+
+    static void setSarvamApiKey(Context c, String key) {
+        prefs(c).edit().putString("sarvam_api_key", key == null ? "" : key.trim()).apply();
+    }
+
+    static final String VOICE_SYSTEM = "system", VOICE_SARVAM = "sarvam";
+
+    /** Reply voice engine: the TV's TextToSpeech or a cloud voice. */
+    static String ttsProvider(Context c) {
+        return oneOf(prefs(c).getString("tts_provider", VOICE_SYSTEM), VOICE_SYSTEM, VOICE_SARVAM);
+    }
+
+    static void setTtsProvider(Context c, String provider) {
+        prefs(c).edit().putString("tts_provider", provider).apply();
     }
 
     /** Preferred TTS voice name, or "" for the engine's default for the reply language. */
@@ -187,6 +221,36 @@ final class AgentPrefs {
 
     static void setTtsVoice(Context c, String name) {
         prefs(c).edit().putString("tts_voice", name == null ? "" : name.trim()).apply();
+    }
+
+    /** Sarvam Bulbul speaker id, or "" to pick one automatically for the reply language. */
+    static String ttsSarvamVoice(Context c) {
+        return prefs(c).getString("tts_sarvam_voice", "").trim();
+    }
+
+    static void setTtsSarvamVoice(Context c, String name) {
+        prefs(c).edit().putString("tts_sarvam_voice", name == null ? "" : name.trim()).apply();
+    }
+
+    /** The Sarvam speaker for a reply language when the user left the voice on Auto. */
+    static String sarvamSpeaker(Context c, String language) {
+        String chosen = ttsSarvamVoice(c);
+        if (!chosen.isEmpty()) {
+            return chosen;
+        }
+        switch (language == null ? "" : language) {
+            case "ta": return "meenakshi_ta_narration";
+            case "hi": return "priya_hi_conversational";
+            case "te": return "kavitha_te_conversation";
+            case "ml": return "anagha_ml_companion";
+            case "kn": return "chaitra_kn_conversation";
+            case "bn": return "roopa_bn_conversational";
+            case "gu": return "pooja_gu_customer";
+            case "mr": return "neha_mr_narration";
+            case "pa": return "harpreet_pa_narration";
+            case "or": return "snigdha_or_customer";
+            default: return "simran_en_conversation";
+        }
     }
 
     /** Always-on circular assistant bubble in the Status card corner while idle. */

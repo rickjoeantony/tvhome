@@ -51,7 +51,8 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
             String recognizer = intent.getStringExtra("recognizer");
             if (AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer) || AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)
                     || AgentPrefs.RECOGNIZER_DEEPGRAM.equals(recognizer)
-                    || AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)) {
+                    || AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)
+                    || AgentPrefs.RECOGNIZER_SARVAM.equals(recognizer)) {
                 AgentPrefs.setRecognizer(context, recognizer);
             }
         }
@@ -72,6 +73,18 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         }
         if (intent.hasExtra("jarvis")) {
             AgentPrefs.setJarvisStyle(context, intent.getBooleanExtra("jarvis", false));
+        }
+        if (intent.hasExtra("tts_provider")) {
+            String voice = intent.getStringExtra("tts_provider");
+            if (AgentPrefs.VOICE_SYSTEM.equals(voice) || AgentPrefs.VOICE_SARVAM.equals(voice)) {
+                AgentPrefs.setTtsProvider(context, voice);
+            }
+        }
+        if (intent.hasExtra("sarvam_key")) {
+            AgentPrefs.setSarvamApiKey(context, intent.getStringExtra("sarvam_key"));
+        }
+        if (intent.hasExtra("tts_sarvam_voice")) {
+            AgentPrefs.setTtsSarvamVoice(context, intent.getStringExtra("tts_sarvam_voice"));
         }
         String request = intent.getStringExtra("request");
         if (request != null) {

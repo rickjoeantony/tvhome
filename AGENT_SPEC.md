@@ -76,17 +76,26 @@ final class AgentPrefs {
     static void setPrimaryKey(Context c, int keyCode);
     static void setSecondaryKey(Context c, int keyCode);
     static final String RECOGNIZER_GOOGLE = "google", RECOGNIZER_GROQ = "groq",
-            RECOGNIZER_DEEPGRAM = "deepgram";
+            RECOGNIZER_DEEPGRAM = "deepgram", RECOGNIZER_GEMINI = "gemini",
+            RECOGNIZER_SARVAM = "sarvam";
     static String recognizer(Context c);
     static void setRecognizer(Context c, String recognizer);
     static String speechApiKey(Context c, String recognizer);
     static void setSpeechApiKey(Context c, String recognizer, String key);
     static String speechModel(Context c, String recognizer);
     static void setSpeechModel(Context c, String recognizer, String model);
+    static String sarvamApiKey(Context c);           // shared speech input + cloud voice key
+    static void setSarvamApiKey(Context c, String key);
     static boolean assistantBubble(Context c);       // default false
     static void setAssistantBubble(Context c, boolean on);
+    static final String VOICE_SYSTEM = "system", VOICE_SARVAM = "sarvam";
+    static String ttsProvider(Context c);            // reply voice engine, default system
+    static void setTtsProvider(Context c, String provider);
     static String ttsVoice(Context c);               // "" = engine default
     static void setTtsVoice(Context c, String name);
+    static String ttsSarvamVoice(Context c);         // "" = auto by language
+    static void setTtsSarvamVoice(Context c, String name);
+    static String sarvamSpeaker(Context c, String language);
     static boolean speakProgress(Context c);         // short spoken updates, default true
     static void setSpeakProgress(Context c, boolean on);
     static boolean liveConversation(Context c);      // auto-listen after replies, default false

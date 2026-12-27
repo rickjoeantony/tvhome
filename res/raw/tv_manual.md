@@ -620,15 +620,15 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.19, versionCode 21 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.20, versionCode 22 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
-  hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress,
-  screen-verified complex TV tasks scoped away from casual chat, New chat, Live conversation and
-  JARVIS style; 2.18 was code 20, 2.17 code 19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13
-  code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6
-  code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+  selectable speech recognizer with Groq/Gemini/Sarvam speech models, always-on bubble, reading-time
+  reply hold, reply voice picker, Sarvam Bulbul cloud voice with system fallback, Gemini
+  thought-signature round-trip, contextual spoken progress, screen-verified complex TV tasks scoped
+  away from casual chat, New chat, Live conversation and JARVIS style; 2.19 was code 21, 2.18 code
+  20, 2.17 code 19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14, 2.11 code
+  13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
+  code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -905,8 +905,16 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   the audio queue at each recognizer onEndOfSpeech, starts a fresh segment on the same recognizer for
   what follows, appends each segment's text, and ends the turn only after 2000 ms without speech
   (`END_SILENCE_MS`, level >= 0.15 or partial results keep it alive). Final result wait is 1500 ms.
-- Speech recognizer choice (2.13): Settings > Assistant > Voice input > Speech recognizer cycles
-  Google (built in, default), Groq Whisper, Deepgram Nova-3 and Gemini. Groq sends a multipart WAV
+- Speech recognizer choice (2.13, Sarvam added 2.20): Settings > Assistant > Voice input > Speech
+  recognizer cycles Google (built in, default), Groq Whisper, Deepgram Nova-3, Gemini and Sarvam
+  Saaras. Sarvam sends a multipart WAV to `https://api.sarvam.ai/speech-to-text` with header
+  `api-subscription-key`, model `saaras:v4` (default) or `saaras:v3` (`speech_sarvam_model`), mode
+  `codemix` (Tamil/Indic words in native script, English words in English) and language code from
+  the speech language (`unknown` when TV language). REST accepts at most 30 s per clip, so recordings
+  are split into 25 s WAV pieces and joined; the 60 s listening cap still applies. It shares
+  `sarvam_api_key` with Sarvam cloud voice output. Verified with the key on 2026-12-27: a Bulbul
+  Tamil/English TTS sample transcribed as "வணக்கம் Rahul, இன்று எப்படி இருக்கிறீர்கள்? ... YouTube-இல்
+  பாடல் போடலாமா?" in codemix mode (language detected ta-IN). Groq sends a multipart WAV
   to `https://api.groq.com/openai/v1/audio/transcriptions` (`Authorization: Bearer`); its Speech
   model row offers `whisper-large-v3-turbo` (default, fastest) and `whisper-large-v3`, stored as
   `speech_groq_model`. Gemini sends the WAV as base64 `inline_data` to
@@ -918,8 +926,8 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   Deepgram uses `https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true` with
   `Authorization: Token` and `$200` one-time credit. Keys stay per provider in SharedPreferences
   `assistant`, never backed up, set in Settings > Speech API key or
-  `tools/assistant-config.sh speech [google|groq|deepgram|gemini] [KEY [MODEL]]` (receiver extras
-  `recognizer`, `speech_key`, `speech_model`). Cloud mode skips the first 350 ms (TV audio and
+  `tools/assistant-config.sh speech [google|groq|deepgram|gemini|sarvam] [KEY [MODEL]]` (receiver
+  extras `recognizer`, `speech_key`, `speech_model`). Cloud mode skips the first 350 ms (TV audio and
   chime), ends after 1600 ms silence, uploads a 16 kHz mono WAV and parses the transcript; errors
   show on the panel. `VoiceInput.problem()` blocks listening with a settings hint when the cloud key
   is missing. Measured on 2026-12-27 with an espeak WAV: Groq turbo 0.29 s and large-v3 0.40 s;
@@ -986,16 +994,28 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
   flushes progress speech. Verified on the emulator with Gemini 3.5 Flash-Lite: the model returned
   "Sure, let me open YouTube and search for lofi music." with its tool calls and TTS spoke it
   before the YouTube SEARCH intent fired.
-- Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Voice (picker page
-  listing the TV engine's voices for the speech language, all locales of that language, sorted
-  selected-locale first then quality and Cloud before On-device; rows show name, locale, internet or
-  on TV; picking one saves pref `tts_voice` and previews it; Default voice clears it; Hear a sample),
-  Hear a sample. Only Google TTS (`com.google.android.tts`) is installed on this box [V]. Voice
-  selection uses `TextToSpeech.getVoices()`/`setVoice()` in `AgentLoop.applyVoice`: a chosen voice is
-  used when its language matches the reply locale, else it falls back to `setLanguage`; Cloud voices
-  are the most natural and need the internet, and the chosen voice is preloaded with the TTS
-  connection in `prepareSpeech`. 2.11; emulator listed en-US Cloud voices with a working preview and
-  saved `en-us-x-iob-network` [V].
+- Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Voice (picker page),
+  Hear a sample. Only Google TTS (`com.google.android.tts`) is installed on this box [V] as the
+  system engine. Voice selection uses `TextToSpeech.getVoices()`/`setVoice()` in
+  `AgentLoop.applyVoice`: a chosen voice is used when its language matches the reply locale, else it
+  falls back to `setLanguage`; system voices are preloaded with the TTS connection in
+  `prepareSpeech`. 2.11; emulator listed en-US Cloud voices with a working preview and saved
+  `en-us-x-iob-network` [V].
+- Cloud voice provider (2.20, default System voices): Settings > Assistant > Personalise > Voice >
+  Voice engine cycles `System voices` and `Sarvam cloud` (pref `tts_provider`). Sarvam uses
+  `SarvamTts.synthesize` to POST the reply to `https://api.sarvam.ai/text-to-speech` with header
+  `api-subscription-key` (shared `sarvam_api_key`), model `bulbul:v4-flash`, language mapped to
+  `ta-IN`/`en-IN`/etc. from the reply locale, speaker from `tts_sarvam_voice` (default "" = Auto by
+  language via `AgentPrefs.sarvamSpeaker`; picker offers Tamil and English Bulbul v4 Flash voices),
+  pace from voice speed and pitch mapped to -0.5..0.5. The decoded WAV is written to the app cache
+  and played with `MediaPlayer` (usage ASSISTANT, speech), then deleted; completion calls the same
+  `utteranceDone` used by system TTS so Live conversation handoff works. Progress speech also uses
+  the cloud engine when selected and skips while either engine speaks. Any Sarvam failure logs
+  "Sarvam voice failed, using the system voice" and falls back to Google TTS. Emulator verified with
+  the key: Settings preview and a Gemini request played through app MediaPlayer/NuPlayer (no fallback
+  log); with a bad key the fallback log and Google TTS synthesis appeared. From a computer:
+  `tools/assistant-config.sh voice [system|sarvam] [KEY [VOICE]]` (receiver extras `tts_provider`,
+  `sarvam_key`, `tts_sarvam_voice`).
 - Panel: Position (bottom, top, side), Style (follow TV Home, solid, translucent), Text size
   (1, 1.15, 1.3), Accent colour, Show earlier turns, Preview the panel.
 - Status card: Keep replies on screen (4, 8, 15, 30, 60 s or Until next request; default 8 s) now

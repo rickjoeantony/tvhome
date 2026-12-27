@@ -3,6 +3,8 @@ package dev.tvhome;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
@@ -14,6 +16,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
@@ -109,9 +113,15 @@ final class AgentLoop {
     /** Locale and chosen voice the current TTS connection uses, so the same pair isn't set twice. */
     private String ttsKey = "";
     private String ttsPending;
+    private String ttsPendingId;
     private String pendingDoneId;
     private Runnable pendingDone;
     private int utteranceSeq;
+    private MediaPlayer cloudPlayer;
+    private File cloudFile;
+    private String cloudText;
+    private int cloudSeq;
+    private boolean cloudBusy;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
     /** Spoken progress while a model run works, taken from the model's own line or the step. */
@@ -754,18 +764,28 @@ final class AgentLoop {
             return;
         }
         prepareSpeech();
+        String id;
         if (onDone != null) {
             pendingDone = onDone;
             pendingDoneId = "finish-" + (++utteranceSeq);
+            id = pendingDoneId;
         } else {
             pendingDone = null;
             pendingDoneId = null;
+            id = "reply";
         }
-        if (ttsReady) {
-            say(text, pendingDoneId != null ? pendingDoneId : "reply");
+        if (useCloudSpeech()) {
+            stopLocalSpeechOnly();
+            sayCloud(text, id);
         } else {
-            ttsPending = text;
+            sayLocal(text, id);
         }
+    }
+
+    private boolean useCloudSpeech() {
+        return AgentPrefs.speakReplies(app)
+                && AgentPrefs.VOICE_SARVAM.equals(AgentPrefs.ttsProvider(app))
+                && !AgentPrefs.sarvamApiKey(app).isEmpty();
     }
 
     /**
@@ -778,43 +798,226 @@ final class AgentLoop {
         }
         main.removeCallbacks(ttsShutdown);
         main.postDelayed(ttsShutdown, TTS_IDLE_MS);
-        if (tts == null) {
-            ttsReady = false;
-            ttsKey = "";
-            tts = new TextToSpeech(app, status -> {
-                if (tts == null) {
+        if (!useCloudSpeech()) {
+            prepareLocalSpeech();
+        }
+    }
+
+    private void prepareLocalSpeech() {
+        main.removeCallbacks(ttsShutdown);
+        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        if (tts != null) {
+            return;
+        }
+        ttsReady = false;
+        ttsKey = "";
+        tts = new TextToSpeech(app, status -> {
+            if (tts == null) {
+                return;
+            }
+            ttsReady = status == TextToSpeech.SUCCESS;
+            if (ttsReady) {
+                // Load the voice now, while the panel listens or the model works. Switching
+                // language at reply time made Google TTS load the en-in voice for 7 s first.
+                applyVoice(preferredLocale());
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String utteranceId) {
+                    }
+
+                    @Override
+                    public void onDone(String utteranceId) {
+                        main.post(() -> utteranceDone(utteranceId));
+                    }
+
+                    @Override
+                    public void onError(String utteranceId) {
+                        main.post(() -> utteranceDone(utteranceId));
+                    }
+                });
+            }
+            if (ttsReady && ttsPending != null) {
+                String queued = ttsPending;
+                String id = ttsPendingId != null ? ttsPendingId : "reply";
+                ttsPending = null;
+                ttsPendingId = null;
+                sayLocalNow(queued, id);
+            } else if (!ttsReady) {
+                ttsPending = null;
+                ttsPendingId = null;
+                pendingDone = null;
+                pendingDoneId = null;
+            }
+        });
+    }
+
+    /** Queues a line for the system TTS, starting the engine first if needed. */
+    private void sayLocal(String text, String id) {
+        cancelCloudSpeech();
+        main.removeCallbacks(ttsShutdown);
+        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        ttsPending = text;
+        ttsPendingId = id;
+        if (ttsReady) {
+            ttsPending = null;
+            ttsPendingId = null;
+            sayLocalNow(text, id);
+        } else {
+            prepareLocalSpeech();
+        }
+    }
+
+    private void stopLocalSpeechOnly() {
+        ttsPending = null;
+        ttsPendingId = null;
+        if (tts != null && ttsReady) {
+            tts.stop();
+        }
+    }
+
+    /** Speaks a line through Sarvam Bulbul, falling back to the system voice on failure. */
+    private void sayCloud(String text, String id) {
+        cancelCloudSpeech();
+        int gen = ++cloudSeq;
+        cloudBusy = true;
+        cloudText = text;
+        main.removeCallbacks(ttsShutdown);
+        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        String key = AgentPrefs.sarvamApiKey(app);
+        Locale locale = voiceLocale(text);
+        String language = locale.toLanguageTag();
+        String speaker = AgentPrefs.sarvamSpeaker(app, locale.getLanguage());
+        float speed = AgentPrefs.voiceSpeed(app);
+        float pitch = (AgentPrefs.voicePitch(app) - 1f) * 0.5f;
+        new Thread(() -> {
+            try {
+                byte[] wav = SarvamTts.synthesize(key, text, language, speaker, "bulbul:v4-flash",
+                        speed, pitch);
+                if (gen != cloudSeq) {
                     return;
                 }
-                ttsReady = status == TextToSpeech.SUCCESS;
-                if (ttsReady) {
-                    // Load the voice now, while the panel listens or the model works. Switching
-                    // language at reply time made Google TTS load the en-in voice for 7 s first.
-                    applyVoice(preferredLocale());
-                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                        @Override
-                        public void onStart(String utteranceId) {
-                        }
-
-                        @Override
-                        public void onDone(String utteranceId) {
-                            main.post(() -> utteranceDone(utteranceId));
-                        }
-
-                        @Override
-                        public void onError(String utteranceId) {
-                            main.post(() -> utteranceDone(utteranceId));
-                        }
-                    });
+                File file = new File(app.getCacheDir(), "voice-" + gen + ".wav");
+                try (FileOutputStream out = new FileOutputStream(file)) {
+                    out.write(wav);
                 }
-                if (ttsReady && ttsPending != null) {
-                    say(ttsPending, pendingDoneId != null ? pendingDoneId : "reply");
-                } else if (!ttsReady) {
-                    pendingDone = null;
-                    pendingDoneId = null;
-                }
-                ttsPending = null;
-            });
+                main.post(() -> {
+                    if (gen != cloudSeq) {
+                        file.delete();
+                        return;
+                    }
+                    playCloud(file, text, id, gen);
+                });
+            } catch (Exception e) {
+                Log.w(TAG, "Sarvam voice failed, using the system voice", e);
+                main.post(() -> {
+                    if (gen != cloudSeq) {
+                        return;
+                    }
+                    cloudBusy = false;
+                    cloudText = null;
+                    sayLocal(text, id); // falls back to the TV's own voice
+                });
+            }
+        }, "speech-sarvam").start();
+    }
+
+    private void playCloud(File file, String text, String id, int gen) {
+        if (gen != cloudSeq) {
+            file.delete();
+            return;
         }
+        releaseCloudPlayer();
+        MediaPlayer player = new MediaPlayer();
+        cloudPlayer = player;
+        cloudFile = file;
+        try {
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            player.setDataSource(file.getAbsolutePath());
+            player.setOnCompletionListener(mp -> {
+                if (mp == cloudPlayer && gen == cloudSeq) {
+                    cloudDone(id);
+                }
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                main.post(() -> {
+                    if (gen == cloudSeq) {
+                        cloudBusy = false;
+                        cloudText = null;
+                        sayLocal(text, id);
+                    }
+                });
+                return true;
+            });
+            player.prepare();
+            player.start();
+        } catch (Exception e) {
+            Log.w(TAG, "Couldn't play Sarvam voice, using the system voice", e);
+            cloudBusy = false;
+            cloudText = null;
+            releaseCloudPlayer();
+            sayLocal(text, id);
+        }
+    }
+
+    private void cloudDone(String id) {
+        cloudBusy = false;
+        cloudText = null;
+        releaseCloudPlayer();
+        main.removeCallbacks(ttsShutdown);
+        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        utteranceDone(id);
+    }
+
+    private void releaseCloudPlayer() {
+        MediaPlayer player = cloudPlayer;
+        cloudPlayer = null;
+        if (player != null) {
+            try {
+                player.setOnCompletionListener(null);
+                player.setOnErrorListener(null);
+                if (player.isPlaying()) {
+                    player.stop();
+                }
+            } catch (RuntimeException ignored) {
+                // already stopped
+            }
+            try {
+                player.release();
+            } catch (RuntimeException ignored) {
+                // already released
+            }
+        }
+        File file = cloudFile;
+        cloudFile = null;
+        if (file != null) {
+            file.delete();
+        }
+    }
+
+    private void cancelCloudSpeech() {
+        cloudSeq++;
+        cloudBusy = false;
+        cloudText = null;
+        releaseCloudPlayer();
+    }
+
+    private boolean isSpeaking() {
+        if (cloudBusy) {
+            return true;
+        }
+        if (cloudPlayer != null) {
+            try {
+                if (cloudPlayer.isPlaying()) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // released
+            }
+        }
+        return tts != null && ttsReady && tts.isSpeaking();
     }
 
     /** Fires the callback waiting for a final reply once its TTS utterance finishes. */
@@ -868,7 +1071,7 @@ final class AgentLoop {
     }
 
     /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
-    private void say(String text, String utteranceId) {
+    private void sayLocalNow(String text, String utteranceId) {
         applyVoice(voiceLocale(text));
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
     }
@@ -887,8 +1090,10 @@ final class AgentLoop {
     /** Before listening, so the microphone doesn't hear the last reply. */
     void stopSpeaking() {
         ttsPending = null;
+        ttsPendingId = null;
         pendingDone = null;
         pendingDoneId = null;
+        cancelCloudSpeech();
         if (tts != null && ttsReady) {
             tts.stop();
         }
@@ -920,7 +1125,7 @@ final class AgentLoop {
         if (!AgentPrefs.speakProgress(app) || !AgentPrefs.speakReplies(app)) {
             return;
         }
-        if (tts == null || !ttsReady || tts.isSpeaking() || confirmation != null) {
+        if (isSpeaking() || confirmation != null) {
             return;
         }
         String line = progressLine(text);
@@ -933,7 +1138,12 @@ final class AgentLoop {
         }
         lastProgressAt = now;
         lastProgress = line;
-        say(line, "progress");
+        if (useCloudSpeech()) {
+            stopLocalSpeechOnly();
+            sayCloud(line, "progress");
+        } else {
+            sayLocal(line, "progress");
+        }
     }
 
     private static String progressLine(String text) {
@@ -956,19 +1166,20 @@ final class AgentLoop {
     }
 
     private void shutdownTtsWhenIdle() {
-        if (tts == null) {
-            return;
-        }
-        if (tts.isSpeaking()) {
+        if (cloudBusy || ttsPending != null || isSpeaking() || (tts != null && !ttsReady)) {
             main.postDelayed(ttsShutdown, TTS_IDLE_MS);
             return;
         }
-        tts.shutdown();
-        tts = null;
-        ttsReady = false;
-        ttsKey = "";
+        if (tts != null) {
+            tts.shutdown();
+            tts = null;
+            ttsReady = false;
+            ttsKey = "";
+        }
         ttsPending = null;
+        ttsPendingId = null;
         pendingDone = null;
         pendingDoneId = null;
+        cancelCloudSpeech();
     }
 }
