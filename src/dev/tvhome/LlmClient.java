@@ -15,6 +15,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
@@ -81,6 +83,12 @@ final class LlmClient {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static long openCodeMs;
     private static long openCodeCounter;
+    /** One OpenCode session per conversation, as its CLI keeps one, so the gateway can reuse its cache. */
+    private static String openCodeSession;
+    private static long openCodeSessionAt;
+    private static final long SESSION_IDLE_MS = 10 * 60 * 1000;
+    /** LlmException's message when a Call was aborted or its thread interrupted. */
+    static final String CANCELLED = "Cancelled";
 
     private static final int CONNECT_TIMEOUT_MS = 15 * 1000;
     private static final int READ_TIMEOUT_MS = 90 * 1000;
@@ -161,6 +169,10 @@ final class LlmClient {
     static final class Message {
         String role, text, toolCallId, toolName, imageBase64, imageMime;
         List<ToolCall> toolCalls;
+        /** User turns: facts sent in front of text (clock, app in front) that the user didn't say. */
+        String context;
+        /** Assistant turns: OpenRouter's reasoning_details, sent back so Gemini keeps its thoughts. */
+        JSONArray reasoning;
 
         static Message user(String text) {
             Message m = new Message();
@@ -206,11 +218,108 @@ final class LlmClient {
         final List<ToolCall> toolCalls;
         /** The provider's own word: end_turn, tool_use, max_tokens, stop, tool_calls, length... */
         final String stopReason;
+        /** OpenRouter's reasoning_details, or null. */
+        final JSONArray reasoning;
 
         Reply(String text, List<ToolCall> toolCalls, String stopReason) {
+            this(text, toolCalls, stopReason, null);
+        }
+
+        Reply(String text, List<ToolCall> toolCalls, String stopReason, JSONArray reasoning) {
             this.text = text;
             this.toolCalls = toolCalls;
             this.stopReason = stopReason;
+            this.reasoning = reasoning;
+        }
+
+        /** True when the model stopped because it ran out of output tokens. */
+        boolean cutOff() {
+            return "length".equals(stopReason) || "max_tokens".equals(stopReason);
+        }
+    }
+
+    /**
+     * One chat request and its options. abort() may come from any thread: it closes the connection
+     * at once, so a cancelled or timed-out request stops reading instead of finishing unseen.
+     */
+    static final class Call {
+        /** Words only: the tools stay defined, as the history uses them, but may not be called. */
+        boolean noTools;
+        /** Output token limit for this request; 0 for the default. */
+        int maxTokens;
+        /** Told before each retry, e.g. "Rate limited, trying again in 4 s"; on the request's thread. */
+        volatile Consumer<String> onRetry;
+        private boolean aborted;
+        private Closeable open;
+
+        void abort() {
+            Closeable connection;
+            synchronized (this) {
+                aborted = true;
+                connection = open;
+                open = null;
+                notifyAll();
+            }
+            closeQuietly(connection);
+        }
+
+        synchronized boolean aborted() {
+            return aborted;
+        }
+
+        /** The connection abort() closes; closed at once if the call was already aborted. */
+        void attach(Closeable connection) throws IOException {
+            synchronized (this) {
+                if (!aborted) {
+                    open = connection;
+                    return;
+                }
+            }
+            closeQuietly(connection);
+            throw new IOException("cancelled");
+        }
+
+        synchronized void detach() {
+            open = null;
+        }
+
+        /** Waits before a retry; abort() ends the wait. */
+        synchronized void sleep(long ms) throws LlmException {
+            long end = System.currentTimeMillis() + ms;
+            try {
+                for (long left = ms; !aborted && left > 0; left = end - System.currentTimeMillis()) {
+                    wait(left);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                aborted = true;
+            }
+            if (aborted) {
+                throw new LlmException(0, CANCELLED);
+            }
+        }
+
+        void check() throws LlmException {
+            if (aborted() || Thread.currentThread().isInterrupted()) {
+                throw new LlmException(0, CANCELLED);
+            }
+        }
+
+        void retrying(String what) {
+            Consumer<String> listener = onRetry;
+            if (listener != null) {
+                listener.accept(what);
+            }
+        }
+
+        private static void closeQuietly(Closeable connection) {
+            if (connection != null) {
+                try {
+                    connection.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // Closing is all that's wanted.
+                }
+            }
         }
     }
 
@@ -229,23 +338,36 @@ final class LlmClient {
     /** Blocking; call off the main thread. */
     static Reply chat(Config config, String system, List<Message> messages, List<Tool> tools)
             throws LlmException {
+        return chat(config, system, messages, tools, new Call());
+    }
+
+    /** Blocking; call off the main thread. call may be aborted from any thread. */
+    static Reply chat(Config config, String system, List<Message> messages, List<Tool> tools, Call call)
+            throws LlmException {
         String prompt = system == null ? "" : system;
         List<Message> turns = tidy(messages);
         if (tools == null || tools.isEmpty()) {
-            return send(config, prompt, turns, null, MAX_TOKENS);
+            return send(config, prompt, turns, null, call);
         }
         if (!NO_TOOLS.contains(key(config, config.model))) {
             try {
-                return send(config, prompt, turns, tools, MAX_TOKENS);
+                return send(config, prompt, turns, tools, call);
             } catch (LlmException e) {
-                if (!toolsUnsupported(e)) {
+                // A summary that turns tools off may be refused for tool_choice; that's no reason
+                // to stop offering this model tools.
+                if (call.noTools || !toolsUnsupported(e)) {
                     throw e;
                 }
                 NO_TOOLS.add(key(config, config.model));
             }
         }
-        Reply reply = send(config, prompt + protocol(tools), asText(turns), null, MAX_TOKENS);
+        Reply reply = send(config, prompt + protocol(tools), asText(turns), null, call);
         return fromProtocol(reply, tools);
+    }
+
+    /** A new conversation: OpenCode gets a new session id on the next request. */
+    static synchronized void newConversation() {
+        openCodeSession = null;
     }
 
     /**
@@ -257,7 +379,7 @@ final class LlmClient {
         try {
             if (ANTHROPIC.equals(config.provider)) {
                 JSONArray data = http(config, "GET", anthropicUrl(config, "/models") + "?limit=1000",
-                        anthropicHeaders(config), null).optJSONArray("data");
+                        anthropicHeaders(config), null, null).optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     JSONObject m = data.optJSONObject(i);
                     String id = m == null ? "" : str(m, "id");
@@ -272,7 +394,7 @@ final class LlmClient {
                 }
             } else if (OPENROUTER.equals(config.provider)) {
                 // Public: no key, so a wrong key can't hide the list.
-                JSONArray data = http(config, "GET", base(config) + "/models", attributionHeaders(), null)
+                JSONArray data = http(config, "GET", base(config) + "/models", attributionHeaders(), null, null)
                         .optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     Model model = openRouterModel(data.optJSONObject(i));
@@ -285,7 +407,7 @@ final class LlmClient {
                     }
                 }
             } else if (KILO.equals(config.provider)) {
-                JSONArray data = http(config, "GET", base(config) + "/models", kiloHeaders(config), null)
+                JSONArray data = http(config, "GET", base(config) + "/models", kiloHeaders(config), null, null)
                         .optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     Model model = kiloModel(data.optJSONObject(i));
@@ -298,7 +420,7 @@ final class LlmClient {
                     }
                 }
             } else if (OPENCODE.equals(config.provider)) {
-                JSONArray data = http(config, "GET", openCodeModelsUrl(config), openAiHeaders(config), null)
+                JSONArray data = http(config, "GET", openCodeModelsUrl(config), openAiHeaders(config), null, null)
                         .optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     Model model = openCodeModel(data.optJSONObject(i));
@@ -311,7 +433,7 @@ final class LlmClient {
                     }
                 }
             } else {
-                JSONArray data = http(config, "GET", base(config) + "/models", openAiHeaders(config), null)
+                JSONArray data = http(config, "GET", base(config) + "/models", openAiHeaders(config), null, null)
                         .optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     JSONObject m = data.optJSONObject(i);
@@ -371,43 +493,45 @@ final class LlmClient {
     // --- Requests --------------------------------------------------------------------------------
 
     /** One chat request; asked again without images if the model turns them down. */
-    private static Reply send(Config config, String system, List<Message> turns, List<Tool> tools, int maxTokens)
+    private static Reply send(Config config, String system, List<Message> turns, List<Tool> tools, Call call)
             throws LlmException {
         if (config.model.isEmpty()) {
             throw new LlmException(0, "No model chosen");
         }
         boolean images = hasImage(turns) && !NO_IMAGES.contains(key(config, config.model));
         try {
-            return post(config, system, turns, tools, images, maxTokens);
+            return post(config, system, turns, tools, images, call);
         } catch (LlmException e) {
             if (!images || !imagesUnsupported(e)) {
                 throw e;
             }
             NO_IMAGES.add(key(config, config.model));
-            return post(config, system, turns, tools, false, maxTokens);
+            return post(config, system, turns, tools, false, call);
         }
     }
 
     private static Reply post(Config config, String system, List<Message> turns, List<Tool> tools,
-            boolean images, int maxTokens) throws LlmException {
+            boolean images, Call call) throws LlmException {
+        int maxTokens = call.maxTokens > 0 ? call.maxTokens : MAX_TOKENS;
         try {
             if (ANTHROPIC.equals(config.provider)) {
-                JSONObject body = anthropicBody(config, system, turns, tools, images, maxTokens);
+                JSONObject body = anthropicBody(config, system, turns, tools, images, maxTokens, call.noTools);
                 return anthropicReply(http(config, "POST", anthropicUrl(config, "/messages"),
-                        anthropicHeaders(config), body));
+                        anthropicHeaders(config), body, call));
             }
             if (OPENCODE.equals(config.provider)) {
-                return openCodePost(config, system, turns, tools, images);
+                return openCodePost(config, system, turns, tools, images, call);
             }
             if (OPENAI.equals(config.provider) || OPENROUTER.equals(config.provider)
                     || KILO.equals(config.provider)) {
-                JSONObject body = openAiBody(config, system, turns, tools, images, maxTokens);
+                JSONObject body = openAiBody(config, system, turns, tools, images, maxTokens, call.noTools);
                 Map<String, String> headers = KILO.equals(config.provider) ? kiloHeaders(config)
                         : openAiHeaders(config);
                 if (OPENROUTER.equals(config.provider)) {
                     headers.putAll(attributionHeaders());
                 }
-                return openAiReply(config, http(config, "POST", base(config) + "/chat/completions", headers, body));
+                return openAiReply(config, http(config, "POST", base(config) + "/chat/completions", headers,
+                        body, call));
             }
         } catch (JSONException e) {
             throw new LlmException(0, "Couldn't build the request: " + e.getMessage());
@@ -415,17 +539,23 @@ final class LlmClient {
         throw new LlmException(0, "Unknown provider \"" + config.provider + "\"");
     }
 
-    /** The parsed JSON body. 429 and 5xx are tried twice more, honouring a short Retry-After. */
+    /**
+     * The parsed JSON body. Network errors, 429, 5xx and OpenRouter's 200 with an error inside are
+     * tried twice more, honouring a short Retry-After. call may be null.
+     */
     private static JSONObject http(Config config, String method, String url, Map<String, String> headers,
-            JSONObject body) throws LlmException {
+            JSONObject body, Call call) throws LlmException {
+        Call c = call != null ? call : new Call();
         byte[] payload = body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8);
         String where = url.replaceFirst("^https?://", "").replaceFirst("\\?.*$", "");
         for (int attempt = 0; ; attempt++) {
+            c.check();
             int status;
             String text;
             String retryAfter;
             try {
                 HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+                c.attach(connection::disconnect);
                 connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
                 connection.setReadTimeout(READ_TIMEOUT_MS);
                 connection.setRequestMethod(method);
@@ -449,36 +579,99 @@ final class LlmClient {
                 retryAfter = connection.getHeaderField("Retry-After");
                 text = read(status < 400 ? connection.getInputStream() : connection.getErrorStream());
             } catch (IOException e) {
-                String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                throw fail(config, 0, "Network error for " + where + ": " + why);
+                if (c.aborted()) {
+                    throw new LlmException(0, CANCELLED);
+                }
+                LlmException failure = networkError(config, where, e);
+                if (e instanceof UnknownHostException || attempt >= MAX_RETRIES) {
+                    throw failure;
+                }
+                c.retrying("Connection problem, trying again");
+                c.sleep(1500L << attempt);
+                continue;
+            } finally {
+                c.detach();
             }
             if (status < 400) {
+                JSONObject json;
                 try {
-                    return new JSONObject(text);
+                    json = new JSONObject(text);
                 } catch (JSONException e) {
                     throw fail(config, status, "Not JSON from " + where + ": " + snippet(text));
                 }
+                int inner = payload == null ? 0 : bodyError(json);
+                if (!retryable(inner) || attempt >= MAX_RETRIES) {
+                    return json; // openAiReply reports an error left in it
+                }
+                c.retrying(inner == 429 ? "Rate limited, trying again" : "The model's server had a problem, trying again");
+                c.sleep(2000L << attempt);
+                continue;
             }
-            if ((status == 429 || status >= 500) && attempt < MAX_RETRIES) {
-                long waitMs = 2000L << attempt;
-                int seconds = seconds(retryAfter);
-                if (seconds > MAX_RETRY_AFTER_S) {
-                    throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where
-                            + ", retry in " + seconds + " s)");
-                }
-                if (seconds >= 0) {
-                    waitMs = Math.max(500, seconds * 1000L);
-                }
-                try {
-                    Thread.sleep(waitMs);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new LlmException(0, "Cancelled");
-                }
+            if (retryable(status) && attempt < MAX_RETRIES) {
+                c.sleep(retryWait(config, status, text, retryAfter, where, attempt, c));
                 continue;
             }
             throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where + ")");
         }
+    }
+
+    private static boolean retryable(int status) {
+        return status == 408 || status == 429 || status >= 500;
+    }
+
+    /** How long to wait before retrying a 429 or 5xx; throws when Retry-After asks for too long. */
+    private static long retryWait(Config config, int status, String text, String retryAfter, String where,
+            int attempt, Call call) throws LlmException {
+        long waitMs = 2000L << attempt;
+        int seconds = seconds(retryAfter);
+        if (seconds > MAX_RETRY_AFTER_S) {
+            throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where
+                    + ", retry in " + seconds + " s)");
+        }
+        if (seconds >= 0) {
+            waitMs = Math.max(500, seconds * 1000L);
+        }
+        call.retrying(status == 429 ? "Rate limited, trying again in " + Math.max(1, (waitMs + 500) / 1000) + " s"
+                : "The model's server had a problem, trying again");
+        return waitMs;
+    }
+
+    private static LlmException networkError(Config config, String where, IOException e) {
+        String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        return fail(config, 0, "Network error for " + where + ": " + why);
+    }
+
+    /** The code of an error OpenRouter left in a 200 reply in place of a message, else 0. */
+    private static int bodyError(JSONObject json) {
+        JSONArray choices = json.optJSONArray("choices");
+        JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+        if (choice != null && choice.optJSONObject("message") != null) {
+            return 0;
+        }
+        JSONObject error = json.optJSONObject("error");
+        if (error == null && choice != null) {
+            error = choice.optJSONObject("error");
+        }
+        return error == null ? 0 : errorCode(error);
+    }
+
+    /**
+     * An error object's code as an HTTP status: a number as it is; words about rate limits 429,
+     * about the request itself 400, anything else 502 (worth another try).
+     */
+    private static int errorCode(JSONObject error) {
+        Object code = error.opt("code");
+        if (code instanceof Number) {
+            return ((Number) code).intValue();
+        }
+        String words = (str(error, "code") + " " + str(error, "type") + " " + str(error, "message"))
+                .toLowerCase(Locale.ROOT).replace('_', ' ');
+        if (words.contains("rate limit") || words.contains("ratelimit") || words.contains("too many requests")
+                || words.contains("quota") || words.contains("usage limit") || words.contains("usagelimit")) {
+            return 429;
+        }
+        return words.contains("context") || words.contains("invalid") || words.contains("unsupported")
+                || words.contains("not supported") ? 400 : 502;
     }
 
     // --- OpenCode --------------------------------------------------------------------------------
@@ -489,69 +682,82 @@ final class LlmClient {
      * prompt. Its TLS ClientHello is checked too; openCodeConnect matches it with Conscrypt.
      */
     private static Reply openCodePost(Config config, String system, List<Message> turns, List<Tool> tools,
-            boolean images) throws LlmException {
+            boolean images, Call call) throws LlmException {
         try {
             JSONObject body = openAiBody(config, openCodeSystem(system), turns, openCodeTools(tools), images,
-                    MAX_TOKENS);
+                    MAX_TOKENS, call.noTools);
             body.put("stream", true).put("stream_options", new JSONObject().put("include_usage", true))
                     .put("store", false);
-            String session = openCodeSessionId();
-            return openCodeStream(config, base(config) + "/chat/completions", openCodeHeaders(config, session), body);
+            String session = openCodeSession();
+            return openCodeStream(config, base(config) + "/chat/completions", openCodeHeaders(config, session),
+                    body, call);
         } catch (JSONException e) {
             throw new LlmException(0, "Couldn't build the request: " + e.getMessage());
         }
     }
 
-    private static Reply openCodeStream(Config config, String url, Map<String, String> headers, JSONObject body)
-            throws LlmException {
+    /**
+     * Network errors, 429, 5xx, an error event in the stream, a stream cut off before its end and a
+     * 200 with no stream at all are tried twice more.
+     */
+    private static Reply openCodeStream(Config config, String url, Map<String, String> headers, JSONObject body,
+            Call call) throws LlmException {
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
         String where = url.replaceFirst("^https?://", "").replaceFirst("\\?.*$", "");
         for (int attempt = 0; ; attempt++) {
+            call.check();
             RawResponse response = null;
+            long waitMs;
             try {
-                response = openCodeRequest(url, headers, payload);
+                response = openCodeRequest(url, headers, payload, call);
                 int status = response.status;
                 if (status < 400) {
-                    return openCodeReply(config, response, where);
-                }
-                String text = read(response.body);
-                String retryAfter = response.headers.get("retry-after");
-                if ((status == 429 || status >= 500) && attempt < MAX_RETRIES) {
-                    long waitMs = 2000L << attempt;
-                    int seconds = seconds(retryAfter);
-                    if (seconds > MAX_RETRY_AFTER_S) {
-                        throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where
-                                + ", retry in " + seconds + " s)");
-                    }
-                    if (seconds >= 0) {
-                        waitMs = Math.max(500, seconds * 1000L);
-                    }
                     try {
-                        Thread.sleep(waitMs);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new LlmException(0, "Cancelled");
+                        return openCodeReply(config, response, where);
+                    } catch (LlmException e) {
+                        if (call.aborted()) {
+                            throw new LlmException(0, CANCELLED);
+                        }
+                        if (!retryable(e.status) || attempt >= MAX_RETRIES) {
+                            throw e;
+                        }
+                        waitMs = 2000L << attempt;
+                        call.retrying(e.status == 429 ? "Rate limited, trying again"
+                                : "The model's server had a problem, trying again");
                     }
-                    continue;
+                } else {
+                    String text = read(response.body);
+                    if (!retryable(status) || attempt >= MAX_RETRIES) {
+                        throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where + ")");
+                    }
+                    waitMs = retryWait(config, status, text, response.headers.get("retry-after"), where, attempt, call);
                 }
-                throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where + ")");
             } catch (IOException e) {
-                String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                throw fail(config, 0, "Network error for " + where + ": " + why);
+                if (call.aborted()) {
+                    throw new LlmException(0, CANCELLED);
+                }
+                if (e instanceof UnknownHostException || attempt >= MAX_RETRIES) {
+                    throw networkError(config, where, e);
+                }
+                waitMs = 1500L << attempt;
+                call.retrying("Connection problem, trying again");
             } finally {
                 if (response != null) {
                     response.close();
                 }
+                call.detach();
             }
+            call.sleep(waitMs);
         }
     }
 
     /** Opens one OpenCode request. HTTPS uses a raw TLS socket so Conscrypt's ClientHello matches Bun's. */
-    private static RawResponse openCodeRequest(String url, Map<String, String> headers, byte[] payload)
+    private static RawResponse openCodeRequest(String url, Map<String, String> headers, byte[] payload, Call call)
             throws IOException {
         URL u = new URL(url);
         if (!"https".equals(u.getProtocol())) {
             HttpURLConnection c = (HttpURLConnection) u.openConnection();
+            call.attach(c::disconnect);
             c.setConnectTimeout(CONNECT_TIMEOUT_MS);
             c.setReadTimeout(READ_TIMEOUT_MS);
             c.setRequestMethod("POST");
@@ -591,6 +797,7 @@ final class LlmClient {
         SSLSocket socket = (SSLSocket) factory.createSocket();
         boolean ok = false;
         try {
+            call.attach(socket);
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(READ_TIMEOUT_MS);
             SSLParameters params = socket.getSSLParameters();
@@ -679,7 +886,11 @@ final class LlmClient {
         }
     }
 
-    /** Reads an SSE stream (or a plain JSON reply from a relay) into one Reply. */
+    /**
+     * Reads an SSE stream (or a plain JSON reply from a relay) into one Reply. A body with no events
+     * (an HTML page from a proxy, say) fails as 502 and a stream cut off before it finished throws
+     * IOException, so both are tried again.
+     */
     private static Reply openCodeReply(Config config, RawResponse response, String where)
             throws IOException, LlmException {
         InputStream source = response.body == null ? new java.io.ByteArrayInputStream(new byte[0]) : response.body;
@@ -688,7 +899,7 @@ final class LlmClient {
         in.mark(4096);
         int first = in.read();
         if (first == -1) {
-            throw fail(config, response.status, "Empty reply from " + where);
+            throw fail(config, 502, "Empty reply from " + where);
         }
         in.reset();
         if (first == '{' || first == '[') {
@@ -696,13 +907,17 @@ final class LlmClient {
             try {
                 return openAiReply(config, new JSONObject(text));
             } catch (JSONException e) {
-                throw fail(config, response.status, "Not JSON from " + where + ": " + snippet(text));
+                throw fail(config, 502, "Not JSON from " + where + ": " + snippet(text));
             }
         }
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder text = new StringBuilder();
         Map<Integer, StreamedCall> calls = new TreeMap<>();
+        JSONArray reasoning = new JSONArray();
+        StringBuilder other = new StringBuilder();
         String finish = "";
+        int events = 0;
+        boolean done = false;
         int total = 0;
         String line;
         while ((line = reader.readLine()) != null) {
@@ -714,6 +929,9 @@ final class LlmClient {
                 line = line.substring(1);
             }
             if (!line.startsWith("data:")) {
+                if (other.length() < 300 && !line.startsWith(":") && !line.startsWith("event:")) {
+                    other.append(line).append(' ');
+                }
                 continue;
             }
             String data = line.substring(5).trim();
@@ -721,6 +939,7 @@ final class LlmClient {
                 continue;
             }
             if ("[DONE]".equals(data)) {
+                done = true;
                 break;
             }
             JSONObject chunk;
@@ -729,9 +948,10 @@ final class LlmClient {
             } catch (JSONException e) {
                 continue;
             }
-            if (chunk.optJSONObject("error") != null) {
-                throw fail(config, chunk.optJSONObject("error").optInt("code", 502),
-                        errorText(chunk.toString()));
+            events++;
+            JSONObject error = chunk.optJSONObject("error");
+            if (error != null) {
+                throw fail(config, errorCode(error), errorText(chunk.toString()));
             }
             JSONArray choices = chunk.optJSONArray("choices");
             JSONObject choice = choices == null ? null : choices.optJSONObject(0);
@@ -755,6 +975,7 @@ final class LlmClient {
             } else if (content instanceof JSONArray) {
                 text.append(content(content));
             }
+            mergeReasoning(reasoning, delta.optJSONArray("reasoning_details"));
             JSONArray toolCalls = delta.optJSONArray("tool_calls");
             for (int i = 0; toolCalls != null && i < toolCalls.length(); i++) {
                 JSONObject call = toolCalls.optJSONObject(i);
@@ -770,6 +991,10 @@ final class LlmClient {
                 String id = str(call, "id");
                 if (!id.isEmpty()) {
                     streamed.id = id;
+                }
+                JSONObject extra = call.optJSONObject("extra_content");
+                if (extra != null) {
+                    streamed.extra = extra; // Gemini's thought_signature
                 }
                 JSONObject function = call.optJSONObject("function");
                 if (function == null) {
@@ -787,14 +1012,69 @@ final class LlmClient {
                 }
             }
         }
+        if (events == 0) {
+            throw fail(config, 502, "No reply from " + where + (other.length() == 0 ? "" : ": " + snippet(other.toString())));
+        }
+        if (!done && finish.isEmpty()) {
+            throw new IOException("the reply stream ended early");
+        }
         List<ToolCall> toolCalls = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
         for (StreamedCall call : calls.values()) {
             if (!call.name.isEmpty()) {
-                toolCalls.add(new ToolCall(or(call.id, newId()), call.name,
-                        call.args.length() == 0 ? "{}" : call.args.toString()));
+                toolCalls.add(new ToolCall(uniqueId(ids, call.id), call.name,
+                        call.args.length() == 0 ? "{}" : call.args.toString(), call.extra));
             }
         }
-        return new Reply(stripThink(text.toString()), toolCalls, finish);
+        return new Reply(stripThink(text.toString()), toolCalls, finish, reasoning.length() == 0 ? null : reasoning);
+    }
+
+    /** id, or a new one when it is missing or the reply already used it (some servers repeat ids). */
+    private static String uniqueId(Set<String> used, String id) {
+        String unique = id == null || id.isEmpty() || used.contains(id) ? newId() : id;
+        used.add(unique);
+        return unique;
+    }
+
+    /**
+     * Adds streamed reasoning_details pieces to into. Pieces with the same index are one item: their
+     * text, summary and data append, other fields (signature, id, format) take the latest value.
+     */
+    private static void mergeReasoning(JSONArray into, JSONArray pieces) {
+        for (int i = 0; pieces != null && i < pieces.length(); i++) {
+            JSONObject piece = pieces.optJSONObject(i);
+            if (piece == null) {
+                continue;
+            }
+            JSONObject same = null;
+            if (piece.has("index")) {
+                for (int j = 0; j < into.length() && same == null; j++) {
+                    JSONObject item = into.optJSONObject(j);
+                    if (item != null && item.optInt("index", -1) == piece.optInt("index", -2)
+                            && str(item, "type").equals(str(piece, "type"))) {
+                        same = item;
+                    }
+                }
+            }
+            if (same == null) {
+                into.put(piece);
+                continue;
+            }
+            try {
+                for (java.util.Iterator<String> keys = piece.keys(); keys.hasNext(); ) {
+                    String key = keys.next();
+                    Object value = piece.opt(key);
+                    boolean appends = "text".equals(key) || "summary".equals(key) || "data".equals(key);
+                    if (appends && value instanceof String && same.opt(key) instanceof String) {
+                        same.put(key, same.getString(key) + value);
+                    } else if (value != null && value != JSONObject.NULL) {
+                        same.put(key, value);
+                    }
+                }
+            } catch (JSONException ignored) {
+                // A key that can't be set is left as it was.
+            }
+        }
     }
 
     private static String openCodeSystem(String system) {
@@ -849,6 +1129,16 @@ final class LlmClient {
         headers.put("x-session-affinity", session);
         headers.put("x-session-id", session);
         return headers;
+    }
+
+    /** The conversation's session id, new after newConversation() or 10 minutes without a request. */
+    private static synchronized String openCodeSession() {
+        long now = System.currentTimeMillis();
+        if (openCodeSession == null || now - openCodeSessionAt > SESSION_IDLE_MS) {
+            openCodeSession = openCodeSessionId();
+        }
+        openCodeSessionAt = now;
+        return openCodeSession;
     }
 
     /**
@@ -931,6 +1221,7 @@ final class LlmClient {
     private static final class StreamedCall {
         String id = "", name = "";
         final StringBuilder args = new StringBuilder();
+        JSONObject extra;
     }
 
     /** Decoded HTTP chunked transfer encoding. */
@@ -1158,6 +1449,9 @@ final class LlmClient {
             if (empty || out.isEmpty() && !"user".equals(m.role)) {
                 continue;
             }
+            if ("user".equals(m.role) && m.context != null && !m.context.isEmpty()) {
+                m = asUser(m, m.context + "\n\n" + text(m)); // a copy: the history keeps the user's words
+            }
             out.add(m);
             if (calls && "assistant".equals(m.role)) {
                 for (ToolCall call : m.toolCalls) {
@@ -1218,10 +1512,11 @@ final class LlmClient {
     // --- Anthropic -------------------------------------------------------------------------------
 
     private static JSONObject anthropicBody(Config config, String system, List<Message> turns, List<Tool> tools,
-            boolean images, int maxTokens) throws JSONException {
+            boolean images, int maxTokens, boolean noTools) throws JSONException {
         JSONArray messages = new JSONArray();
         String lastRole = null;
         JSONArray content = null;
+        JSONArray lastAssistant = null;
         for (Message m : turns) {
             String role = "assistant".equals(m.role) ? "assistant" : "user";
             JSONArray blocks = new JSONArray();
@@ -1260,21 +1555,31 @@ final class LlmClient {
                 messages.put(new JSONObject().put("role", role).put("content", content));
                 lastRole = role;
             }
+            if ("assistant".equals(role)) {
+                lastAssistant = content;
+            }
         }
         JSONObject body = new JSONObject().put("model", config.model).put("max_tokens", maxTokens);
-        // Claude Code relays answer 429 "rate_limit_error" unless the first system block is Claude
-        // Code's identity line; Anthropic's own API and other proxies take it as plain text.
-        JSONArray systemBlocks = new JSONArray().put(textBlock(CLAUDE_CODE_IDENTITY));
+        JSONArray systemBlocks = new JSONArray();
+        // Claude Code relays and OAuth tokens answer 429 "rate_limit_error" unless the first system
+        // block is Claude Code's identity line. Anthropic's own API with a key doesn't need it, and
+        // there it would make the model think it is Claude Code.
+        if (config.bearer || !base(config).contains("api.anthropic.com")) {
+            systemBlocks.put(textBlock(CLAUDE_CODE_IDENTITY));
+        }
         if (!system.isEmpty()) {
             systemBlocks.put(textBlock(system));
         }
-        // Prompt caching: every step re-sends the system prompt, the tools and the conversation so
-        // far (about 9k tokens), so their ends are marked and later steps read them from cache.
-        // Servers without caching ignore the marks.
+        // Prompt caching. Tools come before the system prompt in the cached prefix, so one mark at
+        // the end of the system prompt covers both; it stays the same for a whole conversation.
+        // The second mark goes on the last assistant turn: AgentLoop shortens tool results one step
+        // after they arrive, so a mark after the newest results would never be read, while the
+        // prefix up to the last assistant turn is what the next step sends again. Servers without
+        // caching ignore the marks.
         cacheMark(systemBlocks);
         body.put("system", systemBlocks);
-        if (messages.length() > 0) {
-            cacheMark(messages.getJSONObject(messages.length() - 1).getJSONArray("content"));
+        if (lastAssistant != null) {
+            cacheMark(lastAssistant);
         }
         body.put("messages", messages);
         if (tools != null) {
@@ -1283,8 +1588,10 @@ final class LlmClient {
                 list.put(new JSONObject().put("name", tool.name).put("description", or(tool.description, tool.name))
                         .put("input_schema", schema(tool)));
             }
-            cacheMark(list);
             body.put("tools", list);
+            if (noTools) {
+                body.put("tool_choice", new JSONObject().put("type", "none"));
+            }
         }
         return body;
     }
@@ -1345,7 +1652,11 @@ final class LlmClient {
     // --- OpenAI and OpenRouter -------------------------------------------------------------------
 
     private static JSONObject openAiBody(Config config, String system, List<Message> turns, List<Tool> tools,
-            boolean images, int maxTokens) throws JSONException {
+            boolean images, int maxTokens, boolean noTools) throws JSONException {
+        // OpenRouter-style gateways need the reasoning back with tool calls (Gemini 3 fails without
+        // it); other servers never sent any and may reject the field.
+        boolean reasoning = OPENROUTER.equals(config.provider) || KILO.equals(config.provider)
+                || OPENCODE.equals(config.provider);
         JSONArray messages = new JSONArray();
         if (!system.isEmpty()) {
             messages.put(new JSONObject().put("role", "system").put("content", system));
@@ -1383,6 +1694,9 @@ final class LlmClient {
                 } else {
                     message.put("content", text(m));
                 }
+                if (reasoning && m.reasoning != null) {
+                    message.put("reasoning_details", m.reasoning);
+                }
                 messages.put(message);
             } else if (images && m.imageBase64 != null) {
                 messages.put(new JSONObject().put("role", "user").put("content", parts(text(m), m)));
@@ -1401,7 +1715,7 @@ final class LlmClient {
                         .put("name", tool.name).put("description", or(tool.description, tool.name))
                         .put("parameters", schema(tool))));
             }
-            body.put("tools", list).put("tool_choice", "auto");
+            body.put("tools", list).put("tool_choice", noTools ? "none" : "auto");
         }
         // OpenRouter reserves credit for max_tokens, by default the model's whole output limit. OpenAI's
         // own newer models refuse max_tokens, so plain OpenAI-compatible requests leave it out.
@@ -1430,11 +1744,12 @@ final class LlmClient {
             if (error == null && choice != null) {
                 error = choice.optJSONObject("error");
             }
-            int status = error == null ? 0 : error.optInt("code", 502);
+            int status = error == null ? 0 : errorCode(error);
             throw fail(config, status, error == null ? "Reply had no message: " + snippet(json.toString())
                     : errorText(json.toString()));
         }
         List<ToolCall> calls = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
         JSONArray toolCalls = message.optJSONArray("tool_calls");
         for (int i = 0; toolCalls != null && i < toolCalls.length(); i++) {
             JSONObject call = toolCalls.optJSONObject(i);
@@ -1446,10 +1761,16 @@ final class LlmClient {
             Object args = function.opt("arguments");
             String argsJson = args instanceof JSONObject ? args.toString()
                     : args instanceof String && !((String) args).trim().isEmpty() ? (String) args : "{}";
-            calls.add(new ToolCall(or(str(call, "id"), newId()), str(function, "name"), argsJson,
+            calls.add(new ToolCall(uniqueId(ids, str(call, "id")), str(function, "name"), argsJson,
                     call.optJSONObject("extra_content")));
         }
-        return new Reply(stripThink(content(message.opt("content"))), calls, str(choice, "finish_reason"));
+        String text = stripThink(content(message.opt("content")));
+        if (text.isEmpty() && calls.isEmpty()) {
+            text = str(message, "refusal").trim();
+        }
+        JSONArray reasoning = message.optJSONArray("reasoning_details");
+        return new Reply(text, calls, str(choice, "finish_reason"),
+                reasoning == null || reasoning.length() == 0 ? null : reasoning);
     }
 
     /** Message content as text: a string, null, or a list of parts. */
