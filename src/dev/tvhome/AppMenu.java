@@ -199,20 +199,21 @@ final class AppMenu {
 
     /** Quick toggles from holding OK on the gear: sleep timer, next theme, system settings. */
     static void showQuickSettings(Activity activity, Runnable onChanged) {
-        long left = Prefs.sleepDeadline(activity) - System.currentTimeMillis();
+        Scheduler.Job sleep = Scheduler.sleepJob(activity);
+        long left = sleep == null ? 0 : sleep.at - System.currentTimeMillis();
         String note = null;
         Map<String, Runnable> items = new LinkedHashMap<>();
         if (left > 0) {
             long minutes = Math.max(1, (left + 59999) / 60000);
             note = "Sleep timer: " + minutes + " min left";
             items.put("Turn off sleep timer", () -> {
-                Prefs.setSleepDeadline(activity, 0);
+                Scheduler.setSleep(activity, 0);
                 onChanged.run();
             });
         }
         for (int minutes : new int[]{15, 30, 60}) {
             items.put("Sleep timer: " + minutes + " min", () -> {
-                Prefs.setSleepDeadline(activity, System.currentTimeMillis() + minutes * 60000L);
+                Scheduler.setSleep(activity, minutes);
                 onChanged.run();
             });
         }

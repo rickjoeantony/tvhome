@@ -174,6 +174,16 @@ final class QuickCommands {
         };
     }
 
+    /**
+     * True for a short reply that is more likely an answer to the assistant's question than a
+     * command: "thirty", "the HD one", "stop". "channel 755" or "volume up" still say what they are.
+     */
+    static boolean looksLikeAnswer(String request) {
+        String text = normalize(request);
+        return text.split(" ").length <= 3
+                && !text.matches("(?:channel|tune|volume|mute|unmute|open|launch|start|put on) .*");
+    }
+
     /** A tool result that means the request should go to the model instead. */
     static boolean failed(String result) {
         return result == null || result.startsWith("Error") || result.startsWith("No ");

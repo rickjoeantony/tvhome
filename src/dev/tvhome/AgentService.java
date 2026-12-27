@@ -74,6 +74,7 @@ public class AgentService extends AccessibilityService {
     private AgentOverlay overlay;
     private AssistantBubble bubble;
     private long captureSince;
+    private boolean swallowBackUp;
     /** Held here: SharedPreferences keeps its listeners weakly. */
     private final SharedPreferences.OnSharedPreferenceChangeListener keysChanged = (prefs, key) -> {
         if (key == null || key.startsWith("assist_")) {
@@ -102,6 +103,7 @@ public class AgentService extends AccessibilityService {
         getSharedPreferences("assistant", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(keysChanged);
         refreshBubble();
         Scheduler.rearm(this);
+        VoiceInput.restoreMuteIfNeeded(this); // the process died while the mic had the TV muted
     }
 
     @Override
@@ -194,6 +196,9 @@ public class AgentService extends AccessibilityService {
         } else {
             captureSince = 0;
         }
+        if (code == KeyEvent.KEYCODE_BACK && !typed && backStopsReply(event)) {
+            return true;
+        }
         // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app. A
         // navigation key is never the assistant's, whatever the saved binding says.
         if (typed || !bindableKey(code)) {
@@ -209,6 +214,26 @@ public class AgentService extends AccessibilityService {
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             openAssistant();
         }
+        return true;
+    }
+
+    /**
+     * With the panel closed and no run working, the remote's BACK first stops a spoken reply (and a
+     * pending Live conversation turn) instead of reaching the app. Its UP is swallowed too.
+     */
+    private boolean backStopsReply(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean swallow = swallowBackUp;
+            swallowBackUp = false;
+            return swallow;
+        }
+        AgentLoop loop = AgentLoop.get(this);
+        if (event.getRepeatCount() != 0 || AssistantActivity.showing() || loop.runningRequest() != null
+                || !(loop.isSpeaking() || AssistantActivity.Relay.handoffPending())) {
+            return false;
+        }
+        loop.stopSpeaking(); // also cancels the Live conversation handoff
+        swallowBackUp = true;
         return true;
     }
 

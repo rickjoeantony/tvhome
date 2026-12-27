@@ -88,7 +88,6 @@ public class HomeActivity extends Activity {
     /** Package scans, usage stats, the channel list and app art, one job at a time off the main thread. */
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> new Thread(r, "home"));
     /** String extra for AssistantActivity: a request to run as if it had been spoken. */
-    private static final String EXTRA_REQUEST = "request";
     /** A new Home waits this long for loadHome (channel names, apps) before showing Live TV without them. */
     private static final long FIRST_ROWS_WAIT_MS = 500;
     /** Set while Home recreates itself after Settings: the new instance skips the slide-in. */
@@ -358,6 +357,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        VoiceInput.restoreMuteIfNeeded(this);
         if (!Theme.current(this).id.equals(theme.id)) {
             recreateKeepingFocus(); // the assistant's set_theme changed it while Home was hidden
             return;
@@ -1539,14 +1539,14 @@ public class HomeActivity extends Activity {
         return chip;
     }
 
-    /** Opens the assistant listening, or with request to run (AssistantActivity reads EXTRA_REQUEST). */
+    /** Opens the assistant listening, or with request to run (AssistantActivity.EXTRA_REQUEST). */
     private void ask(String request) {
         dismissTips();
         Intent intent = new Intent(this, AssistantActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (request == null) {
             intent.putExtra(AssistantActivity.EXTRA_VOICE, true);
         } else {
-            intent.putExtra(EXTRA_REQUEST, request);
+            intent.putExtra(AssistantActivity.EXTRA_REQUEST, request);
         }
         try {
             startActivity(intent);

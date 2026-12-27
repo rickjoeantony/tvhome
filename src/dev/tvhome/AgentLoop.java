@@ -209,7 +209,6 @@ final class AgentLoop {
     private long lastProgressAt;
     private String lastAction = "";
     private String lastProgress = "";
-    private volatile boolean retryPending;
     private final Runnable progressTicker = new Runnable() {
         @Override
         public void run() {
@@ -313,7 +312,9 @@ final class AgentLoop {
     private boolean instant(int run, String request, Listener listener, List<LlmClient.Message> tried) {
         QuickCommands.Match match;
         try {
-            match = AgentPrefs.instantCommands(app) && !awaitingAnswer()
+            boolean answering = awaitingAnswer()
+                    && (question != null || QuickCommands.looksLikeAnswer(request));
+            match = AgentPrefs.instantCommands(app) && !answering
                     ? QuickCommands.parse(request, QuickCommands.catalog(app)) : null;
         } catch (RuntimeException e) {
             Log.w(TAG, "Instant command parsing failed", e);
@@ -478,6 +479,9 @@ final class AgentLoop {
             history.clear();
             lastTurnAt = 0;
         }
+        if (tools != null) {
+            tools.clearTaint(); // a new chat starts without the last one's untrusted screen
+        }
         LlmClient.newConversation();
     }
 
@@ -570,8 +574,7 @@ final class AgentLoop {
                 boolean retry = state.retry;
                 state.retry = false;
                 String firstTool = calls.get(0).name;
-                boolean screenRead = "Reading the screen".equals(action) || "update_plan".equals(firstTool)
-                        || "ask_user".equals(firstTool);
+                boolean screenRead = quietTool(firstTool);
                 String progress = progressLine(reply.text);
                 if (progress.isEmpty()) {
                     progress = retry ? "That didn't work, let me try another way."
@@ -1227,6 +1230,14 @@ final class AgentLoop {
         context.append("\nVoice input language: ").append(tag.isEmpty()
                 ? "the TV's (" + Locale.getDefault().toLanguageTag() + ")"
                 : AgentPrefs.SPEECH_LANGUAGE_NAMES[indexOf(AgentPrefs.SPEECH_LANGUAGES, tag)] + " (" + tag + ")");
+        String spoke = VoiceInput.lastDetectedLanguage();
+        if (!spoke.isEmpty()) {
+            context.append("\nThe speech recognizer heard: ").append(spoke);
+        }
+        List<String> recent = Prefs.recentChannels(app);
+        if (!recent.isEmpty() && !recent.get(0).isEmpty()) {
+            context.append("\nLast channel tuned from TV Home: ").append(recent.get(0));
+        }
         // The user may move and rename the card, which get_screen's own note can't know.
         context.append("\nYour own status card on screen is headed ").append(name.toUpperCase(Locale.ROOT))
                 .append(", in the ").append(AgentPrefs.overlayCorner(app).replace('_', ' '))
@@ -1301,7 +1312,35 @@ final class AgentLoop {
             case "adb_shell": return "Running a system command";
             case "wait": return "Waiting";
             case "set_theme": return "Changing the theme";
+            case "read_tv_manual": return "Checking the manual";
+            case "load_skill": return "Checking how to do it";
+            case "save_skill": return "Saving how to do it";
+            case "delete_skill": return "Deleting a saved skill";
+            case "focus_element": return "Moving to " + or(quoted(arg(a, "text")), "an item");
+            case "wait_for": return "Waiting for " + or(quoted(arg(a, "text")), "the screen");
+            case "now_playing": return "Checking what's playing";
+            case "schedule": return "Scheduling it";
+            case "list_schedule": return "Checking the schedule";
+            case "cancel_schedule": return "Cancelling a scheduled item";
+            case "update_plan": return "Planning";
+            case "ask_user": return "Asking you";
             default: return capitalised(or(tool, "Working").replace('_', ' '));
+        }
+    }
+
+    /** Steps not worth a spoken "Okay, ..." line: reading, planning, asking. */
+    private static boolean quietTool(String tool) {
+        switch (tool == null ? "" : tool) {
+            case "get_screen":
+            case "read_tv_manual":
+            case "load_skill":
+            case "update_plan":
+            case "ask_user":
+            case "list_schedule":
+            case "now_playing":
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -2077,7 +2116,6 @@ final class AgentLoop {
             lastProgressAt = 0;
             lastAction = "";
             lastProgress = "";
-            retryPending = false;
             main.removeCallbacks(progressTicker);
             main.postDelayed(progressTicker, PROGRESS_FIRST_MS);
         });

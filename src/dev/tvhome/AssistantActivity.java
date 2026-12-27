@@ -59,6 +59,7 @@ public class AssistantActivity extends Activity {
     /** AgentLoop's ask_user: show and speak its question, then listen for the answer. */
     static final String EXTRA_ASK = "ask";
     static final String EXTRA_LIVE = "live_followup";
+    static final String EXTRA_REQUEST = "request";
     /** How long an automatic live follow-up waits for speech before closing the session. */
     private static final long LIVE_IDLE_MS = 25000;
     /** A live handoff whose reply never starts to sound waits this long before listening anyway. */
@@ -174,10 +175,13 @@ public class AssistantActivity extends Activity {
         Intent intent = getIntent();
         confirmOnly = intent.getBooleanExtra(EXTRA_CONFIRM, false);
         liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
+        String asked = takeRequest(intent);
         if (confirmOnly) {
             showConfirm();
         } else if (intent.getBooleanExtra(EXTRA_ASK, false)) {
             showQuestion();
+        } else if (asked != null) {
+            submit(asked);
         } else if (wantsVoice(intent)) {
             takeFocus(speakButton);
             if (liveFollowUp || AgentPrefs.listenOnOpen(this)) {
@@ -208,13 +212,23 @@ public class AssistantActivity extends Activity {
             return;
         }
         liveFollowUp = intent.getBooleanExtra(EXTRA_LIVE, false);
+        String asked = takeRequest(intent);
         if (intent.getBooleanExtra(EXTRA_CONFIRM, false)) {
             showConfirm();
         } else if (intent.getBooleanExtra(EXTRA_ASK, false)) {
             showQuestion();
+        } else if (asked != null) {
+            submit(asked);
         } else if (wantsVoice(intent)) {
             voiceKey();
         }
+    }
+
+    /** A request handed over by Home's suggestion chips; removed so a recreate doesn't run it twice. */
+    private static String takeRequest(Intent intent) {
+        String request = intent.getStringExtra(EXTRA_REQUEST);
+        intent.removeExtra(EXTRA_REQUEST);
+        return request == null || request.trim().isEmpty() ? null : request.trim();
     }
 
     private static boolean wantsVoice(Intent intent) {
@@ -1445,6 +1459,11 @@ public class AssistantActivity extends Activity {
     }
 
     /** Sends a run's progress to the open panel, else AgentService's overlay, else a toast. */
+    /** True while the panel is on screen and handles BACK itself. */
+    static boolean showing() {
+        return Relay.panel() != null;
+    }
+
     static final class Relay implements AgentLoop.Listener {
 
         private final Context app;
