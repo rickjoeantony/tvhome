@@ -552,7 +552,8 @@ public class AssistantActivity extends Activity {
                 if (!heard) {
                     setTranscript("Speak now", theme.accentText, 26);
                 }
-                hint.setText(PROMPT);
+                String asked = AgentLoop.get(this).pendingQuestion();
+                hint.setText(asked != null ? "Answering: " + asked : PROMPT);
                 if (was != VOICE_LISTENING && was != VOICE_HEARING && AgentPrefs.listenChime(this)) {
                     chime();
                 }

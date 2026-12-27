@@ -246,7 +246,7 @@ final class Scheduler {
             if (!awake) {
                 Log.i(TAG, "Skipped a scheduled " + job.kind + ": the TV was off");
             } else if (REMINDER.equals(job.kind)) {
-                tell(c, job.text);
+                tell(c, "Reminder: " + job.text);
             } else {
                 AgentLoop.get(c).run(job.text, new AssistantActivity.Relay(c.getApplicationContext(), job.text));
             }

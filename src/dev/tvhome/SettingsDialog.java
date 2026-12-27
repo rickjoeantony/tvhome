@@ -1273,6 +1273,22 @@ final class SettingsDialog {
         focus(rows, null);
     }
 
+    /** "live_tv" as "Live TV": the name the model uses, readable on a settings row. */
+    private static String skillLabel(String name) {
+        StringBuilder label = new StringBuilder();
+        for (String word : name.split("[_-]+")) {
+            if (word.isEmpty()) {
+                continue;
+            }
+            if (label.length() > 0) {
+                label.append(' ');
+            }
+            label.append(word.equals("tv") ? "TV" : label.length() == 0
+                    ? Character.toUpperCase(word.charAt(0)) + word.substring(1) : word);
+        }
+        return label.length() == 0 ? name : label.toString();
+    }
+
     private static String sarvamVoiceName(String id) {
         int index = indexOf(SARVAM_VOICES, id == null ? "" : id);
         return index < 0 ? id : SARVAM_VOICE_NAMES[index];
@@ -1592,7 +1608,7 @@ final class SettingsDialog {
                     groupLabel(rows, groups[i]);
                     labelled = true;
                 }
-                link(rows, skill.name, skill.description, "", () -> showSkill(skill.name));
+                link(rows, skillLabel(skill.name), skill.description, "", () -> showSkill(skill.name));
             }
         }
         rows.addView(line("Add your own from a computer: tools/assistant-config.sh skill add NAME FILE.md"
@@ -1608,7 +1624,7 @@ final class SettingsDialog {
             showSkills();
             return;
         }
-        LinearLayout rows = page(skill.name, () -> showSkill(name), this::showSkills);
+        LinearLayout rows = page(skillLabel(skill.name), () -> showSkill(name), this::showSkills);
         rows.addView(line(skill.description, 16, theme.text));
         if (!Skills.BUILT_IN.equals(skill.source)) {
             row(rows, null, "Delete", Skills.LEARNED.equals(skill.source) ? "Learned by the assistant"
@@ -2213,6 +2229,8 @@ final class SettingsDialog {
             case "Custom instructions": return "Your own rules, added to every request";
             case "Assistant accent": return "The assistant's highlight colour";
             case "Skills": return "Know-how the assistant loads when a request needs it";
+            case "Scheduled": return "Sleep timer, reminders and requests set for later";
+            case "Test voice": return "Check the microphone, the recognizer and the reply voice";
             case "Delete skill": return "Remove a skill you added or the assistant learned";
             default: return "";
         }
