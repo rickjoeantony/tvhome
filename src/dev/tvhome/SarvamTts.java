@@ -121,12 +121,12 @@ final class SarvamTts {
         HttpURLConnection connection = (HttpURLConnection) new URL(URL).openConnection();
         try {
             connection.setConnectTimeout(5000);
-            connection.setReadTimeout(20000);
+            connection.setReadTimeout(10000); // Sarvam takes 1 to 7 s; past 10 the TV voice beats silence
             connection.setRequestMethod("POST");
             connection.setRequestProperty("api-subscription-key", key);
             connection.setRequestProperty("Content-Type", "application/json");
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("User-Agent", "TVHome/2.20 (Android)");
+            connection.setRequestProperty("User-Agent", "TVHome/2.21 (Android)");
             connection.setDoOutput(true);
             connection.setFixedLengthStreamingMode(payload.length);
             try (OutputStream out = connection.getOutputStream()) {

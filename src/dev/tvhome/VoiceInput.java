@@ -1495,7 +1495,7 @@ final class VoiceInput {
         connection.setRequestProperty("api-subscription-key", key);
         connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
         connection.setRequestProperty("Accept", "application/json");
-        connection.setRequestProperty("User-Agent", "TVHome/2.20 (Android)");
+        connection.setRequestProperty("User-Agent", "TVHome/2.21 (Android)");
         connection.setDoOutput(true);
         connection.setFixedLengthStreamingMode(payload.length);
         try (OutputStream out = connection.getOutputStream()) {
