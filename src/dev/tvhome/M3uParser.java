@@ -52,9 +52,10 @@ final class M3uParser {
     private static final int MAX_JSON_CHARS = 16 << 20;
     private static final Set<String> SCHEMES = set("http", "https", "udp", "rtp", "rtsp", "rtsps", "rtmp",
             "rtmps", "rtmpt", "rtmpe", "rtmpte", "mms", "mmsh", "mmst", "srt");
-    private static final Set<String> VOD_EXTENSIONS = set("mkv", "mp4", "avi", "mov", "m4v", "wmv", "flv",
-            "webm", "mpg", "mpeg", "3gp", "divx", "vob", "iso");
-    private static final Set<String> LIVE_EXTENSIONS = set("m3u8", "m3u", "mpd", "ts", "ism", "isml", "");
+    /** Not .flv: HTTP-FLV is nearly always a live stream (iptv-org lists several). */
+    private static final Set<String> VOD_EXTENSIONS = set("mkv", "mp4", "avi", "mov", "m4v", "wmv", "webm", "mpg",
+            "mpeg", "3gp", "divx", "vob", "iso");
+    private static final Set<String> LIVE_EXTENSIONS = set("m3u8", "m3u", "mpd", "ts", "ism", "isml", "flv", "");
     /** Kodi's own |pipe options; not headers. */
     private static final Set<String> PSEUDO_OPTIONS = set("seekable", "connection-timeout", "verifypeer",
             "noshout", "auth", "postdata", "redirect-limit", "failonerror", "acceptencoding", "encoding",
@@ -113,7 +114,7 @@ final class M3uParser {
         String start = new String(head, 0, n);
         String first = start.replace("﻿", "").trim();
         String lower = first.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("<?xml") || lower.contains("<tv ") || lower.contains("<tv>")) {
+        if (lower.startsWith("<?xml") || lower.startsWith("<tv")) {
             throw new IOException("This is an XML file (a TV guide?), not a playlist");
         }
         if (lower.startsWith("<")) {
@@ -513,7 +514,8 @@ final class M3uParser {
         if (path.contains("/movie/") || path.contains("/series/")) {
             return "vod";
         }
-        if (path.contains("/live/") || path.contains("/timeshift/") || !url.regionMatches(true, 0, "http", 0, 4)) {
+        if (path.contains("/live/") || path.contains("/timeshift/") || path.contains("/udp/") || path.contains("/rtp/")
+                || !url.regionMatches(true, 0, "http", 0, 4)) {
             return "live";
         }
         int slash = path.lastIndexOf('/');
@@ -526,9 +528,10 @@ final class M3uParser {
         if (VOD_EXTENSIONS.contains(ext)) {
             return "vod";
         }
+        // Only weak hints are left. "Movies" or "Series" groups are common for live channels
+        // (iptv-org, udpxy /udp/239.1.2.3:5000 links), so only an explicit VOD group counts.
         String group = a.getOrDefault("group-title", extGroup).toLowerCase(Locale.ROOT);
-        if (group.contains("vod") || group.contains("movies") || group.contains("films") || group.contains("series")
-                || group.contains("tv shows") || group.contains("box set") || duration > 0) {
+        if (group.matches("(.*\\W)?vod(\\W.*)?") || duration > 0) {
             return "vod";
         }
         return "live";

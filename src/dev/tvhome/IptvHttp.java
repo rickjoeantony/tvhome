@@ -222,7 +222,9 @@ final class IptvHttp {
         if (canonical == null || v.isEmpty()) {
             return;
         }
-        removeHeader(headers, canonical);
+        if (!headers.containsKey(canonical)) {
+            removeHeader(headers, canonical);
+        }
         headers.put(canonical, v);
     }
 

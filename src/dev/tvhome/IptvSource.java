@@ -105,13 +105,17 @@ final class IptvSource {
         return fromJson(toJson());
     }
 
-    /** Name to show: the user's, else the URL's host. */
+    /** Name to show: the user's, else the URL's host (never a user:pass@ or ?password= part). */
     String label() {
         if (!name.isEmpty()) {
             return name;
         }
-        String rest = url.replaceFirst("^[a-zA-Z]+://", "");
-        int end = rest.indexOf('/');
-        return end < 0 ? rest : rest.substring(0, end);
+        String rest = url.trim().replaceFirst("^[a-zA-Z][a-zA-Z0-9+.-]*://", "");
+        int end = 0;
+        while (end < rest.length() && "/?#".indexOf(rest.charAt(end)) < 0) {
+            end++;
+        }
+        String host = rest.substring(0, end);
+        return host.substring(host.lastIndexOf('@') + 1);
     }
 }

@@ -73,6 +73,9 @@ final class IptvStore {
     private static final Map<String, Lineup> LINEUPS = new HashMap<>();
     /** Refreshes waiting to start, with everyone to tell when they finish. */
     private static final Map<String, List<Consumer<String>>> QUEUED = new HashMap<>();
+    /** Refreshes under way: what they fetch with (fetchKey) and who to tell. */
+    private static final Map<String, String> RUNNING_KEY = new HashMap<>();
+    private static final Map<String, List<Consumer<String>>> RUNNING = new HashMap<>();
 
     private static List<IptvSource> sources;
     private static Set<String> favourites;
@@ -84,6 +87,8 @@ final class IptvStore {
     /** One source's channels as loaded, with the lookups built once off the main thread. */
     private static final class Snapshot {
         static final Snapshot EMPTY = new Snapshot(Collections.emptyList(), 0, Collections.emptyList(), "");
+        /** What the main thread gets while the disk cache is still being read. */
+        static final Snapshot PENDING = new Snapshot(Collections.emptyList(), 0, Collections.emptyList(), "");
 
         final List<IptvChannel> channels;
         final List<String> groups;
@@ -150,7 +155,8 @@ final class IptvStore {
 
     /**
      * Reads every enabled source's cached channels in the background, then refreshes those older
-     * than 12 hours. Home calls it at start; the other methods call it too, so it runs once.
+     * than 12 hours. Never blocks. Home calls it at start; the other methods call it too, so it
+     * runs once.
      */
     static void preload(Context c) {
         Context app = c.getApplicationContext();
@@ -160,14 +166,8 @@ final class IptvStore {
             }
             started = true;
         }
-        SharedPreferences p = prefs(app);
-        String id = p.getString("install_id", null);
-        if (id == null) {
-            id = randomId(7);
-            p.edit().putString("install_id", id).apply();
-        }
-        UserAgents.installId = id;
         DISK.execute(() -> {
+            installId(app);
             boolean any = false;
             for (IptvSource s : loadSources(app)) {
                 if (s.enabled) {
@@ -251,9 +251,9 @@ final class IptvStore {
             favs.removeIf(k -> k.startsWith(id + "/"));
             favourites = favs;
             writeList(app, "favourites", new ArrayList<>(favs));
-            List<String> recent = readList(app, "recent");
-            recent.removeIf(k -> k.startsWith(id + "/"));
-            writeList(app, "recent", recent);
+            Map<String, Long> recent = readRecent(app);
+            recent.keySet().removeIf(k -> k.startsWith(id + "/"));
+            writeRecent(app, recent);
         }
         prefs(app).edit().remove("stalker." + id).apply();
         StalkerClient.forget(id);
@@ -405,6 +405,11 @@ final class IptvStore {
         preload(app);
         synchronized (IptvStore.class) {
             List<Consumer<String>> waiting = QUEUED.get(sourceId);
+            IptvSource s = stored(app, sourceId);
+            if (waiting == null && s != null && fetchKey(s).equals(RUNNING_KEY.get(sourceId))) {
+                // save() just started this one with the same settings.
+                waiting = RUNNING.get(sourceId);
+            }
             if (waiting != null) {
                 if (done != null) {
                     waiting.add(done);
@@ -420,12 +425,17 @@ final class IptvStore {
         }
         changed();
         NETWORK.execute(() -> {
-            List<Consumer<String>> callbacks;
             synchronized (IptvStore.class) {
-                callbacks = QUEUED.remove(sourceId);
+                IptvSource s = stored(app, sourceId);
+                List<Consumer<String>> mine = QUEUED.remove(sourceId);
+                RUNNING.put(sourceId, mine == null ? new ArrayList<>() : mine);
+                RUNNING_KEY.put(sourceId, s == null ? "" : fetchKey(s));
             }
             String error = load(app, sourceId);
+            List<Consumer<String>> callbacks;
             synchronized (IptvStore.class) {
+                callbacks = RUNNING.remove(sourceId);
+                RUNNING_KEY.remove(sourceId);
                 lineup(sourceId).loading = QUEUED.containsKey(sourceId);
             }
             MAIN.post(() -> {
@@ -444,11 +454,8 @@ final class IptvStore {
         Lineup l = lineup(sourceId);
         Snapshot s = snapshot(c, sourceId);
         String count = count(s.channels.size());
-        if (l.loading) {
+        if (l.loading || s == Snapshot.PENDING) {
             return s.channels.isEmpty() ? "Loading..." : "Updating " + count + "...";
-        }
-        if (l.snap == null) {
-            return "Loading...";
         }
         String error = l.error;
         if (error != null) {
@@ -464,6 +471,7 @@ final class IptvStore {
     /** Worker thread only: the URL and headers to play now (a Stalker portal makes a fresh link). */
     static IptvStream resolve(Context c, IptvChannel channel) throws IOException {
         Context app = c.getApplicationContext();
+        installId(app);
         IptvSource s = stored(app, channel.sourceId);
         if (s == null) {
             throw new IOException("This channel's source was removed");
@@ -517,19 +525,29 @@ final class IptvStore {
     static void noteWatched(Context c, String key) {
         Context app = c.getApplicationContext();
         synchronized (IptvStore.class) {
-            List<String> recent = readList(app, "recent");
+            Map<String, Long> recent = readRecent(app);
             recent.remove(key);
-            recent.add(0, key);
-            while (recent.size() > RECENT_MAX) {
-                recent.remove(recent.size() - 1);
+            Map<String, Long> next = new LinkedHashMap<>();
+            next.put(key, System.currentTimeMillis());
+            for (Map.Entry<String, Long> e : recent.entrySet()) {
+                if (next.size() < RECENT_MAX) {
+                    next.put(e.getKey(), e.getValue());
+                }
             }
-            writeList(app, "recent", recent);
+            writeRecent(app, next);
         }
+        changed();
     }
 
     /** Recently watched channel keys, newest first. */
     static synchronized List<String> recent(Context c) {
-        return readList(c.getApplicationContext(), "recent");
+        return new ArrayList<>(readRecent(c.getApplicationContext()).keySet());
+    }
+
+    /** When the channel last started playing (System.currentTimeMillis()), or 0 if never. */
+    static synchronized long watchedAt(Context c, String key) {
+        Long at = readRecent(c.getApplicationContext()).get(key);
+        return at == null ? 0 : at;
     }
 
     // --- Loading ---------------------------------------------------------------------------------
@@ -548,7 +566,7 @@ final class IptvStore {
             }
             synchronized (IptvStore.class) {
                 if (l.cacheQueued) {
-                    return Snapshot.EMPTY;
+                    return Snapshot.PENDING;
                 }
                 l.cacheQueued = true;
             }
@@ -557,7 +575,7 @@ final class IptvStore {
                     changed();
                 }
             });
-            return Snapshot.EMPTY;
+            return Snapshot.PENDING;
         }
         refreshIfStale(app, sourceId, l, s);
         return s;
@@ -591,6 +609,7 @@ final class IptvStore {
         if (s == null) {
             return "This source was removed";
         }
+        installId(app);
         Lineup l = lineup(sourceId);
         try {
             Snapshot fresh = fetch(app, s);
@@ -730,6 +749,10 @@ final class IptvStore {
             return "The download is damaged (bad gzip or zip data)";
         }
         String m = e.getMessage();
+        if (e instanceof java.io.EOFException || m != null && m.startsWith("unexpected end of stream")) {
+            // nginx's 444, which Xtream panels use to drop clients they refuse.
+            return "The server closed the connection";
+        }
         if (m == null || m.isEmpty() || m.contains("://") || !s.password.isEmpty() && m.contains(s.password)) {
             return "Network error (" + e.getClass().getSimpleName() + ")";
         }
@@ -891,6 +914,49 @@ final class IptvStore {
 
     private static void writeList(Context app, String key, List<String> values) {
         prefs(app).edit().putString(key, new JSONArray(values).toString()).apply();
+    }
+
+    /** Recent channels, newest first: a JSON array of {"key": ..., "at": millis}. */
+    private static Map<String, Long> readRecent(Context app) {
+        Map<String, Long> out = new LinkedHashMap<>();
+        try {
+            JSONArray a = new JSONArray(prefs(app).getString("recent", "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o != null && !IptvChannel.str(o, "key").isEmpty()) {
+                    out.put(IptvChannel.str(o, "key"), o.optLong("at"));
+                }
+            }
+        } catch (JSONException ignored) {
+            // Start over.
+        }
+        return out;
+    }
+
+    private static void writeRecent(Context app, Map<String, Long> recent) {
+        JSONArray a = new JSONArray();
+        try {
+            for (Map.Entry<String, Long> e : recent.entrySet()) {
+                a.put(new JSONObject().put("key", e.getKey()).put("at", (long) e.getValue()));
+            }
+        } catch (JSONException e) {
+            return;
+        }
+        prefs(app).edit().putString("recent", a.toString()).apply();
+    }
+
+    /** OTT Navigator's User-Agent carries a random id kept for the life of the install. */
+    private static synchronized void installId(Context app) {
+        if (UserAgents.installId != null) {
+            return;
+        }
+        SharedPreferences p = prefs(app);
+        String id = p.getString("install_id", null);
+        if (id == null) {
+            id = randomId(7);
+            p.edit().putString("install_id", id).apply();
+        }
+        UserAgents.installId = id;
     }
 
     // --- Small helpers ---------------------------------------------------------------------------
