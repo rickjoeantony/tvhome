@@ -1261,7 +1261,7 @@ public class HomeActivity extends Activity {
                 recentShown = shown.toString();
                 List<View> tiles = new ArrayList<>();
                 for (ContinueItem item : lists.recent) {
-                    tiles.add(item.app != null ? appTile(item.app, "Recently used", "continue:app:")
+                    tiles.add(item.app != null ? appTile(item.app, "Continue", "continue:app:")
                             : channelTile(item.channel, "continue:channel:", "Watched recently"));
                 }
                 fillSection(recentRows, tiles);
