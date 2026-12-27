@@ -572,15 +572,17 @@ final class SettingsDialog {
 
     /** "Off", or how many minutes the sleep timer has left (rounded up). */
     private String sleepValue() {
-        long left = Prefs.sleepDeadline(activity) - System.currentTimeMillis();
+        Scheduler.Job sleep = Scheduler.sleepJob(activity);
+        long left = sleep == null ? 0 : sleep.at - System.currentTimeMillis();
         return left <= 0 ? "Off" : Math.max(1, (left + 59999) / 60000) + " min left";
     }
 
     private void showSleep() {
         LinearLayout rows = page("Sleep timer", this::showSleep, this::showMain);
-        rows.addView(line("When the time is up, Home goes black. Any remote key turns the picture back on.",
-                14, theme.textSecondary));
-        long left = Prefs.sleepDeadline(activity) - System.currentTimeMillis();
+        rows.addView(line("When the time is up, the box goes to standby and the TV turns off. A minute before,"
+                + " the assistant says so.", 14, theme.textSecondary));
+        Scheduler.Job sleep = Scheduler.sleepJob(activity);
+        long left = sleep == null ? 0 : sleep.at - System.currentTimeMillis();
         int selected = 0;
         if (left > 0) {
             selected = nearest(SLEEP_MINS, (int) Math.round(left / 60000.0));
@@ -589,9 +591,9 @@ final class SettingsDialog {
             }
         }
         choiceRow(rows, "Timer", SLEEP_NAMES, selected, i -> {
-            Prefs.setSleepDeadline(activity, i == 0 ? 0
-                    : System.currentTimeMillis() + SLEEP_MINS[i] * 60000L);
-            saved();
+            Prefs.setSleepDeadline(activity, 0); // the old Home-only timer
+            Scheduler.setSleep(activity, SLEEP_MINS[i]);
+            redraw.run();
         });
         if (left > 0) {
             rows.addView(line("Ends in " + Math.max(1, (left + 59999) / 60000) + " min", 16, theme.accentText));
@@ -810,6 +812,27 @@ final class SettingsDialog {
             adbDetail = null;
             showPermissions();
         });
+        int scheduled = Scheduler.list(activity).size();
+        link(rows, "Scheduled", "Sleep timer, reminders and timed requests",
+                scheduled == 0 ? "None" : String.valueOf(scheduled), this::showScheduled);
+        focus(rows, null);
+    }
+
+    /** What the assistant scheduled; OK on a row removes it. */
+    private void showScheduled() {
+        LinearLayout rows = page("Scheduled", this::showScheduled, this::showAssistant);
+        List<Scheduler.Job> jobs = Scheduler.list(activity);
+        if (jobs.isEmpty()) {
+            rows.addView(line("Nothing scheduled. Ask the assistant, for example \"turn off in 30 minutes\","
+                    + " \"remind me at 9 pm to take the medicine\" or \"at 9 pm put on Sun News\".",
+                    16, theme.textSecondary));
+        }
+        for (Scheduler.Job job : jobs) {
+            row(rows, null, Scheduler.describe(job), "OK removes it", null, () -> {
+                Scheduler.cancel(activity, job.id);
+                redraw.run();
+            });
+        }
         focus(rows, null);
     }
 
