@@ -322,13 +322,27 @@ final class AgentPrefs {
         prefs(c).edit().putString("overlay_corner", corner).apply();
     }
 
-    /** How long the status card keeps a reply on screen, in seconds. */
+    /** How long the status card keeps a reply on screen, in seconds; 0 keeps it until the next request. */
     static int replyHoldSeconds(Context c) {
-        return Math.max(2, Math.min(60, prefs(c).getInt("reply_hold", 8)));
+        return Math.max(0, Math.min(120, prefs(c).getInt("reply_hold", 8)));
     }
 
     static void setReplyHoldSeconds(Context c, int seconds) {
         prefs(c).edit().putInt("reply_hold", seconds).apply();
+    }
+
+    /**
+     * How long a reply stays on screen: the chosen hold, extended for long text at a slow reading
+     * pace (about 12 characters a second), capped at 3 minutes. 0 means keep it until the next request.
+     */
+    static long replyHoldMs(Context c, String text) {
+        int seconds = replyHoldSeconds(c);
+        if (seconds <= 0) {
+            return 0;
+        }
+        long base = seconds * 1000L;
+        long read = (text == null ? 0 : text.length()) * 1000L / 12 + 2000L;
+        return Math.min(180000L, Math.max(base, read));
     }
 
     /** The status card lists each step; off, it only says it's working. */

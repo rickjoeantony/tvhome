@@ -119,7 +119,9 @@ final class AgentOverlay {
     private void end(String text, long holdMs, int kind) {
         main.post(() -> {
             present(null, text, kind);
-            main.postDelayed(fadeOut, holdMs);
+            if (holdMs > 0) {
+                main.postDelayed(fadeOut, holdMs);
+            }
         });
     }
 

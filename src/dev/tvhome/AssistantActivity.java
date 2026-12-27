@@ -1318,7 +1318,7 @@ public class AssistantActivity extends Activity {
         private void end(String text, boolean error) {
             AssistantActivity panel = panel();
             AgentOverlay overlay = panel == null ? card() : null;
-            long hold = AgentPrefs.replyHoldSeconds(app) * 1000L;
+            long hold = AgentPrefs.replyHoldMs(app, text);
             if (panel != null) {
                 panel.done(text, error);
             } else if (overlay != null && error) {

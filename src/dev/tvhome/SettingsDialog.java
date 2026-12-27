@@ -124,8 +124,8 @@ final class SettingsDialog {
     private static final String[] CORNERS = {AgentPrefs.BOTTOM_RIGHT, AgentPrefs.BOTTOM_LEFT, AgentPrefs.TOP_RIGHT,
             AgentPrefs.TOP_LEFT};
     private static final String[] CORNER_NAMES = {"Bottom right", "Bottom left", "Top right", "Top left"};
-    private static final int[] HOLD_SECONDS = {4, 8, 15, 30};
-    private static final String[] HOLD_NAMES = {"4 s", "8 s", "15 s", "30 s"};
+    private static final int[] HOLD_SECONDS = {4, 8, 15, 30, 60, 0};
+    private static final String[] HOLD_NAMES = {"4 s", "8 s", "15 s", "30 s", "60 s", "Until next request"};
     /** Model rows drawn at most: OpenRouter lists over 300 models, and each row is a few views. */
     private static final int MAX_MODELS = 300;
 
@@ -993,6 +993,9 @@ final class SettingsDialog {
                     AgentPrefs.setReplyHoldSeconds(activity, HOLD_SECONDS[i]);
                     redraw.run();
                 });
+        rows.addView(line("Long replies stay longer automatically, about 12 characters a second."
+                + " \"Until next request\" keeps the card up until you ask something else.", 13,
+                theme.textSecondary));
         quietToggle(rows, "Show step details", "List each key press and app it opens; off, it just says it's working",
                 AgentPrefs.overlaySteps(activity), on -> AgentPrefs.setOverlaySteps(activity, on));
         focus(rows, null);

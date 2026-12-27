@@ -593,10 +593,11 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.9, versionCode 11 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.10, versionCode 12 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer and always-on bubble; 2.8 was code 10, 2.7 code 9, 2.6 code 8, 2.5
-  code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  selectable speech recognizer, always-on bubble and reading-time reply hold; 2.9 was code 11, 2.8
+  code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -898,7 +899,10 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
 - Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Hear a sample.
 - Panel: Position (bottom, top, side), Style (follow TV Home, solid, translucent), Text size
   (1, 1.15, 1.3), Accent colour, Show earlier turns, Preview the panel.
-- Status card: Corner (four corners, default bottom right), Always-on bubble (default off: shows a
+- Status card: Keep replies on screen (4, 8, 15, 30, 60 s or Until next request; default 8 s) now
+  uses `AgentPrefs.replyHoldMs(c, text)`: a reply stays at least the chosen hold and longer for long
+  text at about 12 characters a second plus 2 s, capped at 180 s; 0 keeps the card until the next
+  request or panel (2.10). Corner (four corners, default bottom right), Always-on bubble (default off: shows a
   64 dp circular mic orb in the Status card corner while the assistant is idle; a pointer/touch tap
   opens the assistant panel listening, the voice/assistant key opens it too; hidden while the panel
   or status card is showing and back when they close; needs AgentService), Keep replies on screen

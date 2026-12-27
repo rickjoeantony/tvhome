@@ -19,7 +19,7 @@ if [ -d res ]; then
 fi
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$JAR" --manifest AndroidManifest.xml \
     --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 11 --version-name 2.9 "${RES[@]}"
+    --version-code 12 --version-name 2.10 "${RES[@]}"
 
 javac --release 11 -Xlint:-options -classpath "$JAR" -d "$OUT/classes" \
     $(find src "$OUT/gen" -name '*.java')
