@@ -680,10 +680,16 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
   Google's recognizer.
 - Voice-button checks: `logcat -d -b events -v time | grep assist_with` shows `assist_with_context`
   and `assist_with_screen` when KEYCODE_ASSIST reaches the system; `wm_create_activity` for
-  `dev.tvhome/.AssistantActivity` follows. No event after a real press means the key arrived as
-  SEARCH/BUTTON_14 (AgentService path, no sysui event) or never reached Android: capture with
-  `getevent -lt` while the user presses it once. `dumpsys voiceinteraction` normally keeps a hidden
-  active session (`mShown=false`, `mBound=true`) between presses; that is not a fault.
+  `dev.tvhome/.AssistantActivity` follows. The BT remote's voice button arrives on event10 as Linux
+  `KEY_SEARCH` (`MSC_SCAN 000c...`), which `Vendor_057a_Product_00b7.kl` maps to Android ASSIST;
+  the session then opens AssistantActivity [V 2026-12-27 08:13]. No event after a real press means
+  the key arrived as SEARCH/BUTTON_14 from an IR layout (AgentService path, no sysui event) or never
+  reached Android: capture with `getevent -lt` while the user presses it once. If other remote keys
+  (D-pad, Back, volume) arrive from event10 but the voice key produces no event at all, the remote's
+  HID state is stuck, not TV Home: removing and reinserting the remote's battery fixed it on
+  2026-12-27 (KEY_SEARCH and the assistant panel returned at once). `dumpsys voiceinteraction`
+  normally keeps a hidden active session (`mShown=false`, `mBound=true`) between presses; that is
+  not a fault.
 - ASSISTANT is exclusive, so adding a holder replaces the old one. If TV Home is refused for not
   qualifying, check `res/xml/assist_service.xml`; `cmd role set-bypassing-role-qualification true`
   exists as a last resort [V help text].
