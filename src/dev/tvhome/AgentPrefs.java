@@ -151,6 +151,15 @@ final class AgentPrefs {
         prefs(c).edit().putString("speech_" + recognizer + "_key", key == null ? "" : key.trim()).apply();
     }
 
+    /** Preferred TTS voice name, or "" for the engine's default for the reply language. */
+    static String ttsVoice(Context c) {
+        return prefs(c).getString("tts_voice", "").trim();
+    }
+
+    static void setTtsVoice(Context c, String name) {
+        prefs(c).edit().putString("tts_voice", name == null ? "" : name.trim()).apply();
+    }
+
     /** Always-on circular assistant bubble in the Status card corner while idle. */
     static boolean assistantBubble(Context c) {
         return prefs(c).getBoolean("assistant_bubble", false);

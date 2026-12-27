@@ -6,6 +6,7 @@ import android.content.res.Resources;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -90,8 +92,8 @@ final class AgentLoop {
 
     private TextToSpeech tts;
     private boolean ttsReady;
-    /** BCP-47 tag the current TTS connection is set to, so the same locale isn't loaded twice. */
-    private String ttsLocale = "";
+    /** Locale and chosen voice the current TTS connection uses, so the same pair isn't set twice. */
+    private String ttsKey = "";
     private String ttsPending;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
@@ -643,7 +645,7 @@ final class AgentLoop {
         main.postDelayed(ttsShutdown, TTS_IDLE_MS);
         if (tts == null) {
             ttsReady = false;
-            ttsLocale = "";
+            ttsKey = "";
             tts = new TextToSpeech(app, status -> {
                 if (tts == null) {
                     return;
@@ -671,15 +673,33 @@ final class AgentLoop {
     private void applyVoice(Locale locale) {
         tts.setSpeechRate(AgentPrefs.voiceSpeed(app));
         tts.setPitch(AgentPrefs.voicePitch(app));
-        String tag = locale.toLanguageTag();
-        if (tag.equals(ttsLocale)) {
+        String chosen = AgentPrefs.ttsVoice(app);
+        String key = locale.toLanguageTag() + "|" + chosen;
+        if (key.equals(ttsKey)) {
             return;
         }
-        if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
-            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
-            tag = Locale.getDefault().toLanguageTag();
+        boolean set = false;
+        if (!chosen.isEmpty()) {
+            try {
+                Set<Voice> voices = tts.getVoices();
+                if (voices != null) {
+                    for (Voice voice : voices) {
+                        if (chosen.equals(voice.getName())
+                                && voice.getLocale().getLanguage().equals(locale.getLanguage())
+                                && tts.setVoice(voice) == TextToSpeech.SUCCESS) {
+                            set = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                set = false;
+            }
         }
-        ttsLocale = tag;
+        if (!set && tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
+            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+        }
+        ttsKey = key;
     }
 
     /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
@@ -718,7 +738,7 @@ final class AgentLoop {
         tts.shutdown();
         tts = null;
         ttsReady = false;
-        ttsLocale = "";
+        ttsKey = "";
         ttsPending = null;
     }
 }

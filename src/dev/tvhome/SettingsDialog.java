@@ -23,6 +23,8 @@ import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -56,6 +58,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -166,6 +169,12 @@ final class SettingsDialog {
     private int captureSwallowKey;
     /** Shown under the key capture heading when a reserved key is pressed. */
     private String captureMessage;
+    /** Reply voice page: engine voices loaded once for the speech language, and its own connection. */
+    private TextToSpeech voicesTts;
+    private List<Voice> voices;
+    private String voicesLocale = "";
+    private boolean voicesLoading;
+    private String voicesError;
 
     private static volatile SettingsDialog openSettings;
 
@@ -237,6 +246,7 @@ final class SettingsDialog {
             if (changed && !activity.isDestroyed()) {
                 onChanged.run();
             }
+            shutdownVoices();
             AgentService.refreshBubble();
         });
         // Back from Accessibility settings, the microphone prompt or the TV's debugging prompt.
@@ -950,7 +960,10 @@ final class SettingsDialog {
             AgentPrefs.setVoicePitch(activity, VOICE_PITCHES[i]);
             redraw.run();
         });
-        row(rows, null, "Hear a sample", "Speaks one line with this speed and pitch", null, () ->
+        String ttsVoice = AgentPrefs.ttsVoice(activity);
+        link(rows, "Voice", "Natural or on-device voices from the TV's speech engine",
+                ttsVoice.isEmpty() ? "Default" : ttsVoice, this::showReplyVoice);
+        row(rows, null, "Hear a sample", "Speaks one line with this voice, speed and pitch", null, () ->
                 AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
                         + ". This is how my replies will sound."));
 
@@ -999,6 +1012,131 @@ final class SettingsDialog {
         quietToggle(rows, "Show step details", "List each key press and app it opens; off, it just says it's working",
                 AgentPrefs.overlaySteps(activity), on -> AgentPrefs.setOverlaySteps(activity, on));
         focus(rows, null);
+    }
+
+    /** Lists the speech engine's voices for the speech language; picking one previews it. */
+    private void showReplyVoice() {
+        LinearLayout rows = page("Reply voice", this::showReplyVoice, this::showPersonalise);
+        String current = AgentPrefs.ttsVoice(activity);
+        link(rows, "Default voice", "Let the engine pick for the reply language",
+                current.isEmpty() ? "✓" : "", () -> {
+                    AgentPrefs.setTtsVoice(activity, "");
+                    previewVoice();
+                    redraw.run();
+                });
+        String tag = AgentPrefs.speechLanguage(activity);
+        Locale wanted = tag.isEmpty() ? Locale.getDefault() : Locale.forLanguageTag(tag);
+        String localeKey = wanted.getLanguage();
+        if (!localeKey.equals(voicesLocale) || (voices == null && !voicesLoading && voicesError == null)) {
+            loadVoices(wanted);
+        }
+        if (voicesError != null) {
+            rows.addView(line(voicesError, 14, theme.text));
+        } else if (voices == null) {
+            rows.addView(line("Loading voices…", 14, theme.textSecondary));
+        } else {
+            groupLabel(rows, "Voices (" + wanted.getDisplayLanguage(Locale.getDefault()) + ")");
+            int shown = 0;
+            for (Voice voice : voices) {
+                if (shown++ >= 40) {
+                    break;
+                }
+                String name = voice.getName();
+                boolean chosen = name.equals(current);
+                String label = voiceLabel(voice, shown);
+                String detail = name + " · " + voice.getLocale().toLanguageTag()
+                        + (voice.isNetworkConnectionRequired() ? " · internet" : " · on TV");
+                link(rows, label, detail, chosen ? "✓" : "", () -> {
+                    AgentPrefs.setTtsVoice(activity, name);
+                    previewVoice();
+                    redraw.run();
+                });
+            }
+        }
+        link(rows, "Hear a sample", "Speaks one line with the selected voice", "", this::previewVoice);
+        rows.addView(line("Cloud voices are usually the most natural and need the internet. On-device"
+                + " voices work offline. The selection applies to the next spoken reply.", 13,
+                theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void loadVoices(Locale locale) {
+        shutdownVoices();
+        voicesLocale = locale.getLanguage();
+        voicesLoading = true;
+        TextToSpeech[] holder = new TextToSpeech[1];
+        holder[0] = new TextToSpeech(activity, status -> activity.runOnUiThread(() -> {
+            if (holder[0] == null || voicesTts != holder[0]) {
+                return;
+            }
+            voicesLoading = false;
+            if (status == TextToSpeech.SUCCESS) {
+                try {
+                    holder[0].setLanguage(locale);
+                    Set<Voice> all = holder[0].getVoices();
+                    List<Voice> list = new ArrayList<>();
+                    if (all != null) {
+                        for (Voice voice : all) {
+                            if (locale.getLanguage().equals(voice.getLocale().getLanguage())) {
+                                list.add(voice);
+                            }
+                        }
+                    }
+                    Collections.sort(list, (a, b) -> {
+                        boolean matchA = a.getLocale().equals(locale);
+                        boolean matchB = b.getLocale().equals(locale);
+                        if (matchA != matchB) {
+                            return matchA ? -1 : 1;
+                        }
+                        int quality = Integer.compare(b.getQuality(), a.getQuality());
+                        if (quality != 0) {
+                            return quality;
+                        }
+                        if (a.isNetworkConnectionRequired() != b.isNetworkConnectionRequired()) {
+                            return a.isNetworkConnectionRequired() ? -1 : 1;
+                        }
+                        int loc = a.getLocale().toLanguageTag().compareToIgnoreCase(b.getLocale().toLanguageTag());
+                        return loc != 0 ? loc : a.getName().compareToIgnoreCase(b.getName());
+                    });
+                    voices = list;
+                    if (list.isEmpty()) {
+                        voicesError = "No voices found for " + locale.getDisplayLanguage(Locale.getDefault());
+                    }
+                } catch (RuntimeException e) {
+                    voicesError = "Couldn't read this TV's voices.";
+                }
+            } else {
+                voicesError = "The TV's speech engine didn't start.";
+            }
+            if (dialog.isShowing() && "Reply voice".equals(pageTitle)) {
+                redraw.run();
+            }
+        }));
+        voicesTts = holder[0];
+    }
+
+    private static String voiceLabel(Voice voice, int index) {
+        int quality = voice.getQuality();
+        String label = quality >= 500 ? "Very high" : quality >= 400 ? "High"
+                : quality >= 300 ? "Normal" : "Low";
+        return (voice.isNetworkConnectionRequired() ? "Cloud" : "On-device") + " voice " + index
+                + " · " + label;
+    }
+
+    private void previewVoice() {
+        AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
+                + ". This is how my replies will sound.");
+    }
+
+    private void shutdownVoices() {
+        if (voicesTts != null) {
+            voicesTts.shutdown();
+            voicesTts = null;
+        }
+        voices = null;
+        voicesLocale = "";
+        voicesLoading = false;
+        voicesError = null;
     }
 
     private void showAssistantName() {
@@ -1586,6 +1724,7 @@ final class SettingsDialog {
             case "Primary key": return "Press a key to open the assistant";
             case "Secondary key": return "Press an extra key to open the assistant";
             case "Speech API key": return "Key for the cloud speech recognizer";
+            case "Reply voice": return "Pick the voice replies speak with";
             case "Base URL": return "Where the assistant sends its requests";
             case "API key": return "Your provider's key, kept on this TV only";
             case "Model": return "The model the assistant thinks with";

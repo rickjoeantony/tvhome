@@ -593,11 +593,11 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.10, versionCode 12 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.11, versionCode 13 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer, always-on bubble and reading-time reply hold; 2.9 was code 11, 2.8
-  code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+  selectable speech recognizer, always-on bubble, reading-time reply hold and reply voice picker;
+  2.10 was code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
+  code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -896,7 +896,16 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
   after TV Home's rules).
 - Listening: Speech language (TV language, English India/US/UK, Tamil, Hindi, Telugu, Malayalam,
   Kannada), Listen when the panel opens (on), Chime when listening starts (on).
-- Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Hear a sample.
+- Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Voice (picker page
+  listing the TV engine's voices for the speech language, all locales of that language, sorted
+  selected-locale first then quality and Cloud before On-device; rows show name, locale, internet or
+  on TV; picking one saves pref `tts_voice` and previews it; Default voice clears it; Hear a sample),
+  Hear a sample. Only Google TTS (`com.google.android.tts`) is installed on this box [V]. Voice
+  selection uses `TextToSpeech.getVoices()`/`setVoice()` in `AgentLoop.applyVoice`: a chosen voice is
+  used when its language matches the reply locale, else it falls back to `setLanguage`; Cloud voices
+  are the most natural and need the internet, and the chosen voice is preloaded with the TTS
+  connection in `prepareSpeech`. 2.11; emulator listed en-US Cloud voices with a working preview and
+  saved `en-us-x-iob-network` [V].
 - Panel: Position (bottom, top, side), Style (follow TV Home, solid, translucent), Text size
   (1, 1.15, 1.3), Accent colour, Show earlier turns, Preview the panel.
 - Status card: Keep replies on screen (4, 8, 15, 30, 60 s or Until next request; default 8 s) now
