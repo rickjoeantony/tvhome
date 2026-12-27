@@ -414,7 +414,7 @@ final class M3uParser {
             return;
         }
         Map<String, String> headers = new LinkedHashMap<>();
-        // Lowest first; SPEC order: #EXTINF attributes, KODIPROP headers, #EXTHTTP, #EXTVLCOPT, pipe.
+        // Lowest first, as OTT Navigator documents: #EXTINF attributes, KODIPROP, #EXTVLCOPT, #EXTHTTP, pipe.
         IptvHttp.putHeader(headers, "User-Agent", a.get("user-agent"));
         IptvHttp.putHeader(headers, "User-Agent", a.get("http-user-agent"));
         IptvHttp.putHeader(headers, "Referer", a.get("referer"));
@@ -422,8 +422,8 @@ final class M3uParser {
         IptvHttp.putHeader(headers, "Referer", a.get("http-referrer"));
         url = basicAuth(url, headers);
         IptvHttp.putHeaders(headers, kodiHeaders);
-        IptvHttp.putHeaders(headers, httpHeaders);
         IptvHttp.putHeaders(headers, vlcHeaders);
+        IptvHttp.putHeaders(headers, httpHeaders);
         IptvHttp.putHeaders(headers, pipeHeaders);
 
         Map<String, String> p = props;

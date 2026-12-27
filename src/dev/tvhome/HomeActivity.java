@@ -282,13 +282,13 @@ public class HomeActivity extends Activity {
         setContentView(root);
 
         listenForPackages();
-        IptvHooks.addListener(iptvListener);
-        IptvHooks.preload(this); // cached channel lists, off the main thread
+        IptvStore.addListener(iptvListener);
+        IptvStore.preload(this); // cached channel lists, off the main thread
     }
 
     @Override
     protected void onDestroy() {
-        IptvHooks.removeListener(iptvListener);
+        IptvStore.removeListener(iptvListener);
         if (packageReceiver != null) {
             unregisterReceiver(packageReceiver);
         }
@@ -1287,7 +1287,7 @@ public class HomeActivity extends Activity {
                     null, tuned.getValue()));
         }
         for (Channel watched : iptvChannels(context, IptvStore.recent(context))) {
-            items.add(new ContinueItem(watched, null, IptvHooks.watchedAt(context, watched.iptv.key())));
+            items.add(new ContinueItem(watched, null, IptvStore.watchedAt(context, watched.iptv.key())));
         }
         for (AppStore.Recent used : store.recent(max + 1)) {
             if (!AirtelTv.PACKAGE.equals(used.app.packageName)) {

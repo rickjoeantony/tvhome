@@ -248,7 +248,7 @@ final class ChannelBrowser {
             }
             handler.removeCallbacks(endNumber);
             handler.removeCallbacks(iptvChanged);
-            IptvHooks.removeListener(iptvListener);
+            IptvStore.removeListener(iptvListener);
             TileView.keyRepeating = false;
             if (changed && !activity.isDestroyed()) {
                 onChanged.run();
@@ -258,7 +258,7 @@ final class ChannelBrowser {
         fillStrip();
         int start = initialTab != null ? indexOfName(initialTab) : -1;
         showGenre(start >= 0 ? start : allIndex(), null);
-        IptvHooks.addListener(iptvListener);
+        IptvStore.addListener(iptvListener);
         openBrowser = this;
     }
 
