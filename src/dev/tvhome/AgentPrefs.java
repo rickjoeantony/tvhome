@@ -266,15 +266,22 @@ final class AgentPrefs {
         prefs(c).edit().putString("tts_sarvam_voice", name == null ? "" : name.trim()).apply();
     }
 
-    /** The Sarvam speaker for a reply language when the user left the voice on Auto. */
+    /**
+     * The Sarvam speaker for a reply language: the chosen voice when it speaks that language
+     * (ids are name_language_style), else the automatic one for the language.
+     */
     static String sarvamSpeaker(Context c, String language) {
+        String lang = language == null ? "" : language;
         String chosen = ttsSarvamVoice(c);
-        if (!chosen.isEmpty()) {
+        String[] parts = chosen.split("_");
+        String voiceLang = parts.length >= 3 ? parts[1] : "";
+        if (voiceLang.equals(lang.isEmpty() ? "en" : lang)
+                || voiceLang.equals("enhi") && (lang.isEmpty() || lang.equals("en") || lang.equals("hi"))) {
             return chosen;
         }
-        switch (language == null ? "" : language) {
+        switch (lang) {
             case "ta": return "meenakshi_ta_narration";
-            case "hi": return "priya_hi_conversational";
+            case "hi": return "kavya_hi_conversational";
             case "te": return "kavitha_te_conversation";
             case "ml": return "anagha_ml_companion";
             case "kn": return "chaitra_kn_conversation";
@@ -285,6 +292,18 @@ final class AgentPrefs {
             case "or": return "snigdha_or_customer";
             default: return "simran_en_conversation";
         }
+    }
+
+    /**
+     * Set while listening has the TV muted, so the mute can be undone after the process dies with
+     * the microphone open. Written with commit(): it must be on disk before the mute happens.
+     */
+    static boolean voiceMuted(Context c) {
+        return prefs(c).getBoolean("voice_muted", false);
+    }
+
+    static void setVoiceMuted(Context c, boolean on) {
+        prefs(c).edit().putBoolean("voice_muted", on).commit();
     }
 
     /** Always-on circular assistant bubble in the Status card corner while idle. */

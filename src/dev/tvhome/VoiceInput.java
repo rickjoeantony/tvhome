@@ -15,10 +15,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.util.Base64;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -29,12 +31,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
@@ -81,26 +87,62 @@ final class VoiceInput {
         void onErrorText(String message);
     }
 
+    /** One session's measurements, for the latency log and Settings > Test voice. Main thread. */
+    static final class Stats {
+        String recognizer = "";
+        /** From the start to the first microphone audio, the first speech and the end of the turn; -1 if not reached. */
+        long micMs = -1, speechMs = -1, endMs = -1;
+        /** From the end of the turn to the transcript. */
+        long resultMs = -1;
+        float floor = -1f, threshold = -1f;
+        String language = "";
+        /** A transcript dropped as noise, such as "Thank you." from silence. */
+        String noise = "";
+    }
+
     /** The box's recognizer, by name: once TV Home is the assistant, the default is our own proxy. */
     static final ComponentName GOOGLE_RECOGNIZER = new ComponentName("com.google.android.tts",
             "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService");
+    private static final String TAG = "TVHome.voice";
     private static final int RATE = 16000;
     /** 100 ms of 16-bit mono audio. */
     private static final int CHUNK = RATE / 10 * 2;
     static final long NO_SPEECH_MS = 7000;
-    /** The panel's start chime is 260 ms. */
+    /** The panel's start chime is 260 ms: audio until then is dropped, and the TV muted after it. */
     private static final long CHIME_MS = 350;
+    /** Without the chime, how soon after the microphone opens a show that ignores focus is muted. */
+    private static final long MUTE_MS = 100;
+    /** A microphone that delivers nothing in this time is reported as broken. */
+    private static final long MIC_TIMEOUT_MS = 3000;
     /** Long enough for a paragraph or a long list of requests in one go. */
     private static final long MAX_LISTEN_MS = 60000;
     /** Pauses up to about two seconds inside a sentence don't end the input. */
     private static final long END_SILENCE_MS = 2000;
     /** How long to wait for the last recognizer result after the turn ends. */
     private static final long RESULT_WAIT_MS = 1500;
+    /** Done pressed before Google's model has caught up with the audio: wait longer for its words. */
+    private static final long LATE_RESULT_WAIT_MS = 4000;
     /** Cloud STT ends after this much quiet (the upload itself takes well under a second). */
     private static final long CLOUD_SILENCE_MS = 1600;
-    /** Audio level (0..1) above which a chunk counts as speech. */
-    private static final float SPEECH_LEVEL = 0.15f;
+    /** Sarvam takes up to 30 s a request: 25 s pieces, each cut up to 2 s either way at a quiet moment. */
+    private static final int SARVAM_PIECE_BYTES = RATE * 2 * 25;
+    private static final int SARVAM_SLACK_BYTES = RATE * 2 * 2;
+    /** How long the language Sarvam heard stands for the conversation. */
+    private static final long LANGUAGE_MS = 2 * 60 * 1000;
+    private static final long KEYTERMS_MS = 10 * 60 * 1000;
+    /** Tamil channels as people say them, so Saaras writes "Sun Music" and not "son music". */
+    private static final String[] TAMIL_CHANNELS = {"Sun TV", "KTV", "Sun Music", "Sun News", "Vijay TV",
+            "Star Vijay", "Vijay Super", "Zee Tamil", "Colors Tamil", "Kalaignar TV", "Jaya TV", "Polimer",
+            "Puthiya Thalaimurai", "Thanthi TV", "News7 Tamil", "Adithya TV", "Chutti TV", "Isaiaruvi",
+            "Raj TV", "J Movies"};
     private static final byte[] END = new byte[0];
+
+    /** The session that has the TV muted; while there is one, restoreMuteIfNeeded leaves the mute alone. */
+    private static volatile Object muteOwner;
+    private static volatile String detectedLanguage = "";
+    private static volatile long detectedAt;
+    private static List<String> keyterms;
+    private static long keytermsAt;
 
     private final Context context;
     private final Listener listener;
@@ -108,6 +150,7 @@ final class VoiceInput {
 
     /** One listening session; replaced on each start so late events from an old one are ignored. */
     private Engine session;
+    private Stats stats = new Stats();
 
     private interface Engine {
         void start();
@@ -120,6 +163,32 @@ final class VoiceInput {
     VoiceInput(Context context, Listener listener) {
         this.context = context;
         this.listener = listener;
+    }
+
+    /**
+     * Unmutes the TV when a listening session muted it and never got to unmute, because the process
+     * died with the microphone open. Main thread; cheap enough for every panel open and Home resume.
+     */
+    static void restoreMuteIfNeeded(Context context) {
+        if (muteOwner != null || !AgentPrefs.voiceMuted(context)) {
+            return;
+        }
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        if (audio != null && audio.isStreamMute(AudioManager.STREAM_MUSIC)) {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+            Log.i(TAG, "Unmuted the TV after a listening session that ended without cleaning up");
+        }
+        AgentPrefs.setVoiceMuted(context, false);
+    }
+
+    /** The language Sarvam heard in the latest voice request ("ta-IN"), or "" if unknown or over two minutes old. */
+    static String lastDetectedLanguage() {
+        return SystemClock.elapsedRealtime() - detectedAt < LANGUAGE_MS ? detectedLanguage : "";
+    }
+
+    /** The latest session's measurements. */
+    Stats stats() {
+        return stats;
     }
 
     /** Null when the chosen recognizer can run, else a line for the panel. */
@@ -153,12 +222,28 @@ final class VoiceInput {
 
     /** Starts listening, ending after noSpeechMs of silence when nobody speaks. */
     void start(String language, long noSpeechMs) {
+        start(language, noSpeechMs, MAX_LISTEN_MS, false, AgentPrefs.listenChime(context));
+    }
+
+    /** Records for exactly ms, with no end at a pause and no chime, for Settings > Test voice. */
+    void startTest(String language, long ms) {
+        start(language, ms + 1000, ms, true, false);
+    }
+
+    private void start(String language, long noSpeechMs, long maxMs, boolean fixed, boolean chime) {
         cancel();
+        restoreMuteIfNeeded(context);
+        detectedLanguage = "";
+        stats = new Stats();
         String recognizer = AgentPrefs.recognizer(context);
-        if (AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer)) {
-            session = new Session(language, noSpeechMs);
+        boolean google = AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer);
+        stats.recognizer = AgentPrefs.recognizerName(recognizer)
+                + (google ? "" : " " + AgentPrefs.speechModel(context, recognizer));
+        long skipMs = chime ? CHIME_MS : 0;
+        if (google) {
+            session = new Session(language, noSpeechMs, maxMs, fixed, skipMs);
         } else {
-            session = new CloudSession(recognizer, language, noSpeechMs);
+            session = new CloudSession(recognizer, language, noSpeechMs, maxMs, fixed, skipMs);
         }
         session.start();
     }
@@ -178,48 +263,280 @@ final class VoiceInput {
         }
     }
 
-    private final class Session implements RecognitionListener, Engine {
+    /** Hands a transcript to the listener; nothing, or noise such as "Thank you." from silence, is no match. */
+    private void deliver(String said, long endedAt) {
+        stats.resultMs = endedAt > 0 ? SystemClock.elapsedRealtime() - endedAt : -1;
+        if (VoiceText.isNoise(said)) {
+            stats.noise = said;
+            Log.i(TAG, "No words" + (said.isEmpty() ? "" : " (dropped " + said.length() + " chars of noise)")
+                    + ", result after " + stats.resultMs + " ms");
+            listener.onError(SpeechRecognizer.ERROR_NO_MATCH);
+        } else {
+            Log.i(TAG, "Transcript: " + said.length() + " chars, result after " + stats.resultMs + " ms"
+                    + (stats.language.isEmpty() ? "" : ", language " + stats.language));
+            listener.onFinal(said);
+        }
+    }
 
-        private final String language;
-        private final long noSpeechMs;
+    /** Audio focus and the mute that keep the TV quiet while the microphone is open. Main thread. */
+    private final class Quiet {
+        private final AudioManager audioManager = context.getSystemService(AudioManager.class);
+        private AudioFocusRequest focus;
+        private boolean muted;
+
+        /**
+         * Pauses what's playing, like Google's assistant: the remote's mic otherwise hears the show
+         * and sends its dialogue as the request.
+         */
+        void begin() {
+            focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build())
+                    .build();
+            audioManager.requestAudioFocus(focus);
+        }
+
+        /**
+         * Silences apps that ignore audio focus (CloudStream keeps playing). Muting is local on this
+         * box (no HDMI-CEC volume) and every TV stream shares the media volume, so it happens only
+         * while something still plays, and the flag saved first lets restoreMuteIfNeeded undo it if
+         * the process dies before end().
+         */
+        void mute() {
+            if (focus == null || muted || !audioManager.isMusicActive()
+                    || audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                return;
+            }
+            AgentPrefs.setVoiceMuted(context, true);
+            muteOwner = this;
+            muted = true;
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+        }
+
+        /** Lets the paused or muted show play again. */
+        void end() {
+            if (muted) {
+                muted = false;
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                AgentPrefs.setVoiceMuted(context, false);
+            }
+            if (muteOwner == this) {
+                muteOwner = null;
+            }
+            if (focus != null) {
+                audioManager.abandonAudioFocusRequest(focus);
+                focus = null;
+            }
+        }
+    }
+
+    /**
+     * What both recognizer paths share: focus and mute, the remote's microphone on its own thread,
+     * the chime skip, the noise gate, and the timers for no speech, maximum length and a dead mic.
+     */
+    private abstract class Capture implements Engine {
+        final String language;
+        final long noSpeechMs, maxMs;
+        /** Records for exactly maxMs, with no end at a pause (Settings > Test voice). */
+        final boolean fixed;
+        /** Audio dropped after the microphone opens: the chime, and the TV before it is muted. */
+        final long skipMs;
+        final Quiet quiet = new Quiet();
+        final VoiceText.Gate gate = new VoiceText.Gate();
+        final long startedAt = SystemClock.elapsedRealtime();
+        long endedAt;
+        AudioRecord record;
+        volatile boolean capturing, closed, ended, heard;
+        volatile long lastVoiceAt;
+        private boolean gotAudio;
+
+        final Runnable noSpeechTask = this::noSpeech;
+        final Runnable maxListenTask = this::timeUp;
+        final Runnable muteTask = () -> {
+            if (!closed && !ended) {
+                quiet.mute();
+            }
+        };
+        private final Runnable watchdog = () -> {
+            if (!gotAudio && !closed && !ended) {
+                Log.w(TAG, "No audio from the microphone in " + MIC_TIMEOUT_MS + " ms");
+                fail(SpeechRecognizer.ERROR_AUDIO);
+            }
+        };
+
+        Capture(String language, long noSpeechMs, long maxMs, boolean fixed, long skipMs) {
+            this.language = language;
+            this.noSpeechMs = noSpeechMs;
+            this.maxMs = maxMs;
+            this.fixed = fixed;
+            this.skipMs = skipMs;
+        }
+
+        /** Nobody spoke within noSpeechMs. */
+        abstract void noSpeech();
+
+        /** maxMs reached. */
+        abstract void timeUp();
+
+        abstract void fail(int error);
+
+        /** A chunk after the skip; on the microphone thread. */
+        abstract void audio(byte[] chunk, int length);
+
+        /** A chunk loud enough to be speech; on the microphone thread. */
+        abstract void voiced(long now);
+
+        /** The microphone thread is ending. */
+        void micClosed() {
+        }
+
+        /** Opens the remote's microphone and reads it on its own thread; false when it can't open. */
+        boolean openMic() {
+            AudioRecord mic;
+            try {
+                int buffer = Math.max(AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT), CHUNK * 10);
+                mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, buffer);
+                if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
+                    mic.release();
+                    return false;
+                }
+            } catch (RuntimeException e) {
+                return false;
+            }
+            record = mic;
+            capturing = true;
+            main.postDelayed(watchdog, MIC_TIMEOUT_MS);
+            new Thread(() -> recordLoop(mic), "VoiceInput-mic").start();
+            return true;
+        }
+
+        /** Reads the microphone in 100 ms chunks; whatever consumes them can't block it. */
+        private void recordLoop(AudioRecord mic) {
+            try {
+                if (!capturing) {
+                    return; // closed before this thread ran: don't flash the microphone indicator
+                }
+                mic.startRecording();
+                long firstAt = -1;
+                long lastLevel = 0;
+                while (capturing) {
+                    byte[] chunk = new byte[CHUNK];
+                    int read = mic.read(chunk, 0, CHUNK);
+                    if (read <= 0) {
+                        break;
+                    }
+                    long now = SystemClock.elapsedRealtime();
+                    if (firstAt < 0) {
+                        firstAt = now;
+                        main.post(this::firstAudio);
+                    }
+                    if (now - firstAt < skipMs) {
+                        continue; // the chime, and the TV before it is muted
+                    }
+                    audio(chunk, read);
+                    float level = VoiceText.level(chunk, 0, read);
+                    if (gate.feed(level, now)) {
+                        voiced(now);
+                    }
+                    if (now - lastLevel >= 80) {
+                        lastLevel = now;
+                        main.post(() -> {
+                            if (session == this && !closed) {
+                                listener.onLevel(level);
+                            }
+                        });
+                    }
+                }
+            } catch (RuntimeException e) {
+                // stopped under us, or the microphone failed: see below
+            } finally {
+                mic.release(); // here, not in close(), so it can't happen in the middle of a read
+                micClosed();
+                if (capturing) {
+                    main.post(this::micFailed);
+                }
+            }
+        }
+
+        private void firstAudio() {
+            if (session != this || closed || ended) {
+                return;
+            }
+            gotAudio = true;
+            main.removeCallbacks(watchdog);
+            stats.micMs = SystemClock.elapsedRealtime() - startedAt;
+            Log.i(TAG, stats.recognizer + ": microphone open after " + stats.micMs + " ms");
+            listener.onListening();
+            main.postDelayed(noSpeechTask, noSpeechMs);
+            main.postDelayed(muteTask, skipMs > 0 ? skipMs : MUTE_MS);
+        }
+
+        private void micFailed() {
+            if (closed || ended) {
+                return;
+            }
+            Log.w(TAG, "The microphone stopped delivering audio");
+            if (heard) {
+                endAudio();
+            } else {
+                fail(SpeechRecognizer.ERROR_AUDIO);
+            }
+        }
+
+        void speechStarted() {
+            if (stats.speechMs < 0) {
+                stats.speechMs = SystemClock.elapsedRealtime() - startedAt;
+                Log.i(TAG, "Speech after " + stats.speechMs + " ms");
+            }
+        }
+
+        /** Records the end of the turn in the stats and the log. */
+        void turnEnded() {
+            endedAt = SystemClock.elapsedRealtime();
+            stats.endMs = endedAt - startedAt;
+            stats.floor = gate.floor();
+            stats.threshold = gate.threshold();
+            Log.i(TAG, String.format(Locale.ROOT, "Turn ended after %d ms: floor %.2f, threshold %.2f,"
+                    + " %d loud chunks", stats.endMs, stats.floor, stats.threshold, gate.loudChunks()));
+        }
+
+        void cancelTimers() {
+            main.removeCallbacks(noSpeechTask);
+            main.removeCallbacks(maxListenTask);
+            main.removeCallbacks(muteTask);
+            main.removeCallbacks(watchdog);
+        }
+
+        void stopMic() {
+            capturing = false;
+            if (record != null) {
+                try {
+                    record.stop(); // ends the read loop, which releases it
+                } catch (RuntimeException e) {
+                    // never started, or already released
+                }
+            }
+        }
+    }
+
+    private final class Session extends Capture implements RecognitionListener {
+
         /** Chunks recorded by the mic, waiting to be sent to the current recognizer segment. */
         private LinkedBlockingQueue<byte[]> audio = new LinkedBlockingQueue<>();
         private SpeechRecognizer recognizer;
-        private AudioManager audioManager;
-        private AudioFocusRequest focus;
-        private AudioRecord record;
         private ParcelFileDescriptor pipeRead;
-        private volatile boolean capturing;
-        private boolean closed;
-        private boolean ended;
-        private boolean muted;
-        private volatile boolean heard;
         private boolean segmentActive;
         private boolean queueSwapped;
         private boolean silenceRunning;
-        private long listenStartedAt;
-        private volatile long lastVoiceAt;
+        private long segmentStartedAt;
         /** Completed recognizer segments, and the live partial of the current one. */
         private final StringBuilder doneText = new StringBuilder();
         private String partialText = "";
 
-        private final Runnable noSpeech = () -> {
-            if (!heard) {
-                beginEnd();
-            }
-        };
-        private final Runnable maxListen = this::beginEnd;
-        /**
-         * Silences the TV while the mic is open, for apps that ignore audio focus (CloudStream keeps
-         * playing). Muting is local on this box (no HDMI-CEC volume), and every TV stream shares the
-         * media volume, so it waits for the panel's start chime.
-         */
-        private final Runnable mute = () -> {
-            if (!closed && !ended && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
-                muted = true;
-            }
-        };
         /** Ends the turn only after END_SILENCE_MS of quiet, so pauses in a paragraph are kept. */
         private final Runnable silenceTick = new Runnable() {
             @Override
@@ -227,8 +544,8 @@ final class VoiceInput {
                 if (closed || ended) {
                     return;
                 }
-                if (heard && System.currentTimeMillis() - lastVoiceAt >= END_SILENCE_MS) {
-                    beginEnd();
+                if (heard && !fixed && SystemClock.elapsedRealtime() - lastVoiceAt >= END_SILENCE_MS) {
+                    beginEnd(false);
                     return;
                 }
                 main.postDelayed(this, 100);
@@ -243,37 +560,60 @@ final class VoiceInput {
             }
         };
 
-        Session(String language, long noSpeechMs) {
-            this.language = language;
-            this.noSpeechMs = noSpeechMs;
+        Session(String language, long noSpeechMs, long maxMs, boolean fixed, long skipMs) {
+            super(language, noSpeechMs, maxMs, fixed, skipMs);
         }
 
         @Override
         public void start() {
             listener.onPreparing();
-            // Pauses (or silences) what's playing while listening, like Google's assistant: the
-            // remote's mic otherwise hears the show and sends its dialogue as the request.
-            audioManager = context.getSystemService(AudioManager.class);
-            focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build())
-                    .build();
-            audioManager.requestAudioFocus(focus);
+            quiet.begin();
             recognizer = createRecognizer();
             if (recognizer == null) {
                 finish(SpeechRecognizer.ERROR_CLIENT);
                 return;
             }
             recognizer.setRecognitionListener(this);
-            if (Build.VERSION.SDK_INT >= 33 && openOwnMicrophone()) {
-                listenStartedAt = System.currentTimeMillis();
-                main.postDelayed(maxListen, MAX_LISTEN_MS);
+            if (Build.VERSION.SDK_INT >= 33 && openMic()) {
+                main.postDelayed(maxListenTask, maxMs);
                 startSegment();
             } else {
                 recognizer.startListening(intent(null));
             }
+        }
+
+        @Override
+        void noSpeech() {
+            if (!heard) {
+                beginEnd(false);
+            }
+        }
+
+        @Override
+        void timeUp() {
+            beginEnd(false);
+        }
+
+        @Override
+        void fail(int error) {
+            finish(error);
+        }
+
+        @Override
+        void audio(byte[] chunk, int length) {
+            offerAudio(length == CHUNK ? chunk : Arrays.copyOf(chunk, length));
+        }
+
+        @Override
+        void voiced(long now) {
+            if (heard) {
+                lastVoiceAt = now;
+            }
+        }
+
+        @Override
+        void micClosed() {
+            offerAudio(END);
         }
 
         private SpeechRecognizer createRecognizer() {
@@ -304,27 +644,6 @@ final class VoiceInput {
             return intent;
         }
 
-        /** Records into a pipe the recognizer reads; false leaves the recording to the recognizer. */
-        private boolean openOwnMicrophone() {
-            AudioRecord mic;
-            try {
-                int buffer = Math.max(AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT), CHUNK * 4);
-                mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, buffer);
-                if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
-                    mic.release();
-                    return false;
-                }
-            } catch (RuntimeException e) {
-                return false;
-            }
-            record = mic;
-            capturing = true;
-            new Thread(() -> recordLoop(mic), "VoiceInput-mic").start();
-            return true;
-        }
-
         /** Starts one recognizer segment reading the current audio queue through a fresh pipe. */
         private void startSegment() {
             if (closed || ended) {
@@ -333,6 +652,7 @@ final class VoiceInput {
             partialText = "";
             queueSwapped = false;
             segmentActive = true;
+            segmentStartedAt = SystemClock.elapsedRealtime();
             closePipeRead();
             ParcelFileDescriptor[] pipe;
             try {
@@ -363,51 +683,6 @@ final class VoiceInput {
             old.offer(END);
         }
 
-        /** Reads the microphone into the queue; the pipe can't block it while the model loads. */
-        private void recordLoop(AudioRecord mic) {
-            try {
-                mic.startRecording();
-                boolean first = true;
-                long lastLevel = 0;
-                while (capturing) {
-                    byte[] chunk = new byte[CHUNK];
-                    int read = mic.read(chunk, 0, CHUNK);
-                    if (read <= 0) {
-                        break;
-                    }
-                    offerAudio(read == CHUNK ? chunk : Arrays.copyOf(chunk, read));
-                    if (first) {
-                        first = false;
-                        main.post(() -> {
-                            if (session == this && !closed) {
-                                listener.onListening();
-                                main.postDelayed(noSpeech, noSpeechMs);
-                                main.postDelayed(mute, CHIME_MS);
-                            }
-                        });
-                    }
-                    long now = System.currentTimeMillis();
-                    if (now - lastLevel >= 80) {
-                        lastLevel = now;
-                        float level = level(chunk, read);
-                        if (heard && level >= SPEECH_LEVEL) {
-                            lastVoiceAt = now;
-                        }
-                        main.post(() -> {
-                            if (session == this && !closed) {
-                                listener.onLevel(level);
-                            }
-                        });
-                    }
-                }
-            } catch (RuntimeException e) {
-                // stopped under us: the pipe ends below
-            } finally {
-                mic.release(); // here, not in close(), so it can't happen in the middle of a read
-                offerAudio(END);
-            }
-        }
-
         private void pipeLoop(LinkedBlockingQueue<byte[]> queue, OutputStream out) {
             try (OutputStream pipe = out) {
                 while (true) {
@@ -422,21 +697,22 @@ final class VoiceInput {
             }
         }
 
-        /** Ends the turn now: Stop, max length, or the silence timeout. */
+        /** Done: ends the turn now. */
         @Override
         public void endAudio() {
-            beginEnd();
+            beginEnd(true);
         }
 
-        private void beginEnd() {
+        /** Ends the turn: Done (user), max length, no speech, or the silence timeout. */
+        private void beginEnd(boolean user) {
             if (closed || ended) {
                 return;
             }
             ended = true;
-            main.removeCallbacks(noSpeech);
-            main.removeCallbacks(maxListen);
+            cancelTimers();
             main.removeCallbacks(silenceTick);
-            releaseFocus();
+            quiet.end();
+            turnEnded();
             listener.onEndOfSpeech();
             if (record == null) {
                 if (recognizer != null && !closed) {
@@ -444,15 +720,12 @@ final class VoiceInput {
                 }
                 return;
             }
-            if (capturing) {
-                capturing = false;
-                stopRecord();
-            }
+            stopMic();
             if (!segmentActive) {
                 finishText(joined());
                 return;
             }
-            main.postDelayed(resultTimeout, RESULT_WAIT_MS);
+            main.postDelayed(resultTimeout, user && joined().isEmpty() ? LATE_RESULT_WAIT_MS : RESULT_WAIT_MS);
         }
 
         private String joined() {
@@ -462,27 +735,6 @@ final class VoiceInput {
                 return second;
             }
             return second.isEmpty() ? first : first + " " + second;
-        }
-
-        /** Lets the paused or muted show play again. */
-        private void releaseFocus() {
-            main.removeCallbacks(mute);
-            if (muted) {
-                muted = false;
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
-            }
-            if (focus != null) {
-                audioManager.abandonAudioFocusRequest(focus);
-                focus = null;
-            }
-        }
-
-        private void stopRecord() {
-            try {
-                record.stop();
-            } catch (RuntimeException e) {
-                // never started
-            }
         }
 
         private void finish(int error) {
@@ -510,11 +762,7 @@ final class VoiceInput {
             if (session == this) {
                 session = null;
             }
-            if (!said.isEmpty()) {
-                listener.onFinal(said);
-            } else {
-                listener.onError(SpeechRecognizer.ERROR_NO_MATCH);
-            }
+            deliver(said, endedAt);
         }
 
         private void closePipeRead() {
@@ -534,16 +782,12 @@ final class VoiceInput {
                 return;
             }
             closed = true;
-            releaseFocus();
-            main.removeCallbacks(noSpeech);
-            main.removeCallbacks(maxListen);
+            quiet.end();
+            cancelTimers();
             main.removeCallbacks(silenceTick);
             main.removeCallbacks(resultTimeout);
-            capturing = false;
             offerAudio(END);
-            if (record != null) {
-                stopRecord(); // ends the read loop, which releases it
-            }
+            stopMic();
             if (recognizer != null) {
                 recognizer.destroy();
             }
@@ -560,14 +804,19 @@ final class VoiceInput {
         @Override
         public void onBeginningOfSpeech() {
             if (!closed && !ended) {
-                heard = true;
-                lastVoiceAt = System.currentTimeMillis();
-                main.removeCallbacks(noSpeech);
-                if (!silenceRunning) {
-                    silenceRunning = true;
-                    main.postDelayed(silenceTick, 100);
-                }
+                markHeard();
                 listener.onHearing();
+            }
+        }
+
+        private void markHeard() {
+            heard = true;
+            lastVoiceAt = SystemClock.elapsedRealtime();
+            speechStarted();
+            main.removeCallbacks(noSpeechTask);
+            if (!silenceRunning) {
+                silenceRunning = true;
+                main.postDelayed(silenceTick, 100);
             }
         }
 
@@ -588,7 +837,7 @@ final class VoiceInput {
                 return;
             }
             if (record == null) {
-                beginEnd();
+                beginEnd(false);
                 return;
             }
             if (!queueSwapped) {
@@ -603,6 +852,20 @@ final class VoiceInput {
                 return;
             }
             String text = joined();
+            boolean quietGiveUp = error == SpeechRecognizer.ERROR_NO_MATCH
+                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
+            if (!ended && !heard && text.isEmpty() && quietGiveUp && capturing
+                    && SystemClock.elapsedRealtime() - segmentStartedAt >= 1000) {
+                // Google gives up after a few quiet seconds; our own no-speech timer decides instead,
+                // so a 25 s live window really waits 25 s.
+                segmentActive = false;
+                if (!queueSwapped) {
+                    swapQueue();
+                    queueSwapped = true;
+                }
+                main.post(this::startSegment); // once the recognizer has settled after its error
+                return;
+            }
             if (ended || !text.isEmpty()) {
                 finishText(text);
             } else {
@@ -633,8 +896,8 @@ final class VoiceInput {
             }
             segmentActive = false;
             closePipeRead();
-            if (System.currentTimeMillis() - listenStartedAt >= MAX_LISTEN_MS) {
-                beginEnd();
+            if (SystemClock.elapsedRealtime() - startedAt >= maxMs) {
+                beginEnd(false);
                 return;
             }
             if (record != null && !queueSwapped) {
@@ -648,13 +911,7 @@ final class VoiceInput {
         public void onPartialResults(Bundle partialResults) {
             String text = first(partialResults);
             if (!closed && !ended && !text.isEmpty()) {
-                heard = true;
-                lastVoiceAt = System.currentTimeMillis();
-                main.removeCallbacks(noSpeech);
-                if (!silenceRunning) {
-                    silenceRunning = true;
-                    main.postDelayed(silenceTick, 100);
-                }
+                markHeard();
                 partialText = text;
                 listener.onPartial(joined());
             }
@@ -666,41 +923,25 @@ final class VoiceInput {
     }
 
     /**
-     * Records locally, ends after CLOUD_SILENCE_MS of quiet and uploads a WAV to Groq Whisper or
-     * Deepgram Nova-3. No on-device recognizer model loads, so speech is heard from the first word
-     * and long paragraphs are not split by Google's endpointer.
+     * Records locally, ends after CLOUD_SILENCE_MS of quiet and uploads a WAV to Groq Whisper,
+     * Deepgram Nova-3, Gemini or Sarvam Saaras. No on-device recognizer model loads, so speech is
+     * heard from the first word and long paragraphs are not split by Google's endpointer.
      */
-    private final class CloudSession implements Engine {
+    private final class CloudSession extends Capture {
 
-        private final String recognizer, language;
-        private final long noSpeechMs;
+        private final String recognizer;
         private final ByteArrayOutputStream pcm = new ByteArrayOutputStream(64 * 1024);
-        private AudioManager audioManager;
-        private AudioFocusRequest focus;
-        private AudioRecord record;
-        private volatile boolean capturing, closed, ended, heard;
-        private boolean muted, silenceRunning;
-        private long lastVoiceAt;
+        private boolean silenceRunning;
+        /** Names Saaras v4 should expect, gathered while the user speaks. */
+        private volatile List<String> terms;
 
-        private final Runnable noSpeech = () -> {
-            if (!heard) {
-                finish(SpeechRecognizer.ERROR_NO_MATCH);
-            }
-        };
-        private final Runnable maxListen = this::beginEnd;
-        private final Runnable mute = () -> {
-            if (!closed && !ended && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC)) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
-                muted = true;
-            }
-        };
         private final Runnable silenceTick = new Runnable() {
             @Override
             public void run() {
                 if (closed || ended) {
                     return;
                 }
-                if (heard && System.currentTimeMillis() - lastVoiceAt >= CLOUD_SILENCE_MS) {
+                if (heard && !fixed && SystemClock.elapsedRealtime() - lastVoiceAt >= CLOUD_SILENCE_MS) {
                     beginEnd();
                     return;
                 }
@@ -708,108 +949,75 @@ final class VoiceInput {
             }
         };
 
-        CloudSession(String recognizer, String language, long noSpeechMs) {
+        CloudSession(String recognizer, String language, long noSpeechMs, long maxMs, boolean fixed, long skipMs) {
+            super(language, noSpeechMs, maxMs, fixed, skipMs);
             this.recognizer = recognizer;
-            this.language = language;
-            this.noSpeechMs = noSpeechMs;
         }
 
         @Override
         public void start() {
             listener.onPreparing();
-            audioManager = context.getSystemService(AudioManager.class);
-            focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build())
-                    .build();
-            audioManager.requestAudioFocus(focus);
-            AudioRecord mic;
-            try {
-                int buffer = Math.max(AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT), CHUNK * 4);
-                mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, buffer);
-                if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
-                    mic.release();
-                    finish(SpeechRecognizer.ERROR_AUDIO);
-                    return;
-                }
-            } catch (RuntimeException e) {
+            quiet.begin();
+            if (!openMic()) {
                 finish(SpeechRecognizer.ERROR_AUDIO);
                 return;
             }
-            record = mic;
-            capturing = true;
-            main.postDelayed(maxListen, MAX_LISTEN_MS);
-            new Thread(this::recordLoop, "VoiceInput-cloud-mic").start();
+            main.postDelayed(maxListenTask, maxMs);
+            if (usesKeyterms()) {
+                Context app = context.getApplicationContext();
+                new Thread(() -> terms = keyterms(app), "VoiceInput-keyterms").start();
+            }
         }
 
-        private void recordLoop() {
-            try {
-                record.startRecording();
-                boolean first = true;
-                long firstChunkAt = 0;
-                long lastLevel = 0;
-                while (capturing) {
-                    byte[] chunk = new byte[CHUNK];
-                    int read = record.read(chunk, 0, CHUNK);
-                    if (read <= 0) {
-                        break;
-                    }
-                    long now = System.currentTimeMillis();
-                    if (first) {
-                        first = false;
-                        firstChunkAt = now;
-                        main.post(() -> {
-                            if (session == this && !closed) {
-                                listener.onListening();
-                                main.postDelayed(noSpeech, noSpeechMs);
-                                main.postDelayed(mute, CHIME_MS);
-                            }
-                        });
-                    }
-                    if (firstChunkAt == 0) {
-                        firstChunkAt = now;
-                    }
-                    // Drop the TV audio and start chime before the show is muted.
-                    if (now - firstChunkAt >= CHIME_MS) {
-                        synchronized (pcm) {
-                            pcm.write(chunk, 0, read);
-                        }
-                        if (now - lastLevel >= 80) {
-                            lastLevel = now;
-                            float level = level(chunk, read);
-                            if (level >= SPEECH_LEVEL) {
-                                lastVoiceAt = now;
-                                if (!heard) {
-                                    main.post(() -> {
-                                        if (session == this && !closed && !heard) {
-                                            heard = true;
-                                            main.removeCallbacks(noSpeech);
-                                            if (!silenceRunning) {
-                                                silenceRunning = true;
-                                                main.postDelayed(silenceTick, 100);
-                                            }
-                                            listener.onHearing();
-                                        }
-                                    });
-                                }
-                            }
-                            main.post(() -> {
-                                if (session == this && !closed) {
-                                    listener.onLevel(level);
-                                }
-                            });
-                        }
-                    }
-                }
-            } catch (RuntimeException e) {
-                // stopped under us
-            } finally {
-                record.release();
+        private boolean usesKeyterms() {
+            return AgentPrefs.RECOGNIZER_SARVAM.equals(recognizer)
+                    && "saaras:v4".equals(AgentPrefs.speechModel(context, recognizer));
+        }
+
+        @Override
+        void noSpeech() {
+            if (!heard) {
+                finish(SpeechRecognizer.ERROR_NO_MATCH);
             }
+        }
+
+        @Override
+        void timeUp() {
+            beginEnd();
+        }
+
+        @Override
+        void fail(int error) {
+            finish(error);
+        }
+
+        @Override
+        void audio(byte[] chunk, int length) {
+            synchronized (pcm) {
+                pcm.write(chunk, 0, length);
+            }
+        }
+
+        @Override
+        void voiced(long now) {
+            lastVoiceAt = now;
+            if (!heard && gate.burst()) {
+                main.post(this::heardNow);
+            }
+        }
+
+        private void heardNow() {
+            if (session != this || closed || ended || heard) {
+                return;
+            }
+            heard = true;
+            speechStarted();
+            main.removeCallbacks(noSpeechTask);
+            if (!silenceRunning) {
+                silenceRunning = true;
+                main.postDelayed(silenceTick, 100);
+            }
+            listener.onHearing();
         }
 
         private void beginEnd() {
@@ -817,26 +1025,19 @@ final class VoiceInput {
                 return;
             }
             ended = true;
-            main.removeCallbacks(noSpeech);
-            main.removeCallbacks(maxListen);
+            cancelTimers();
             main.removeCallbacks(silenceTick);
-            releaseFocus();
+            quiet.end();
+            turnEnded();
             listener.onEndOfSpeech();
-            capturing = false;
-            if (record != null) {
-                try {
-                    record.stop();
-                } catch (RuntimeException e) {
-                    // never started
-                }
-            }
+            stopMic();
             byte[] raw;
             synchronized (pcm) {
-                if (pcm.size() < CHUNK * 2) {
-                    finish(SpeechRecognizer.ERROR_NO_MATCH);
-                    return;
-                }
                 raw = pcm.toByteArray();
+            }
+            if (raw.length < CHUNK * 2 || gate.loudChunks() < 3) {
+                finish(SpeechRecognizer.ERROR_NO_MATCH); // nothing worth an upload, nor a made-up transcript
+                return;
             }
             String key = AgentPrefs.speechApiKey(context, recognizer).trim();
             if (key.isEmpty()) {
@@ -846,39 +1047,46 @@ final class VoiceInput {
             }
             String provider = recognizer;
             String model = AgentPrefs.speechModel(context, provider);
-            byte[] wave = wav(raw);
+            List<String> known = terms;
+            boolean wantTerms = usesKeyterms();
+            Context app = context.getApplicationContext();
             new Thread(() -> {
                 try {
                     String text;
+                    String heardLanguage = "";
                     if (AgentPrefs.RECOGNIZER_SARVAM.equals(provider)) {
-                        text = sarvamChunks(raw, key, model, language);
+                        List<String> names = known != null || !wantTerms ? known : keyterms(app);
+                        String[] result = sarvamPieces(raw, key, model, language, names);
+                        text = result[0];
+                        heardLanguage = result[1];
                     } else if (AgentPrefs.RECOGNIZER_GROQ.equals(provider)) {
-                        text = groq(wave, key, model);
+                        text = groq(wav(raw), key, model);
                     } else if (AgentPrefs.RECOGNIZER_GEMINI.equals(provider)) {
-                        text = gemini(wave, key, model);
+                        text = gemini(wav(raw), key, model);
                     } else {
-                        text = deepgram(wave, key, language);
+                        text = deepgram(wav(raw), key, language);
                     }
-                    main.post(() -> finishText(text));
+                    String spoken = heardLanguage;
+                    Log.i(TAG, AgentPrefs.recognizerName(provider) + ": uploaded " + raw.length / 1024
+                            + " KB, answer after " + (SystemClock.elapsedRealtime() - endedAt) + " ms");
+                    main.post(() -> {
+                        if (!closed && !spoken.isEmpty()) {
+                            detectedLanguage = spoken;
+                            detectedAt = SystemClock.elapsedRealtime();
+                            stats.language = spoken;
+                        }
+                        finishText(text);
+                    });
                 } catch (CloudError e) {
                     main.post(() -> finishError(e.getMessage()));
+                } catch (SocketTimeoutException e) {
+                    main.post(() -> finishError(AgentPrefs.recognizerName(provider)
+                            + " didn't answer in time. Try again, or type below"));
                 } catch (IOException e) {
                     main.post(() -> finishError(AgentPrefs.recognizerName(provider)
                             + " speech needs the internet. Check the connection, or type below"));
                 }
             }, "VoiceInput-cloud").start();
-        }
-
-        private void releaseFocus() {
-            main.removeCallbacks(mute);
-            if (muted) {
-                muted = false;
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
-            }
-            if (focus != null) {
-                audioManager.abandonAudioFocusRequest(focus);
-                focus = null;
-            }
         }
 
         private void finish(int error) {
@@ -901,17 +1109,14 @@ final class VoiceInput {
             if (session == this) {
                 session = null;
             }
-            if (!said.isEmpty()) {
-                listener.onFinal(said);
-            } else {
-                listener.onError(SpeechRecognizer.ERROR_NO_MATCH);
-            }
+            deliver(said, endedAt);
         }
 
         private void finishError(String message) {
             if (closed) {
                 return;
             }
+            Log.w(TAG, message);
             close();
             if (session == this) {
                 session = null;
@@ -930,18 +1135,10 @@ final class VoiceInput {
                 return;
             }
             closed = true;
-            releaseFocus();
-            main.removeCallbacks(noSpeech);
-            main.removeCallbacks(maxListen);
+            quiet.end();
+            cancelTimers();
             main.removeCallbacks(silenceTick);
-            capturing = false;
-            if (record != null) {
-                try {
-                    record.stop();
-                } catch (RuntimeException e) {
-                    // never started
-                }
-            }
+            stopMic();
         }
     }
 
@@ -951,6 +1148,47 @@ final class VoiceInput {
         CloudError(int status, String message) {
             super(message);
             this.status = status;
+        }
+    }
+
+    /** Up to 50 names Saaras v4 should expect: the assistant's name, favourite and Tamil channels, apps. */
+    private static synchronized List<String> keyterms(Context context) {
+        long now = SystemClock.elapsedRealtime();
+        if (keyterms != null && now - keytermsAt < KEYTERMS_MS) {
+            return keyterms;
+        }
+        Map<String, String> terms = new LinkedHashMap<>();
+        String name = AgentPrefs.assistantName(context);
+        if (!name.equals(AgentPrefs.DEFAULT_NAME)) {
+            addTerm(terms, name);
+        }
+        try {
+            for (Channel channel : FavouriteChannels.channels(context)) {
+                addTerm(terms, channel.name);
+            }
+        } catch (RuntimeException e) {
+            // no channel list
+        }
+        for (String channel : TAMIL_CHANNELS) {
+            addTerm(terms, channel);
+        }
+        try {
+            for (AppEntry app : new AppStore(context).load("most")) {
+                addTerm(terms, app.label);
+            }
+        } catch (RuntimeException e) {
+            // no app list
+        }
+        List<String> list = new ArrayList<>(terms.values());
+        keyterms = list.size() > 50 ? new ArrayList<>(list.subList(0, 50)) : list;
+        keytermsAt = now;
+        return keyterms;
+    }
+
+    private static void addTerm(Map<String, String> terms, String term) {
+        String t = term == null ? "" : term.trim();
+        if (!t.isEmpty() && t.length() <= 64) {
+            terms.putIfAbsent(t.toLowerCase(Locale.ROOT), t);
         }
     }
 
@@ -1132,28 +1370,83 @@ final class VoiceInput {
         }
     }
 
-    /** Sarvam's REST endpoint accepts up to 30 s per clip; send 25 s pieces and join them. */
-    private static String sarvamChunks(byte[] raw, String key, String model, String language)
-            throws IOException, CloudError {
-        int maxBytes = RATE * 2 * 25;
-        StringBuilder said = new StringBuilder();
-        for (int start = 0; start < raw.length; start += maxBytes) {
-            int length = Math.min(maxBytes, raw.length - start);
-            if (length <= 1) {
-                break;
-            }
-            length -= length % 2;
-            byte[] piece = Arrays.copyOfRange(raw, start, start + length);
-            String part = sarvam(wav(piece), key, model, sarvamLanguage(language));
-            if (part.isEmpty()) {
+    /**
+     * Sarvam's REST endpoint takes up to 30 s a clip. A longer turn is cut at quiet moments into
+     * near-equal pieces that upload at the same time; quiet pieces are skipped, and a piece that
+     * fails costs only its own words. Returns {transcript, language of the longest piece}.
+     */
+    private static String[] sarvamPieces(byte[] raw, String key, String model, String language,
+            List<String> keyterms) throws IOException, CloudError {
+        int[] cuts = VoiceText.cuts(raw, raw.length, SARVAM_PIECE_BYTES, CHUNK, SARVAM_SLACK_BYTES);
+        int n = cuts.length - 1;
+        String code = sarvamLanguage(language);
+        String[][] results = new String[n][];
+        Exception[] errors = new Exception[n];
+        Thread[] threads = new Thread[n];
+        for (int i = 0; i < n; i++) {
+            int from = cuts[i];
+            int to = cuts[i + 1];
+            int index = i;
+            if (n > 1 && VoiceText.loudWindows(raw, from, to, CHUNK) < 3) {
                 continue;
             }
-            if (said.length() > 0) {
-                said.append(' ');
+            Runnable job = () -> {
+                try {
+                    results[index] = sarvam(wav(Arrays.copyOfRange(raw, from, to)), key, model, code, keyterms);
+                } catch (IOException | CloudError e) {
+                    errors[index] = e;
+                }
+            };
+            if (n == 1) {
+                job.run();
+            } else {
+                threads[i] = new Thread(job, "VoiceInput-sarvam-" + i);
+                threads[i].start();
             }
-            said.append(part);
         }
-        return said.toString();
+        for (Thread thread : threads) {
+            if (thread != null) {
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted");
+                }
+            }
+        }
+        StringBuilder said = new StringBuilder();
+        String spoken = "";
+        int longest = 0;
+        Exception failure = null;
+        for (int i = 0; i < n; i++) {
+            if (results[i] == null) {
+                if (failure == null) {
+                    failure = errors[i];
+                }
+                continue;
+            }
+            String part = results[i][0];
+            if (part.length() > longest) {
+                longest = part.length();
+                spoken = results[i][1];
+            }
+            if (!part.isEmpty()) {
+                if (said.length() > 0) {
+                    said.append(' ');
+                }
+                said.append(part);
+            }
+        }
+        if (n > 1) {
+            Log.i(TAG, "Sarvam: " + n + " pieces" + (failure != null ? ", some failed" : ""));
+        }
+        if (said.length() == 0 && failure != null) {
+            if (failure instanceof CloudError) {
+                throw (CloudError) failure;
+            }
+            throw (IOException) failure;
+        }
+        return new String[]{said.toString(), spoken};
     }
 
     private static String sarvamLanguage(String tag) {
@@ -1171,12 +1464,13 @@ final class VoiceInput {
 
     /**
      * Sarvam Saaras v4/v3 in codemix mode: Tamil (and other Indic) words stay in their own script,
-     * English words stay English. Auto language detection handles mid-sentence code-switching.
+     * English words stay English. Auto language detection handles mid-sentence code-switching, and
+     * keyterms (v4 only) bias it towards channel and app names. Returns {transcript, language code}.
      */
-    private static String sarvam(byte[] wave, String key, String model, String language)
+    private static String[] sarvam(byte[] wave, String key, String model, String language, List<String> keyterms)
             throws IOException, CloudError {
         String boundary = "----TVHome" + System.nanoTime();
-        ByteArrayOutputStream body = new ByteArrayOutputStream(wave.length + 768);
+        ByteArrayOutputStream body = new ByteArrayOutputStream(wave.length + 2048);
         String name = model == null || model.isEmpty() ? "saaras:v4" : model;
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
                 + name + "\r\n").getBytes(StandardCharsets.UTF_8));
@@ -1184,6 +1478,10 @@ final class VoiceInput {
                 + "codemix\r\n").getBytes(StandardCharsets.UTF_8));
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"language_code\"\r\n\r\n"
                 + language + "\r\n").getBytes(StandardCharsets.UTF_8));
+        if (keyterms != null && !keyterms.isEmpty() && "saaras:v4".equals(name)) {
+            write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
+                    + new JSONArray(keyterms) + "\r\n").getBytes(StandardCharsets.UTF_8));
+        }
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\";"
                 + " filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         write(body, wave);
@@ -1205,7 +1503,9 @@ final class VoiceInput {
         }
         String text = cloudReply(connection, "Sarvam");
         try {
-            return new JSONObject(text).optString("transcript", "").trim();
+            JSONObject json = new JSONObject(text);
+            String spoken = json.isNull("language_code") ? "" : json.optString("language_code", "");
+            return new String[]{json.optString("transcript", "").trim(), spoken};
         } catch (JSONException e) {
             throw new CloudError(0, "Sarvam sent something unreadable. Try again");
         }
@@ -1235,21 +1535,5 @@ final class VoiceInput {
     private static String first(Bundle results) {
         List<String> texts = results == null ? null : results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         return texts == null || texts.isEmpty() || texts.get(0) == null ? "" : texts.get(0).trim();
-    }
-
-    /** Peak-ish loudness of 16-bit samples, on a soft log scale so speech fills most of the bar. */
-    private static float level(byte[] pcm, int length) {
-        long sum = 0;
-        int samples = length / 2;
-        for (int i = 0; i + 1 < length; i += 2) {
-            int sample = (short) ((pcm[i] & 0xff) | (pcm[i + 1] << 8));
-            sum += (long) sample * sample;
-        }
-        if (samples == 0) {
-            return 0f;
-        }
-        double rms = Math.sqrt(sum / (double) samples);
-        double db = 20 * Math.log10(Math.max(rms, 1) / 32768.0); // about -90 (silence) to 0
-        return (float) Math.max(0, Math.min(1, (db + 60) / 45));
     }
 }
