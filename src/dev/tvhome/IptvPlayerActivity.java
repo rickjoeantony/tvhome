@@ -203,6 +203,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildViews();
         setContentView(root);
+        root.requestFocus();
         open(getIntent());
     }
 
@@ -333,8 +334,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         radio = isRadio(channel);
         showRadio(radio);
         hideCard();
-        showBanner(channel);
         showStatus("Tuning");
+        showBanner(channel);
         resolveAndPlay();
     }
 
@@ -393,7 +394,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             step++;
         }
         if (failure != null) {
-            fail(failure[0], failure[1], true);
+            fail(failure[0], failure[1] + (missing == null ? ""
+                    : " " + ExternalPlayers.name(missing) + " may play it, but it is not installed."), true);
             return;
         }
         String reason = IptvPlayer.reason(stream);
@@ -617,6 +619,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         handler.removeCallbacks(firstFrameTimeout);
         hideStatus();
         hideCard();
+        if (banner.getVisibility() == View.VISIBLE) {
+            armBanner();
+        }
         long now = SystemClock.elapsedRealtime();
         if (now - playingSince > STABLE_MS) {
             reconnects = 0;
@@ -1581,6 +1586,15 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         banner.animate().cancel();
         banner.setAlpha(1f);
         banner.setVisibility(View.VISIBLE);
+        // The tuning channel's banner stays until it plays or fails; a zap preview hides on its own.
+        if (channel != current || status.getVisibility() != View.VISIBLE) {
+            armBanner();
+        } else {
+            handler.removeCallbacks(hideBanner);
+        }
+    }
+
+    private void armBanner() {
         handler.removeCallbacks(hideBanner);
         handler.postDelayed(hideBanner, BANNER_MS);
     }
@@ -1610,6 +1624,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         fillHints(cardHints, hints);
         cardHints.setVisibility(hints.length == 0 ? View.GONE : View.VISIBLE);
         card.setVisibility(View.VISIBLE);
+        if (banner.getVisibility() == View.VISIBLE) {
+            armBanner();
+        }
     }
 
     private void hideCard() {
@@ -1636,7 +1653,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private void buildViews() {
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
+        // Focused from the start, so leaving touch mode (adb, a phone) doesn't swallow the first key.
         root.setFocusable(true);
+        root.setFocusableInTouchMode(true);
         root.setDefaultFocusHighlightEnabled(false);
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot) {
@@ -1659,11 +1678,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         radioColumn.addView(radioLogo, new LinearLayout.LayoutParams(px(320), px(180)));
         radioName = text("", 32, theme.text, MEDIUM);
         radioName.setPadding(0, px(24), 0, 0);
-        radioColumn.addView(radioName);
+        radioColumn.addView(radioName, new LinearLayout.LayoutParams(WRAP, WRAP));
         TextView radioKicker = text("RADIO", 14, theme.accentText, MEDIUM);
         radioKicker.setLetterSpacing(0.12f);
         radioKicker.setPadding(0, px(8), 0, 0);
-        radioColumn.addView(radioKicker);
+        radioColumn.addView(radioKicker, new LinearLayout.LayoutParams(WRAP, WRAP));
         radioPanel = radioColumn;
         radioPanel.setVisibility(View.GONE);
         root.addView(radioPanel, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -1687,7 +1706,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         status.addView(spinner, new LinearLayout.LayoutParams(px(48), px(48)));
         statusText = text("", 20, theme.text, MEDIUM);
         statusText.setPadding(0, px(14), 0, 0);
-        status.addView(statusText);
+        status.addView(statusText, new LinearLayout.LayoutParams(WRAP, WRAP));
         status.setVisibility(View.GONE);
         root.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
 
