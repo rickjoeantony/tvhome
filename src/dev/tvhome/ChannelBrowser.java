@@ -674,7 +674,7 @@ final class ChannelBrowser {
                     }
                 }
             }
-            IptvHooks.play(activity, channel.iptv, zap.isEmpty() ? null : zap);
+            IptvPlayer.play(activity, channel.iptv, zap.isEmpty() ? null : zap);
             return;
         }
         dialog.dismiss();

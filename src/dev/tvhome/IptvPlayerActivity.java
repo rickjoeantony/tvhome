@@ -60,6 +60,8 @@ import java.util.concurrent.RejectedExecutionException;
 public final class IptvPlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     static final String EXTRA_KEY = "key";
+    /** Set once the key was looked up off the main thread, so a missing channel is reported, not retried. */
+    private static final String EXTRA_LOOKED_UP = "looked_up";
 
     private static final long ZAP_DELAY_MS = 500;
     private static final long DIGIT_PAUSE_MS = 2000;
@@ -282,6 +284,20 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         IptvChannel channel = key == null ? null : IptvStore.find(this, key);
         if (channel == null && given != null) {
             channel = channels(given, key);
+        }
+        if (channel == null && key != null && !intent.getBooleanExtra(EXTRA_LOOKED_UP, false)) {
+            // After a restart the source's cache isn't read yet: read it off the main thread, then retry.
+            intent.putExtra(EXTRA_LOOKED_UP, true);
+            Context app = getApplicationContext();
+            new Thread(() -> {
+                IptvStore.find(app, key);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && intent == getIntent()) {
+                        open(intent);
+                    }
+                });
+            }, "iptv-find").start();
+            return;
         }
         if (channel == null) {
             showCard("Channel not found", "It may have left its playlist. Refresh the source in Settings.");
