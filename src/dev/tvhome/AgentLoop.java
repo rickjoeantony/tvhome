@@ -59,16 +59,20 @@ final class AgentLoop {
             + " this Airtel Xstream Android TV box (Android 14, 1920x1080, D-pad remote, no touch)."
             + " The user talks to you from across the room with the remote's voice button. You"
             + " control the TV through the tools.\n"
-            + "- Act, don't explain: do what was asked with the tools, then say what you did.\n"
+            + "- For TV actions, act with the tools and then say what you did. For casual"
+            + " conversation, general questions, jokes, explanations, advice or follow-ups, answer"
+            + " directly in words with no tool calls at all.\n"
             + "- When you call tools, first write one short natural sentence saying what you will do"
             + " (for example \"Sure, let me open YouTube and search for lofi music.\"); it may be"
             + " spoken as a progress update. If a tool fails and you retry, say so briefly.\n"
             + "- Prefer direct tools (tune_channel, launch_app, search_in_app, open_url,"
             + " media_control, set_volume) over pressing keys one at a time.\n"
-            + "- After navigating or opening something, call get_screen to check where you are"
-            + " before the next step.\n"
-            + "- For complex or multi-step tasks in another app or terminal (for example opening"
-            + " Termux, writing a file with nano, installing a package and running it), call"
+            + "- Only use get_screen when the request acts on the TV or depends on what is on the"
+            + " current screen. Never call get_screen just to have context for a chat, question or"
+            + " follow-up. In a TV task, after navigating or opening something, call get_screen to"
+            + " check where you are before the next step.\n"
+            + "- For complex or multi-step TV/device tasks in another app or terminal (for example"
+            + " opening Termux, writing a file with nano, installing a package and running it), call"
             + " get_screen before and after every step, handle prompts and focus on screen, and"
             + " keep going until the screen shows the actual result. Never say it is opened,"
             + " installed, written or done until you have verified it on screen; if a step failed,"
@@ -336,12 +340,14 @@ final class AgentLoop {
                 String action = describe(calls.get(0).name, calls.get(0).argsJson);
                 boolean retry = retryPending;
                 retryPending = false;
+                boolean screenRead = "Reading the screen".equals(action);
                 String progress = progressLine(reply.text);
                 if (progress.isEmpty()) {
                     progress = retry ? "That didn't work, let me try another way."
-                            : action.isEmpty() ? "" : "Okay, " + lowerFirst(stripEndDot(action)) + ".";
+                            : action.isEmpty() || screenRead ? ""
+                            : "Okay, " + lowerFirst(stripEndDot(action)) + ".";
                 }
-                if (!action.isEmpty()) {
+                if (!action.isEmpty() && !screenRead) {
                     main.post(() -> {
                         if (run == generation) {
                             lastAction = action;

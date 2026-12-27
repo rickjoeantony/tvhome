@@ -139,9 +139,11 @@ final class AgentTools {
         tools.add(tool("get_screen", "Reads the TV screen: the app in front, the focused element, and a"
                         + " numbered list of visible elements as [id] Class \"text\" id=view_id {flags}"
                         + " @(left,top,right,bottom) in 1920x1080 screen pixels, indented under their"
-                        + " parents. {focused} marks what the remote's ok key acts on. Call it first, and"
-                        + " again after actions to check what happened. Ids stay valid until the next"
-                        + " get_screen or click_text. Video players often show few or no elements.",
+                        + " parents. {focused} marks what the remote's ok key acts on. Only call it when"
+                        + " the request acts on the TV or needs the current screen; never for casual"
+                        + " conversation, questions, jokes or explanations. In a TV task call it before"
+                        + " acting and again after actions to check what happened. Ids stay valid until"
+                        + " the next get_screen or click_text. Video players often show few or no elements.",
                 required(),
                 "screenshot", param("boolean", "Also attach a screenshot image. Only if you can see"
                         + " images and the element list is not enough; protected video comes out black.")));

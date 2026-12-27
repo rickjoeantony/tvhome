@@ -51,13 +51,16 @@ adb shell am start -n dev.tvhome/.HomeActivity   # [U] back to TV Home
 adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'volume to 20'"   # [U] runs an assistant request, no panel
 ```
 
-### 1.3 Complex tasks: read the screen and verify
+### 1.3 Complex TV tasks: read the screen and verify
 
-For a request that takes several steps inside an app or terminal, never act blind and never report
-success from a tool call alone. Use a get_screen, act, get_screen loop: read the screen first,
-perform one action, then read again to confirm focus, text, dialogs and results before the next
-step. Keep going until the screen literally shows the requested result; if it does not, say what
-you see and try another way instead of saying it is complete.
+This applies only when the request acts on the TV or device. Casual conversation, general questions,
+jokes, explanations, advice and follow-ups must answer directly with no tool calls and no get_screen.
+
+For a TV request that takes several steps inside an app or terminal, never act blind and never
+report success from a tool call alone. Use a get_screen, act, get_screen loop: read the screen
+first, perform one action, then read again to confirm focus, text, dialogs and results before the
+next step. Keep going until the screen literally shows the requested result; if it does not, say
+what you see and try another way instead of saying it is complete.
 
 Example: open Termux, use nano to write a hello world Python program, install Python with pkg and
 run it.
@@ -617,14 +620,15 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.18, versionCode 20 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.19, versionCode 21 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
   selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
   hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress,
-  screen-verified complex task rules, New chat, Live conversation and JARVIS style; 2.17 was code
-  19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10
-  code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5,
-  2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  screen-verified complex TV tasks scoped away from casual chat, New chat, Live conversation and
+  JARVIS style; 2.18 was code 20, 2.17 code 19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13
+  code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6
+  code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -845,10 +849,13 @@ adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'wha
   foreground app, the voice language, where the status card sits, then `res/raw/tv_skill.md`, then
   the user's custom instructions. Follow-ups within 3 minutes keep the conversation. Max steps
   default 25.
-- Verification rule (2.16): the core prompt, `res/raw/tv_skill.md` and `SKILL.md` tell the assistant
-  to use a get_screen, act, get_screen loop for complex multi-step tasks (the Termux + nano + pkg
-  install python + run hello world example is written out) and never claim opened/installed/written/
-  done until the screen shows the result or verified output appears.
+- Verification rule (2.16, scoped 2.19): the core prompt, `res/raw/tv_skill.md`, `get_screen` tool
+  description and `SKILL.md` tell the assistant to use a get_screen, act, get_screen loop only for
+  complex TV/device tasks (the Termux + nano + pkg install python + run hello world example is
+  written out), and to answer casual conversation, general questions, jokes, explanations, advice
+  and follow-ups directly with no tool calls and no get_screen. The 2.18 prompt and get_screen
+  description said "Call it first" too broadly, which made casual replies read the screen and say
+  "Reading the screen"; progress speech also no longer speaks a get_screen-only action.
 - Live conversation (2.18, default off): Settings > Assistant > Personalise > Listening > Live
   conversation, pref `live_conversation`; receiver extra `--ez live true`. Press the voice button
   once and talk back and forth. Panel submits pass `live` to `Relay`; after a non-error reply,
