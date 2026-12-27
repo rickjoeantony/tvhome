@@ -52,6 +52,9 @@
         <package android:name="com.airtel.tv" />
         <package android:name="com.google.android.katniss" />
         <package android:name="com.google.android.tts" />
+        <!-- IPTV channels the built-in player can't play (DASH, DRM, UDP, RTMP) open in these. -->
+        <package android:name="org.videolan.vlc" />
+        <package android:name="org.xbmc.kodi" />
     </queries>
 
     <!-- Cleartext: the assistant may use an AI server on the LAN (Ollama, LM Studio) over http. -->
@@ -97,6 +100,18 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- IPTV player. Own task, so BACK from VLC or Kodi returns to where the channel was picked,
+             and Home or another app in front ends it. -->
+        <activity
+            android:name=".IptvPlayerActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.tvhome.player"
+            android:excludeFromRecents="true"
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density" />
 
         <!-- adb only (DUMP): sets the assistant's provider and key from a computer. -->
         <receiver
