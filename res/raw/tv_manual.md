@@ -51,7 +51,31 @@ adb shell am start -n dev.tvhome/.HomeActivity   # [U] back to TV Home
 adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'volume to 20'"   # [U] runs an assistant request, no panel
 ```
 
-### 1.3 Safety rules
+### 1.3 Complex tasks: read the screen and verify
+
+For a request that takes several steps inside an app or terminal, never act blind and never report
+success from a tool call alone. Use a get_screen, act, get_screen loop: read the screen first,
+perform one action, then read again to confirm focus, text, dialogs and results before the next
+step. Keep going until the screen literally shows the requested result; if it does not, say what
+you see and try another way instead of saying it is complete.
+
+Example: open Termux, use nano to write a hello world Python program, install Python with pkg and
+run it.
+
+1. `launch_app` Termux, then `get_screen`; click the terminal or press OK to focus the prompt and
+   `get_screen` again.
+2. Type commands with `type_text` (submit true) or, if the terminal does not take it, `adb_shell`
+   `input text '...'` then `press_key` ENTER. Check the command echoed on screen.
+3. `pkg install python`: read the screen, answer any y/n prompt, wait until the prompt returns, then
+   run `python --version` and check a version is printed.
+4. `nano hello.py`: read the screen, type `print("Hello, World!")`, save and exit with the
+   on-screen nano keys. If nano's control keys do not reach Termux, fall back to
+   `printf 'print("Hello, World!")\n' > hello.py` and verify with `cat hello.py`.
+5. Run `python hello.py`, call `get_screen`, and confirm the output shows `Hello, World!` before
+   telling the user it works. Do not say installed, opened, written or done until the screen or a
+   verified command output proves it.
+
+### 1.4 Safety rules
 
 - Never turn off Wi-Fi (adb runs over it) or Bluetooth (the remote), never forget the network.
 - Never change `wm size` or `wm density`.
@@ -593,13 +617,13 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.15, versionCode 17 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.16, versionCode 18 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
   selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
-  hold, reply voice picker, Gemini thought-signature round-trip and contextual spoken progress;
-  2.14 was code 16, 2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code
-  10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+  hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress and
+  screen-verified complex task rules; 2.15 was code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14,
+  2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4
+  code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -820,6 +844,10 @@ adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'wha
   foreground app, the voice language, where the status card sits, then `res/raw/tv_skill.md`, then
   the user's custom instructions. Follow-ups within 3 minutes keep the conversation. Max steps
   default 25.
+- Verification rule (2.16): the core prompt, `res/raw/tv_skill.md` and `SKILL.md` tell the assistant
+  to use a get_screen, act, get_screen loop for complex multi-step tasks (the Termux + nano + pkg
+  install python + run hello world example is written out) and never claim opened/installed/written/
+  done until the screen shows the result or verified output appears.
 - Tools: get_screen, press_key, click, click_text, type_text, scroll, launch_app, list_apps, open_url,
   search_in_app, tune_channel, list_channels, open_guide, set_volume, media_control, open_settings,
   adb_shell, wait, set_theme, read_tv_manual. press_key uses LocalAdb `input keyevent` when it is
