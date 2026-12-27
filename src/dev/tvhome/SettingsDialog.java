@@ -997,6 +997,8 @@ final class SettingsDialog {
         quietToggle(rows, "JARVIS style",
                 "Concise, calm, lightly witty replies that call you sir, like Tony Stark's assistant",
                 AgentPrefs.jarvisStyle(activity), on -> AgentPrefs.setJarvisStyle(activity, on));
+        link(rows, "Skills", "Know-how the assistant loads when a request needs it",
+                String.valueOf(Skills.all(activity).size()), this::showSkills);
 
         groupLabel(rows, "Listening");
         choiceRow(rows, "Speech language", AgentPrefs.SPEECH_LANGUAGE_NAMES,
@@ -1319,6 +1321,71 @@ final class SettingsDialog {
         rows.addView(line("Sent to the model with every request, after TV Home's own rules. Favourite"
                 + " channels, how to address you, the reply language: anything you'd tell a helper.", 14,
                 theme.textSecondary));
+    }
+
+    /** The skill index: yours and learned ones first (view, delete), then the built-in ones (view). */
+    private void showSkills() {
+        LinearLayout rows = page("Skills", this::showSkills, this::showPersonalise);
+        quietToggle(rows, "Let the assistant save learned skills",
+                "After a task works it may offer to save the steps; you approve each one on screen",
+                Skills.learningAllowed(activity), on -> Skills.setLearningAllowed(activity, on));
+        List<Skills.Skill> skills = Skills.all(activity);
+        String[] sources = {Skills.USER, Skills.LEARNED, Skills.BUILT_IN};
+        String[] groups = {"Yours", "Learned", "Built in"};
+        for (int i = 0; i < sources.length; i++) {
+            boolean labelled = false;
+            for (Skills.Skill skill : skills) {
+                if (!skill.source.equals(sources[i])) {
+                    continue;
+                }
+                if (!labelled) {
+                    groupLabel(rows, groups[i]);
+                    labelled = true;
+                }
+                link(rows, skill.name, skill.description, "", () -> showSkill(skill.name));
+            }
+        }
+        rows.addView(line("Add your own from a computer: tools/assistant-config.sh skill add NAME FILE.md"
+                + " [DESCRIPTION]. A skill is a short markdown list of steps and facts; the assistant sees"
+                + " its name and description, and reads it when a request matches.", 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    /** One skill's text, a focusable line per paragraph so the D-pad can scroll it; Delete unless built in. */
+    private void showSkill(String name) {
+        Skills.Skill skill = Skills.find(activity, name);
+        if (skill == null) {
+            showSkills();
+            return;
+        }
+        LinearLayout rows = page(skill.name, () -> showSkill(name), this::showSkills);
+        rows.addView(line(skill.description, 16, theme.text));
+        if (!Skills.BUILT_IN.equals(skill.source)) {
+            row(rows, null, "Delete", Skills.LEARNED.equals(skill.source) ? "Learned by the assistant"
+                    : "Added by you", null, () -> showDeleteSkill(name));
+        }
+        for (String paragraph : skill.body.split("\n")) {
+            if (paragraph.trim().isEmpty()) {
+                continue;
+            }
+            TextView text = line(paragraph, 14, theme.textSecondary);
+            text.setFocusable(true);
+            text.setBackground(focusBackground());
+            rows.addView(text, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        focus(rows, null);
+    }
+
+    private void showDeleteSkill(String name) {
+        LinearLayout rows = page("Delete skill", () -> showDeleteSkill(name), () -> showSkill(name));
+        rows.addView(line("Delete the skill " + name + "? The assistant can't load it afterwards.", 16,
+                theme.textSecondary));
+        View cancel = row(rows, null, "Cancel", null, null, () -> showSkill(name));
+        row(rows, null, "Delete", null, null, () -> {
+            Skills.delete(activity, name);
+            showSkills();
+        });
+        focus(rows, cancel); // the safe choice
     }
 
     /** Home's accent grid, saving the assistant's own colour; the first swatch follows the theme. */
@@ -1895,6 +1962,8 @@ final class SettingsDialog {
             case "Assistant name": return "What the assistant calls itself";
             case "Custom instructions": return "Your own rules, added to every request";
             case "Assistant accent": return "The assistant's highlight colour";
+            case "Skills": return "Know-how the assistant loads when a request needs it";
+            case "Delete skill": return "Remove a skill you added or the assistant learned";
             default: return "";
         }
     }

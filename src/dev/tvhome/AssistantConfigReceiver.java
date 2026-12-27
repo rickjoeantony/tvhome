@@ -3,6 +3,9 @@ package dev.tvhome;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.util.Base64;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * Sets up the assistant's AI provider from a computer, so a long API key needn't be typed with the
@@ -18,6 +21,10 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent.hasExtra("skill_name") || intent.hasExtra("skill_remove") || intent.hasExtra("skill_list")) {
+            setResultData(skills(context, intent));
+            return;
+        }
         String provider = intent.getStringExtra("provider");
         if (provider == null) {
             provider = AgentPrefs.provider(context);
@@ -93,5 +100,39 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         }
         setResultData(provider + " " + AgentPrefs.baseUrl(context, provider) + " "
                 + AgentPrefs.model(context, provider) + (AgentPrefs.configured(context) ? " ready" : " needs a key"));
+    }
+
+    /**
+     * User skills: skill_name with skill_body (or skill_body_b64, UTF-8 in base64, which survives
+     * two shells) and an optional skill_description adds or replaces one; skill_remove deletes one.
+     * Answers with what happened and every skill as "name (source)" on one line.
+     */
+    private static String skills(Context context, Intent intent) {
+        String done = "";
+        String name = intent.getStringExtra("skill_name");
+        if (name != null) {
+            String body = intent.getStringExtra("skill_body");
+            String b64 = intent.getStringExtra("skill_body_b64");
+            if (b64 != null) {
+                try {
+                    body = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException e) {
+                    body = null;
+                }
+            }
+            String error = body == null ? "no skill_body or bad skill_body_b64"
+                    : Skills.save(context, Skills.USER, name, intent.getStringExtra("skill_description"), body);
+            done = error == null ? "saved " + Skills.sanitise(name) + "; " : "error: " + error + "; ";
+        }
+        String remove = intent.getStringExtra("skill_remove");
+        if (remove != null) {
+            done += Skills.delete(context, remove) ? "removed " + Skills.sanitise(remove) + "; "
+                    : "error: no user or learned skill " + Skills.sanitise(remove) + "; ";
+        }
+        StringBuilder list = new StringBuilder(done).append("skills:");
+        for (Skills.Skill skill : Skills.all(context)) {
+            list.append(' ').append(skill.name).append(" (").append(skill.source).append(')');
+        }
+        return list.toString();
     }
 }

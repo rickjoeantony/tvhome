@@ -276,6 +276,45 @@ final class AgentLoop {
   Kilo Code and OpenCode, manual entry), Test connection, toggles from AgentPrefs, Permissions
   status (accessibility, mic, assistant role, local ADB) with fix buttons.
 
+### Skills (skills)
+
+The assistant's TV knowledge. The system prompt carries `AgentLoop.PROMPT` (behaviour rules), then
+`Skills.promptSection`: the core `res/raw/tv_skill.md` (household facts, safety) plus a one-line
+index of every skill. Bodies reach the model only through the `load_skill` tool.
+
+```java
+final class Skills {
+    static final String BUILT_IN = "built-in", USER = "user", LEARNED = "learned";
+    static final int MAX_BODY = 5500;               // fits one tool result (AgentTools cuts at 6,000)
+    static final int MAX_OWN = 40;                  // user + learned
+    static final class Skill { final String name, description, source, body; }
+    static String promptSection(Context c);         // core + "Skills: ..." index; cached
+    static String index(Context c);                 // "- name [yours|learned]: description" lines
+    static List<Skill> all(Context c);              // built-in, user, learned; cached
+    static Skill find(Context c, String name);
+    static String load(Context c, String name);     // load_skill's result; unknown name lists the index
+    static String problem(Context c, String source, String name, String body); // null if savable
+    static String save(Context c, String source, String name, String description, String body); // null or error
+    static boolean delete(Context c, String name);  // user and learned only
+    static boolean learningAllowed(Context c);      // SharedPreferences "skills", key learn, default true
+    static void setLearningAllowed(Context c, boolean on);
+}
+```
+
+- Built-in skills are `res/raw/skill_<name>.md`, read through a fixed name list with
+  `getIdentifier`, so a missing file only drops that skill. User and learned skills are
+  `files/skills/<name>.md`. Every file may start with front matter (`---`, `name:`, `description:`,
+  `source:`, `---`). Names are `[a-z0-9_-]`, at most 40; built-in names can't be reused. All entry
+  points are synchronized; the cache clears on every save or delete.
+- Tools: `load_skill(name)`; `save_skill(name, description, body)`, offered only while learning is
+  allowed, and `delete_skill(name)`; both always ask through `AgentTools.Confirm`, so text read off
+  the screen can't plant a lasting instruction silently.
+- From a computer: `AssistantConfigReceiver` extras `skill_name` + `skill_body` or `skill_body_b64`
+  (+ `skill_description`), `skill_remove`, `--ez skill_list true`; result data lists every skill.
+  `tools/assistant-config.sh skill add NAME FILE.md [DESCRIPTION] | skill rm NAME | skill ls`.
+- Settings > Assistant > Personalise > Skills lists them (view; delete user and learned) and holds
+  the "Let the assistant save learned skills" switch.
+
 ## Permissions the lead grants over adb
 
 `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `WRITE_SECURE_SETTINGS`, `READ_LOGS`, `PACKAGE_USAGE_STATS`

@@ -8,6 +8,7 @@
 #   tools/assistant-config.sh voice [system|sarvam] [KEY [VOICE]]
 #   tools/assistant-config.sh openai BASE_URL KEY MODEL
 #   tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
+#   tools/assistant-config.sh skill add NAME FILE.md [DESCRIPTION] | skill rm NAME | skill ls
 set -euo pipefail
 export ANDROID_SERIAL="${ANDROID_SERIAL:-192.168.1.2:5555}"
 R=dev.tvhome/.AssistantConfigReceiver
@@ -41,6 +42,16 @@ case "${1:-}" in
     anthropic)
         send --es provider anthropic --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" \
             --ez bearer "$([ "${5:-}" = bearer ] && echo true || echo false)" ;;
+    skill)
+        case "${2:-}" in
+            add) # base64, so any text survives both shells
+                [ -f "${4:-}" ] || { sed -n '11p' "$0"; exit 1; }
+                send --es skill_name "$(q "$3")" --es skill_body_b64 "$(base64 -w0 "$4")" \
+                    ${5:+--es skill_description "$(q "$5")"} ;;
+            rm) send --es skill_remove "$(q "${3:?NAME}")" ;;
+            ls) send --ez skill_list true ;;
+            *) sed -n '11p' "$0"; exit 1 ;;
+        esac ;;
     *)
-        sed -n '2,10p' "$0"; exit 1 ;;
+        sed -n '2,11p' "$0"; exit 1 ;;
 esac

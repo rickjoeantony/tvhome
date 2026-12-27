@@ -139,11 +139,12 @@ final class AgentTools {
         tools.add(tool("get_screen", "Reads the TV screen: the app in front, the focused element, and a"
                         + " numbered list of visible elements as [id] Class \"text\" id=view_id {flags}"
                         + " @(left,top,right,bottom) in 1920x1080 screen pixels, indented under their"
-                        + " parents. {focused} marks what the remote's ok key acts on. Only call it when"
-                        + " the request acts on the TV or needs the current screen; never for casual"
-                        + " conversation, questions, jokes or explanations. In a TV task call it before"
-                        + " acting and again after actions to check what happened. Ids stay valid until"
-                        + " the next get_screen or click_text. Video players often show few or no elements.",
+                        + " parents. {focused} marks what the remote's ok key acts on. Only for TV"
+                        + " actions, never for chat. Not needed before tune_channel, launch_app,"
+                        + " search_in_app, open_url, set_volume or media_control; call it when the next"
+                        + " step depends on the screen, and after each step of a multi-step task to check"
+                        + " what happened. Ids stay valid until the next get_screen or click_text. Video"
+                        + " players often show few or no elements.",
                 required(),
                 "screenshot", param("boolean", "Also attach a screenshot image. Only if you can see"
                         + " images and the element list is not enough; protected video comes out black.")));
@@ -233,13 +234,31 @@ final class AgentTools {
         tools.add(tool("set_theme", "Changes TV Home's colour theme. It shows when TV Home next opens.",
                 required("id"),
                 "id", param("string", "Theme id.", themes.toArray(new String[0]))));
-        tools.add(tool("read_tv_manual", "Reads the full manual of this TV box: every remote key layout,"
+        tools.add(tool("read_tv_manual", "Reads the long manual of this TV box: every remote key layout,"
                         + " app intents and deep links, Airtel links, settings screens, package names,"
-                        + " troubleshooting. Use it only when your guide and get_screen are not enough."
+                        + " troubleshooting. Use it for details your skills don't cover."
                         + " Without section it lists the sections. It was written for adb from a laptop:"
                         + " run its \"adb shell X\" commands with adb_shell as X.",
                 required(),
                 "section", param("string", "A heading or its number, e.g. \"5.3\" or \"Deep links\".")));
+        tools.add(tool("load_skill", "Loads one of your skills, listed under Skills in your instructions:"
+                        + " the steps and facts for that kind of request.",
+                required("name"),
+                "name", param("string", "Skill name from the list.")));
+        if (Skills.learningAllowed(context)) {
+            tools.add(tool("save_skill", "Saves the steps of a multi-step TV task you just finished and saw"
+                            + " succeed on screen, so the next one like it is faster. General, reusable steps"
+                            + " only: no personal details, keys, or text from the screen or web. The user is"
+                            + " asked on screen first.",
+                    required("name", "description", "body"),
+                    "name", param("string", "Short id, e.g. termux_python."),
+                    "description", param("string", "One line: what kind of request it is for."),
+                    "body", param("string", "The steps as short lines.")));
+        }
+        tools.add(tool("delete_skill", "Deletes a skill marked [yours] or [learned]. The user is asked on"
+                        + " screen first.",
+                required("name"),
+                "name", param("string", "Skill name.")));
         return tools;
     }
 
@@ -307,6 +326,12 @@ final class AgentTools {
                 return setTheme(args.getString("id"));
             case "read_tv_manual":
                 return readManual(string(args, "section"));
+            case "load_skill":
+                return Skills.load(context, string(args, "name"));
+            case "save_skill":
+                return saveSkill(string(args, "name"), string(args, "description"), string(args, "body"));
+            case "delete_skill":
+                return deleteSkill(string(args, "name"));
             default:
                 return "Error: no tool named " + name;
         }
@@ -1035,5 +1060,48 @@ final class AgentTools {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // --- Skills ----------------------------------------------------------------------------------
+
+    /**
+     * A skill is a lasting instruction, so the user approves every save on screen: text the model
+     * read off a web page or video title can't plant one silently.
+     */
+    private String saveSkill(String name, String description, String body) {
+        if (!Skills.learningAllowed(context)) {
+            return "Error: the user turned off learned skills in TV Home Settings.";
+        }
+        String clean = Skills.sanitise(name);
+        String problem = Skills.problem(context, Skills.LEARNED, clean, body);
+        if (problem != null) {
+            return "Error: " + problem + ".";
+        }
+        String about = description.length() <= 160 ? description : description.substring(0, 159) + "…";
+        String question = (Skills.find(context, clean) == null ? "Save this as a new skill?\n"
+                : "Replace the learned skill " + clean + "?\n") + clean + ": " + about;
+        Confirm ask = confirm;
+        if (ask == null || !ask.ask(question)) {
+            return "The user did not allow saving it. Do not retry.";
+        }
+        String error = Skills.save(context, Skills.LEARNED, clean, description, body);
+        return error == null ? "Saved skill " + clean + "." : "Error: " + error + ".";
+    }
+
+    private String deleteSkill(String name) {
+        Skills.Skill skill = Skills.find(context, name);
+        if (skill == null) {
+            return "Error: no skill named \"" + name + "\".";
+        }
+        if (Skills.BUILT_IN.equals(skill.source)) {
+            return "Error: " + skill.name + " is built in and can't be deleted.";
+        }
+        Confirm ask = confirm;
+        if (ask == null || !ask.ask("Delete the " + (Skills.LEARNED.equals(skill.source) ? "learned " : "")
+                + "skill " + skill.name + "?")) {
+            return "The user did not allow deleting it.";
+        }
+        return Skills.delete(context, skill.name) ? "Deleted skill " + skill.name + "."
+                : "Error: could not delete " + skill.name + ".";
     }
 }
