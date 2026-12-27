@@ -593,9 +593,10 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.6, versionCode 8 (Kilo Code, OpenCode, extra voice-key
-  fallback, Assistant key bindings, hotkey capture and TTS voice preload; 2.5 was code 7, 2.4
-  code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+- Installed on the TV: versionName 2.7, versionCode 9 (Kilo Code, OpenCode, extra voice-key
+  fallback, Assistant key bindings, hotkey capture, TTS voice preload and 60 s voice dictation;
+  2.6 was code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -827,6 +828,11 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   loading the default en-US voice at init, then loading the selected en-IN voice for about 7 s at
   reply time (V logs 2026-12-27 08:31: TTS dispatch 7.4 s after en-in pipeline start); preloading
   the chosen locale during listening fixes that (2.6). The TTS connection is kept 3 minutes idle.
+- Voice listening window: `VoiceInput.MAX_LISTEN_MS` is 60 s (was 15 s, which cut off paragraphs).
+  RecognizerIntent gets `EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS` 2000 and
+  `EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS` 1200 so a short pause inside a
+  sentence doesn't end the input (2.7). The first no-speech timeout is still 7 s, and the result wait
+  after the recognizer ends speech is 4 s.
 - While listening it takes audio focus (`AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`, usage ASSISTANT) so
   players pause, and mutes STREAM_MUSIC 350 ms after the mic starts (after the 260 ms chime) for
   apps that ignore focus (CloudStream keeps playing). Both are released when the audio ends.

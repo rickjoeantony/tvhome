@@ -75,7 +75,11 @@ final class VoiceInput {
     private static final long NO_SPEECH_MS = 7000;
     /** The panel's start chime is 260 ms. */
     private static final long CHIME_MS = 350;
-    private static final long MAX_LISTEN_MS = 15000;
+    /** Long enough for a paragraph or a long list of requests in one go. */
+    private static final long MAX_LISTEN_MS = 60000;
+    /** Pauses up to about two seconds inside a sentence don't end the input. */
+    private static final long END_SILENCE_MS = 2000;
+    private static final long POSSIBLY_COMPLETE_SILENCE_MS = 1200;
     /** How long to wait for results once the audio has ended. */
     private static final long RESULT_WAIT_MS = 4000;
     private static final byte[] END = new byte[0];
@@ -185,6 +189,11 @@ final class VoiceInput {
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                            END_SILENCE_MS)
+                    .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                            POSSIBLY_COMPLETE_SILENCE_MS)
+                    .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 0L)
                     .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.getPackageName());
             if (language != null && !language.isEmpty()) {
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
