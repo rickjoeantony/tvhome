@@ -60,6 +60,8 @@ final class AgentOverlay {
     private ObjectAnimator pulse;
     private WindowManager.LayoutParams params;
     private boolean attached;
+    /** Set by release(): a show posted before the service died must not add a window with its dead token. */
+    private boolean released;
 
     /** service must be the AccessibilityService: its WindowManager carries the overlay token. */
     AgentOverlay(Context service) {
@@ -112,7 +114,8 @@ final class AgentOverlay {
 
     /** Removes the card at once; for the service's onDestroy, on the main thread. */
     void release() {
-        main.removeCallbacks(fadeOut);
+        released = true;
+        main.removeCallbacksAndMessages(null); // queued present() calls too
         remove();
     }
 
@@ -126,6 +129,9 @@ final class AgentOverlay {
     }
 
     private void present(String kickerText, String text, int kind) {
+        if (released) {
+            return;
+        }
         main.removeCallbacks(fadeOut);
         if (card == null) {
             build();
@@ -220,7 +226,11 @@ final class AgentOverlay {
             params.setCanPlayMoveAnimation(false);
         }
         card.setAlpha(motion ? 0f : 1f);
-        windows.addView(card, params);
+        try {
+            windows.addView(card, params);
+        } catch (WindowManager.BadTokenException | IllegalStateException e) {
+            return; // the service went away meanwhile
+        }
         attached = true;
         AgentService.refreshBubble();
         if (motion) {

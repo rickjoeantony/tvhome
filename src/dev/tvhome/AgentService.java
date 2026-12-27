@@ -1,23 +1,24 @@
 package dev.tvhome;
 
 import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.GestureDescription;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.Path;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Display;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.ArrayList;
@@ -41,23 +42,44 @@ import java.util.function.Predicate;
  */
 public class AgentService extends AccessibilityService {
 
+    /** click() results. */
+    static final int GONE = 0, CLICKED = 1, PRESSED_OK = 2, REFUSED = 3;
+
     private static final String ASSISTANT = "dev.tvhome.AssistantActivity";
     /** dumpUi stops listing nodes past this many characters, leaving room in a tool result. */
     private static final int MAX_DUMP_CHARS = 5500;
     private static final int MAX_LABEL = 80;
-    /** Nodes findText looks through; more than a dump lists, with the same numbering. */
+    /** Nodes findText looks through; more than a dump lists. */
     private static final int FIND_NODES = 400;
+    /** A walk gives up after this many nodes, this deep or this long: web pages and EPG grids are huge. */
+    private static final int MAX_VISITS = 3000;
+    private static final int MAX_DEPTH = 80;
+    private static final long WALK_MS = 1500;
+    /** Key capture in Settings ends this long after its first key, however the page was left. */
+    private static final long CAPTURE_MS = 15000;
 
     private static volatile AgentService instance;
+    /** The assistant keys, cached: every remote key in every app waits for onKeyEvent on the main thread. */
+    private static volatile int primaryKey;
+    private static volatile int secondaryKey;
 
     private volatile String foregroundPackage = "";
     private volatile String foregroundClass = "";
     /** Whether a package/class from a window event is an activity; dialogs, IMEs and overlays aren't. */
     private final Map<String, Boolean> activities = new HashMap<>();
-    /** The last dump's nodes: a node id is an index here, valid until the next dump. */
+    /** The last dump's nodes: a node id is an index here; findText appends the nodes it finds. */
     private List<AccessibilityNodeInfo> nodes = new ArrayList<>();
+    /** What each listed node showed when listed; a list reusing the view for another item changes it. */
+    private List<String> prints = new ArrayList<>();
     private AgentOverlay overlay;
     private AssistantBubble bubble;
+    private long captureSince;
+    /** Held here: SharedPreferences keeps its listeners weakly. */
+    private final SharedPreferences.OnSharedPreferenceChangeListener keysChanged = (prefs, key) -> {
+        if (key == null || key.startsWith("assist_")) {
+            loadKeys();
+        }
+    };
 
     /** Null when the service is not enabled. */
     static AgentService instance() {
@@ -67,10 +89,19 @@ public class AgentService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        if (bubble != null) {
+            bubble.release(); // bound again on the same instance
+        }
+        if (overlay != null) {
+            overlay.release();
+        }
         overlay = new AgentOverlay(this);
         bubble = new AssistantBubble(this);
         instance = this;
+        loadKeys();
+        getSharedPreferences("assistant", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(keysChanged);
         refreshBubble();
+        Scheduler.rearm(this);
     }
 
     @Override
@@ -78,6 +109,7 @@ public class AgentService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        getSharedPreferences("assistant", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(keysChanged);
         if (bubble != null) {
             bubble.release();
         }
@@ -143,27 +175,74 @@ public class AgentService extends AccessibilityService {
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();
-        if (SettingsDialog.capturingKey()) {
-            // D-pad, OK, ENTER and BACK stay with Settings; other hardware keys are saved here so
-            // global hotkeys (Netflix, YouTube, Guide, Live TV) are bound instead of launching.
-            if (SettingsDialog.navigationKey(code)
-                    || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+        boolean typed = event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
+        if (SettingsDialog.capturingKey() && HomeActivity.resumed) {
+            if (captureSince == 0) {
+                captureSince = SystemClock.uptimeMillis();
+            }
+            if (SystemClock.uptimeMillis() - captureSince < CAPTURE_MS) {
+                // D-pad, OK, BACK, volume and power keep their jobs; other hardware keys are saved
+                // here so global hotkeys (Netflix, YouTube, Guide, Live TV) are bound instead of launching.
+                if (!bindableKey(code) || typed) {
+                    return false;
+                }
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    SettingsDialog.captureHardwareKey(code);
+                }
+                return true;
+            }
+        } else {
+            captureSince = 0;
+        }
+        // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app. A
+        // navigation key is never the assistant's, whatever the saved binding says.
+        if (typed || !bindableKey(code)) {
+            return false;
+        }
+        int primary = primaryKey;
+        int secondary = secondaryKey;
+        if (primary != 0 ? code != primary : !AgentPrefs.isVoiceKey(code)) {
+            if (secondary == 0 || code != secondary) {
                 return false;
             }
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                SettingsDialog.captureHardwareKey(code);
-            }
-            return true;
-        }
-        boolean voiceKey = AgentPrefs.isAssistantKey(this, code);
-        // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app.
-        if (!voiceKey || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
-            return false;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             openAssistant();
         }
         return true;
+    }
+
+    /** False for keys that must keep their own job: D-pad, OK, BACK, HOME, volume, power, menu, settings. */
+    static boolean bindableKey(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_HOME:
+            case KeyEvent.KEYCODE_ESCAPE:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_POWER:
+            case KeyEvent.KEYCODE_TV_POWER:
+            case KeyEvent.KEYCODE_SLEEP:
+            case KeyEvent.KEYCODE_WAKEUP:
+            case KeyEvent.KEYCODE_SETTINGS:
+            case KeyEvent.KEYCODE_MENU:
+                return false;
+            default:
+                return code > 0;
+        }
+    }
+
+    private void loadKeys() {
+        primaryKey = AgentPrefs.primaryKey(this);
+        secondaryKey = AgentPrefs.secondaryKey(this);
     }
 
     /** "package/.Activity" of the app in front, or just the package when it sent no activity event. */
@@ -182,89 +261,195 @@ public class AgentService extends AccessibilityService {
         return pkg + "/" + (cls.startsWith(pkg + ".") ? cls.substring(pkg.length()) : cls);
     }
 
+    /** Package of the window dumpUi reads, "" when there is none. */
+    String screenPackage() {
+        AccessibilityNodeInfo root = activeRoot();
+        CharSequence pkg = root != null ? root.getPackageName() : null;
+        return pkg == null ? "" : pkg.toString();
+    }
+
     /**
-     * The active window as numbered lines, e.g.
-     * `[12] Button "Play" id=play_btn {clickable,focusable,focused} @(840,600,1080,660)`, indented
-     * by listed ancestors. Only visible nodes with text, a description, an app view id or an
-     * action are listed. The ids stay valid for click, focus, setText and scroll until the next dump.
+     * The active window as numbered lines, e.g. `[12] Button "Play" id=play_btn {clickable,focused}`,
+     * indented by listed ancestors, with bounds `@(l,t,r,b)` only when asked. Only visible nodes with
+     * text, a description, an app view id or an action are listed. Ids work for click, focus, setText
+     * and scroll until the next dump, and only while their node still shows the same thing.
      */
-    synchronized String dumpUi(int maxNodes) {
-        StringBuilder body = new StringBuilder();
-        if (!dump(maxNodes, body)) {
+    synchronized String dumpUi(int maxNodes, boolean bounds) {
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) {
             return "No window content: the screen may be a video player, or still loading.";
         }
-        StringBuilder out = new StringBuilder();
-        int focused = -1;
-        for (int i = 0; i < nodes.size() && focused < 0; i++) {
-            if (nodes.get(i).isFocused()) {
-                focused = i;
-            }
+        StringBuilder body = new StringBuilder();
+        Scan scan = new Scan(maxNodes, body, bounds);
+        scan.walk(root, 0, 0);
+        nodes = scan.found;
+        prints = new ArrayList<>(nodes.size());
+        for (AccessibilityNodeInfo node : nodes) {
+            prints.add(print(node));
         }
-        out.append("Focused: ").append(focused >= 0 ? "[" + focused + "]" : "none listed").append('\n');
+        StringBuilder out = new StringBuilder();
+        AccessibilityNodeInfo focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        int index = focus == null ? -1 : nodes.indexOf(focus);
+        out.append("Focused: ").append(focus == null ? "none"
+                : (index >= 0 ? "[" + index + "] " : "(not listed) ") + brief(focus)).append('\n');
         String others = otherWindows();
         if (!others.isEmpty()) {
             out.append("Also on screen: ").append(others).append('\n');
         }
         out.append(body);
-        if (nodes.size() >= maxNodes || body.length() >= MAX_DUMP_CHARS) {
+        if (scan.partial) {
+            out.append("... screen too large: listing stopped early\n");
+        } else if (nodes.size() >= maxNodes || body.length() >= MAX_DUMP_CHARS) {
             out.append("... more nodes not listed\n");
         }
         return out.toString();
     }
 
-    /** Selects the node: ACTION_CLICK on it or its nearest clickable ancestor, else a tap on it. */
-    boolean click(int nodeId) {
+    /** `Card "Sun TV HD"` for what has input focus, or null. */
+    String focusBrief() {
+        AccessibilityNodeInfo focus = focusNode();
+        return focus == null ? null : brief(focus);
+    }
+
+    /** Screen bounds of what has input focus, or null. */
+    Rect focusBounds() {
+        AccessibilityNodeInfo focus = focusNode();
+        if (focus == null) {
+            return null;
+        }
+        Rect bounds = new Rect();
+        focus.getBoundsInScreen(bounds);
+        return bounds;
+    }
+
+    /** `Card "Episode 3"` for a node id, or null when it is gone. */
+    String label(int nodeId) {
+        AccessibilityNodeInfo node = node(nodeId);
+        return node == null ? null : brief(node);
+    }
+
+    /** Screen bounds of a node id, or null when it is gone. */
+    Rect bounds(int nodeId) {
         AccessibilityNodeInfo node = node(nodeId);
         if (node == null) {
+            return null;
+        }
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        return bounds;
+    }
+
+    /**
+     * Selects the node: ACTION_CLICK on it or its nearest clickable ancestor, else input focus on
+     * it and the D-pad's OK (TV apps ignore touch). GONE, CLICKED, PRESSED_OK or REFUSED.
+     */
+    int click(int nodeId) {
+        AccessibilityNodeInfo node = node(nodeId);
+        if (node == null) {
+            return GONE;
+        }
+        if (actOnAncestor(node, AccessibilityNodeInfo::isClickable, AccessibilityNodeInfo.ACTION_CLICK)) {
+            return CLICKED;
+        }
+        return focusOn(node) && global("dpad_center") ? PRESSED_OK : REFUSED;
+    }
+
+    /** Moves input focus to the node or its nearest focusable ancestor; true once it has it. */
+    boolean focus(int nodeId) {
+        AccessibilityNodeInfo node = node(nodeId);
+        return node != null && focusOn(node);
+    }
+
+    /** True when input focus is on the node, inside it or on a container holding it. */
+    boolean hasFocus(int nodeId) {
+        AccessibilityNodeInfo node = node(nodeId);
+        AccessibilityNodeInfo focus = focusNode();
+        if (node == null || focus == null) {
             return false;
         }
-        return actOnAncestor(node, AccessibilityNodeInfo::isClickable, AccessibilityNodeInfo.ACTION_CLICK)
-                || tap(node);
+        for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+            if (n.equals(focus)) {
+                return true;
+            }
+        }
+        for (AccessibilityNodeInfo n = focus.getParent(); n != null; n = n.getParent()) {
+            if (n.equals(node)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    boolean focus(int nodeId) {
-        return actOnAncestor(node(nodeId), AccessibilityNodeInfo::isFocusable,
-                AccessibilityNodeInfo.ACTION_FOCUS);
-    }
-
-    /** Replaces an editable node's text; nodeId -1 means the focused text field. */
-    boolean setText(int nodeId, String text) {
-        AccessibilityNodeInfo node = nodeId >= 0 ? node(nodeId) : focusedInput();
+    /**
+     * Replaces an editable node's text; nodeId -1 means the focused field, else the only visible
+     * one. Returns what the field holds afterwards, or null when there is no such field or it
+     * refused.
+     */
+    String setText(int nodeId, String text) {
+        AccessibilityNodeInfo node = nodeId >= 0 ? node(nodeId) : inputField();
         if (node == null || !node.isEditable()) {
-            return false;
+            return null;
         }
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return null;
+        }
+        node.refresh();
+        CharSequence now = node.getText();
+        return now == null ? "" : now.toString();
     }
 
-    /** The keyboard's Enter (search, go) on a text field; nodeId -1 means the focused one. API 30+. */
+    /** True when setText(-1, ...) has a field to type into. */
+    boolean hasInputField() {
+        return inputField() != null;
+    }
+
+    /** The keyboard's Enter (search, go) on a text field; nodeId -1 as for setText. API 30+. */
     boolean submit(int nodeId) {
         if (Build.VERSION.SDK_INT < 30) {
             return false;
         }
-        AccessibilityNodeInfo node = nodeId >= 0 ? node(nodeId) : focusedInput();
-        return node != null && node.performAction(
-                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+        AccessibilityNodeInfo node = nodeId >= 0 ? node(nodeId) : inputField();
+        return node != null && node.performAction(AccessibilityAction.ACTION_IME_ENTER.getId());
     }
 
-    /** Scrolls the node's nearest scrollable ancestor; nodeId -1 means the list holding focus. */
-    boolean scroll(int nodeId, boolean forward) {
-        int action = forward ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-        Predicate<AccessibilityNodeInfo> scrollable = AccessibilityNodeInfo::isScrollable;
-        if (nodeId >= 0) {
-            return actOnAncestor(node(nodeId), scrollable, action);
+    /**
+     * Scrolls the node's nearest list that scrolls that way: up, down, left or right; nodeId -1
+     * means the list holding focus, else the first scrollable list on screen now.
+     */
+    boolean scroll(int nodeId, String direction) {
+        AccessibilityAction exact;
+        switch (direction) {
+            case "up":
+                exact = AccessibilityAction.ACTION_SCROLL_UP;
+                break;
+            case "left":
+                exact = AccessibilityAction.ACTION_SCROLL_LEFT;
+                break;
+            case "right":
+                exact = AccessibilityAction.ACTION_SCROLL_RIGHT;
+                break;
+            default:
+                exact = AccessibilityAction.ACTION_SCROLL_DOWN;
         }
-        AccessibilityNodeInfo root = activeRoot();
-        if (root != null && actOnAncestor(root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT), scrollable, action)) {
+        int fallback = direction.equals("up") || direction.equals("left")
+                ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD : AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+        if (nodeId >= 0) {
+            return scrollFrom(node(nodeId), exact, fallback);
+        }
+        if (scrollFrom(focusNode(), exact, fallback)) {
             return true;
         }
-        synchronized (this) {
-            for (AccessibilityNodeInfo node : nodes) {
-                if (node.isScrollable()) {
-                    return node.performAction(action);
-                }
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) {
+            return false;
+        }
+        Scan scan = new Scan(FIND_NODES, null, false);
+        scan.walk(root, 0, 0);
+        for (AccessibilityNodeInfo node : scan.found) {
+            if (node.isScrollable() && scrollFrom(node, exact, fallback)) {
+                return true;
             }
         }
         return false;
@@ -272,34 +457,47 @@ public class AgentService extends AccessibilityService {
 
     /**
      * The id of the visible node whose text or description best matches (case-insensitive: equal,
-     * then starts with, then contains; selectable nodes first), or -1. Dumps again, so the ids from
-     * the last dump keep their meaning while the screen is unchanged.
+     * then starts with, then contains; selectable nodes first), or -1. Ids from the last dump keep
+     * their meaning: a node not listed there gets a new id after them.
      */
     synchronized int findText(String text) {
         String wanted = text.trim().toLowerCase(Locale.ROOT);
-        if (wanted.isEmpty() || !dump(FIND_NODES, null)) {
+        AccessibilityNodeInfo root = activeRoot();
+        if (wanted.isEmpty() || root == null) {
             return -1;
         }
-        int best = -1;
+        Scan scan = new Scan(FIND_NODES, null, false);
+        scan.walk(root, 0, 0);
+        AccessibilityNodeInfo best = null;
         int bestScore = Integer.MAX_VALUE;
-        for (int i = 0; i < nodes.size(); i++) {
-            AccessibilityNodeInfo node = nodes.get(i);
+        for (AccessibilityNodeInfo node : scan.found) {
             int match = Math.min(match(node.getText(), wanted), match(node.getContentDescription(), wanted));
             if (match == Integer.MAX_VALUE) {
                 continue;
             }
             int score = match * 2 + (node.isClickable() || node.isFocusable() ? 0 : 1);
             if (score < bestScore) {
-                best = i;
+                best = node;
                 bestScore = score;
             }
         }
-        return best;
+        if (best == null) {
+            return -1;
+        }
+        String print = print(best);
+        int index = nodes.indexOf(best);
+        if (index >= 0 && prints.get(index).equals(print)) {
+            return index;
+        }
+        nodes.add(best);
+        prints.add(print);
+        return nodes.size() - 1;
     }
 
     /**
-     * back, home, recents, notifications, quick_settings, dpad_up/down/left/right/center (API 33),
-     * play_pause (API 31). False for anything else or when the system refuses.
+     * back, home, recents, notifications, quick_settings, lock_screen (the box sleeps),
+     * dpad_up/down/left/right/center (API 33), play_pause (API 31). False for anything else or
+     * when the system refuses.
      */
     boolean global(String action) {
         int id;
@@ -318,6 +516,9 @@ public class AgentService extends AccessibilityService {
                 break;
             case "quick_settings":
                 id = GLOBAL_ACTION_QUICK_SETTINGS;
+                break;
+            case "lock_screen":
+                id = Build.VERSION.SDK_INT >= 28 ? GLOBAL_ACTION_LOCK_SCREEN : 0;
                 break;
             case "dpad_up":
                 id = Build.VERSION.SDK_INT >= 33 ? GLOBAL_ACTION_DPAD_UP : 0;
@@ -373,34 +574,46 @@ public class AgentService extends AccessibilityService {
         }
     }
 
-    /** Rebuilds nodes from the active window, adding a line per node to out unless it's null. */
-    private boolean dump(int maxNodes, StringBuilder out) {
-        nodes = new ArrayList<>();
-        AccessibilityNodeInfo root = activeRoot();
-        if (root == null) {
-            return false;
-        }
-        walk(root, 0, maxNodes, out);
-        return true;
-    }
+    /** One pass over a window's visible nodes, capped in count, characters, depth and time. */
+    private static final class Scan {
+        final ArrayList<AccessibilityNodeInfo> found = new ArrayList<>();
+        private final int max;
+        private final StringBuilder out;
+        private final boolean bounds;
+        private final long deadline = SystemClock.uptimeMillis() + WALK_MS;
+        private int visits;
+        boolean partial;
 
-    private void walk(AccessibilityNodeInfo node, int depth, int maxNodes, StringBuilder out) {
-        if (node == null || nodes.size() >= maxNodes || (out != null && out.length() >= MAX_DUMP_CHARS)
-                || !node.isVisibleToUser()) {
-            return;
+        Scan(int max, StringBuilder out, boolean bounds) {
+            this.max = max;
+            this.out = out;
+            this.bounds = bounds;
         }
-        boolean listed = worthListing(node);
-        if (listed) {
-            if (out != null) {
-                for (int i = 0; i < Math.min(depth, 12); i++) {
-                    out.append(' ');
-                }
-                out.append('[').append(nodes.size()).append("] ").append(describe(node)).append('\n');
+
+        void walk(AccessibilityNodeInfo node, int level, int indent) {
+            if (node == null || partial || found.size() >= max || out != null && out.length() >= MAX_DUMP_CHARS) {
+                return;
             }
-            nodes.add(node);
-        }
-        for (int i = 0; i < node.getChildCount(); i++) {
-            walk(node.getChild(i), listed ? depth + 1 : depth, maxNodes, out);
+            if (++visits > MAX_VISITS || level > MAX_DEPTH || SystemClock.uptimeMillis() > deadline) {
+                partial = true;
+                return;
+            }
+            if (!node.isVisibleToUser()) {
+                return;
+            }
+            boolean listed = worthListing(node);
+            if (listed) {
+                if (out != null) {
+                    for (int i = 0; i < Math.min(indent, 12); i++) {
+                        out.append(' ');
+                    }
+                    out.append('[').append(found.size()).append("] ").append(describe(node, bounds)).append('\n');
+                }
+                found.add(node);
+            }
+            for (int i = 0; i < node.getChildCount(); i++) {
+                walk(node.getChild(i), level + 1, listed ? indent + 1 : indent);
+            }
         }
     }
 
@@ -411,10 +624,8 @@ public class AgentService extends AccessibilityService {
                 || node.isCheckable() || (id != null && !id.startsWith("android:"));
     }
 
-    private static String describe(AccessibilityNodeInfo node) {
-        CharSequence className = node.getClassName();
-        String name = className == null ? "View" : className.toString();
-        StringBuilder line = new StringBuilder(name.substring(name.lastIndexOf('.') + 1));
+    private static String describe(AccessibilityNodeInfo node, boolean bounds) {
+        StringBuilder line = new StringBuilder(shortClass(node));
         CharSequence text = node.getText();
         if (!TextUtils.isEmpty(text)) {
             line.append(" \"").append(label(text)).append('"');
@@ -433,7 +644,7 @@ public class AgentService extends AccessibilityService {
         }
         StringBuilder flags = new StringBuilder();
         flag(flags, node.isClickable(), "clickable");
-        flag(flags, node.isFocusable(), "focusable");
+        flag(flags, node.isFocusable() && !node.isClickable(), "focusable");
         flag(flags, node.isFocused(), "focused");
         flag(flags, node.isSelected(), "selected");
         flag(flags, node.isCheckable(), node.isChecked() ? "checked" : "unchecked");
@@ -443,11 +654,50 @@ public class AgentService extends AccessibilityService {
         if (flags.length() > 0) {
             line.append(" {").append(flags).append('}');
         }
-        Rect r = new Rect();
-        node.getBoundsInScreen(r);
-        line.append(" @(").append(r.left).append(',').append(r.top).append(',')
-                .append(r.right).append(',').append(r.bottom).append(')');
+        if (bounds) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            line.append(" @(").append(r.left).append(',').append(r.top).append(',')
+                    .append(r.right).append(',').append(r.bottom).append(')');
+        }
         return line.toString();
+    }
+
+    /** Class and the first text on or just inside the node, e.g. `Card "Sun TV HD"`. */
+    private static String brief(AccessibilityNodeInfo node) {
+        CharSequence text = firstText(node, 3);
+        return shortClass(node) + (text == null ? "" : " \"" + label(text) + "\"");
+    }
+
+    private static CharSequence firstText(AccessibilityNodeInfo node, int depth) {
+        if (node == null) {
+            return null;
+        }
+        if (!TextUtils.isEmpty(node.getText())) {
+            return node.getText();
+        }
+        if (!TextUtils.isEmpty(node.getContentDescription())) {
+            return node.getContentDescription();
+        }
+        for (int i = 0; depth > 0 && i < Math.min(node.getChildCount(), 8); i++) {
+            CharSequence text = firstText(node.getChild(i), depth - 1);
+            if (text != null) {
+                return text;
+            }
+        }
+        return null;
+    }
+
+    private static String shortClass(AccessibilityNodeInfo node) {
+        CharSequence className = node.getClassName();
+        String name = className == null ? "View" : className.toString();
+        return name.substring(name.lastIndexOf('.') + 1);
+    }
+
+    /** What a node shows: the same view showing another list item prints differently. */
+    private static String print(AccessibilityNodeInfo node) {
+        return node.getClassName() + "|" + node.getText() + "|" + node.getContentDescription() + "|"
+                + node.getViewIdResourceName();
     }
 
     private static void flag(StringBuilder flags, boolean on, String name) {
@@ -511,19 +761,67 @@ public class AgentService extends AccessibilityService {
         return null;
     }
 
-    private AccessibilityNodeInfo focusedInput() {
+    private AccessibilityNodeInfo focusNode() {
         AccessibilityNodeInfo root = activeRoot();
-        AccessibilityNodeInfo focus = root != null ? root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) : null;
-        return focus != null && focus.isEditable() ? focus : null;
+        return root != null ? root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) : null;
     }
 
-    /** The node with this id from the last dump, refreshed; null if it's gone from the screen. */
+    /** The focused text field, else the only editable node on screen (a TV search box often isn't focused). */
+    private synchronized AccessibilityNodeInfo inputField() {
+        AccessibilityNodeInfo focus = focusNode();
+        if (focus != null && focus.isEditable()) {
+            return focus;
+        }
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) {
+            return null;
+        }
+        Scan scan = new Scan(FIND_NODES, null, false);
+        scan.walk(root, 0, 0);
+        AccessibilityNodeInfo only = null;
+        for (AccessibilityNodeInfo node : scan.found) {
+            if (node.isEditable()) {
+                if (only != null) {
+                    return null;
+                }
+                only = node;
+            }
+        }
+        return only;
+    }
+
+    /**
+     * The node with this id if it still shows what it showed when listed; if the list moved it or
+     * reused its view, the one node on screen now that shows that; else null.
+     */
     private synchronized AccessibilityNodeInfo node(int nodeId) {
         if (nodeId < 0 || nodeId >= nodes.size()) {
             return null;
         }
         AccessibilityNodeInfo node = nodes.get(nodeId);
-        return node.refresh() ? node : null;
+        String was = prints.get(nodeId);
+        if (node.refresh() && print(node).equals(was)) {
+            return node;
+        }
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) {
+            return null;
+        }
+        Scan scan = new Scan(FIND_NODES, null, false);
+        scan.walk(root, 0, 0);
+        AccessibilityNodeInfo found = null;
+        for (AccessibilityNodeInfo candidate : scan.found) {
+            if (print(candidate).equals(was)) {
+                if (found != null) {
+                    return null; // two items look the same: don't guess
+                }
+                found = candidate;
+            }
+        }
+        if (found != null) {
+            nodes.set(nodeId, found);
+        }
+        return found;
     }
 
     private static boolean actOnAncestor(AccessibilityNodeInfo node, Predicate<AccessibilityNodeInfo> test,
@@ -536,18 +834,38 @@ public class AgentService extends AccessibilityService {
         return false;
     }
 
-    private boolean tap(AccessibilityNodeInfo node) {
-        Rect bounds = new Rect();
-        node.getBoundsInScreen(bounds);
-        if (bounds.isEmpty()) {
-            return false;
+    private static boolean focusOn(AccessibilityNodeInfo node) {
+        for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+            if (n.isFocusable()) {
+                return n.isFocused()
+                        || n.performAction(AccessibilityNodeInfo.ACTION_FOCUS) && n.refresh() && n.isFocused();
+            }
         }
-        Path path = new Path();
-        path.moveTo(bounds.exactCenterX(), bounds.exactCenterY());
-        GestureDescription tap = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, 50))
-                .build();
-        return dispatchGesture(tap, null, null);
+        return false;
+    }
+
+    /**
+     * Scrolls the nearest ancestor that offers this direction; one that offers no directions at all
+     * gets forward or backward instead.
+     */
+    private static boolean scrollFrom(AccessibilityNodeInfo node, AccessibilityAction exact, int fallback) {
+        AccessibilityNodeInfo plain = null;
+        for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+            if (!n.isScrollable()) {
+                continue;
+            }
+            List<AccessibilityAction> actions = n.getActionList();
+            if (actions.contains(exact)) {
+                return n.performAction(exact.getId());
+            }
+            if (plain == null && !actions.contains(AccessibilityAction.ACTION_SCROLL_UP)
+                    && !actions.contains(AccessibilityAction.ACTION_SCROLL_DOWN)
+                    && !actions.contains(AccessibilityAction.ACTION_SCROLL_LEFT)
+                    && !actions.contains(AccessibilityAction.ACTION_SCROLL_RIGHT)) {
+                plain = n;
+            }
+        }
+        return plain != null && plain.performAction(fallback);
     }
 
     private boolean isActivity(String pkg, String cls) {

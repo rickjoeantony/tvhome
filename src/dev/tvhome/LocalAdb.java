@@ -9,6 +9,7 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.ConnectException;
@@ -40,7 +41,8 @@ import javax.crypto.Cipher;
  * Speaks the legacy TCP protocol (no TLS) with an RSA key made on first use. The TV then asks
  * "Allow USB debugging?" once; "Always allow" must be ticked, as every call opens a new
  * connection. adbd only listens while service.adb.tcp.port is set, which a reboot may clear.
- * Everything here blocks: call it off the main thread.
+ * Everything here blocks: call it off the main thread. Calls run in parallel (adbd takes many
+ * connections), and interrupting the calling thread ends a call within a quarter second.
  */
 final class LocalAdb {
 
@@ -48,10 +50,17 @@ final class LocalAdb {
         final String output;
         /** The command's exit status; -1 if unknown (output cut short, or the shell exited early). */
         final int exitCode;
+        /** The command was still running at the timeout; output is what it printed until then. */
+        final boolean stopped;
 
         Result(String output, int exitCode) {
+            this(output, exitCode, false);
+        }
+
+        Result(String output, int exitCode, boolean stopped) {
             this.output = output;
             this.exitCode = exitCode;
+            this.stopped = stopped;
         }
     }
 
@@ -59,25 +68,31 @@ final class LocalAdb {
     private static final int PORT = 5555;
     /** For available() and status(): plenty for a local handshake, short enough for a settings page. */
     private static final int PROBE_MS = 3000;
-    private static final Object COMMANDS = new Object();
+    /** A positive available() is trusted this long, so a run of key presses skips a handshake each. */
+    private static final long AVAILABLE_MS = 10000;
+    private static volatile long availableUntil;
 
     private static KeyPair key;
 
     private LocalAdb() {
     }
 
-    /** Runs command with sh -c as the shell user; stderr is mixed into the output. */
+    /**
+     * Runs command with sh -c as the shell user, stdin empty; stderr is mixed into the output. A
+     * command still running at the timeout returns what it printed so far, exit code -1.
+     */
     static Result shell(Context c, String command, int timeoutMs) throws IOException {
-        synchronized (COMMANDS) {
+        try {
             return Wire.shell(key(c), HOST, PORT, command, timeoutMs);
+        } catch (ConnectException e) {
+            availableUntil = 0; // adbd went away, e.g. its port was reset
+            throw e;
         }
     }
 
     /** The screen as PNG bytes; secure video comes out black. */
     static byte[] screencap(Context c, int timeoutMs) throws IOException {
-        synchronized (COMMANDS) {
-            return Wire.screencap(key(c), HOST, PORT, timeoutMs);
-        }
+        return Wire.screencap(key(c), HOST, PORT, timeoutMs);
     }
 
     /**
@@ -85,10 +100,15 @@ final class LocalAdb {
      * PROBE_MS, longer on first use while the key is made: call it from a background thread only.
      */
     static boolean available(Context c) {
+        if (System.nanoTime() / 1000000 < availableUntil) {
+            return true;
+        }
         try {
             new Wire(key(c), HOST, PORT, PROBE_MS, false).close();
+            availableUntil = System.nanoTime() / 1000000 + AVAILABLE_MS;
             return true;
         } catch (IOException | RuntimeException e) {
+            availableUntil = 0;
             return false;
         }
     }
@@ -141,6 +161,8 @@ final class LocalAdb {
         private static final String RC = "__rc=";
         private static final int MAX_OUTPUT = 1 << 20;
         private static final int MAX_PNG = 16 << 20;
+        /** How often a blocked read wakes to check for a cancel. */
+        private static final int SLICE_MS = 250;
 
         private final Socket socket = new Socket();
         private final int timeoutMs;
@@ -148,6 +170,8 @@ final class LocalAdb {
         private DataInputStream in;
         private OutputStream out;
         private int maxData = MAX_DATA;
+        /** stream() stopped at the deadline with the stream still open. */
+        private boolean timedOut;
         // The last packet read.
         private int command, arg0, arg1;
         private byte[] data;
@@ -176,9 +200,16 @@ final class LocalAdb {
         static Result shell(KeyPair key, String host, int port, String command, int timeoutMs)
                 throws IOException {
             byte[] bytes;
+            boolean stopped;
             try (Wire wire = new Wire(key, host, port, timeoutMs, true)) {
-                // A newline, not ";", so a command ending in "&" or a "# comment" still gets it.
-                bytes = wire.stream("shell:" + command + "\necho " + RC + "$?", MAX_OUTPUT);
+                // stdin is adbd's socket, which never closes: a command reading it would wait for
+                // the deadline. Newlines, not ";", so a command ending in "&" or a "# comment" works.
+                bytes = wire.stream("shell:exec </dev/null\n" + command + "\necho " + RC + "$?", MAX_OUTPUT);
+                stopped = wire.timedOut;
+            }
+            if (stopped) {
+                return new Result(new String(bytes, StandardCharsets.UTF_8) + "\n[stopped after "
+                        + Math.max(1, timeoutMs / 1000) + " s, still running]", -1, true);
             }
             if (bytes.length > MAX_OUTPUT) {
                 String head = new String(bytes, 0, MAX_OUTPUT, StandardCharsets.UTF_8);
@@ -201,6 +232,9 @@ final class LocalAdb {
             byte[] png;
             try (Wire wire = new Wire(key, host, port, timeoutMs, true)) {
                 png = wire.stream("exec:screencap -p", MAX_PNG);
+                if (wire.timedOut) {
+                    throw new SocketTimeoutException("screencap timed out");
+                }
             }
             if (png.length > MAX_PNG) {
                 throw new IOException("screencap over 16 MB");
@@ -258,7 +292,8 @@ final class LocalAdb {
 
         /**
          * Opens service, e.g. "shell:ls", and returns everything it writes until it closes; stops
-         * reading once past maxBytes, so a longer result means it was cut short.
+         * reading once past maxBytes, so a longer result means it was cut short. At the deadline
+         * it returns what came so far and sets timedOut.
          */
         byte[] stream(String service, int maxBytes) throws IOException {
             byte[] name = (service + "\0").getBytes(StandardCharsets.UTF_8);
@@ -269,7 +304,15 @@ final class LocalAdb {
             ByteArrayOutputStream result = new ByteArrayOutputStream();
             boolean opened = false;
             while (result.size() <= maxBytes) {
-                read();
+                try {
+                    read();
+                } catch (SocketTimeoutException e) {
+                    if (!opened) {
+                        throw e;
+                    }
+                    timedOut = true;
+                    break;
+                }
                 if (command == OKAY) {
                     opened = true;
                 } else if (command == WRTE) {
@@ -305,6 +348,9 @@ final class LocalAdb {
                 // adbd doesn't know our key: offering it makes the TV ask the user.
                 if (!offerKey) {
                     throw new IOException("debugging not allowed for TV Home yet");
+                }
+                if (waiting) {
+                    throw new IOException(WAITING); // one prompt at a time
                 }
                 String offer = publicKey((RSAPublicKey) key.getPublic()) + " tvhome@tv\0";
                 send(AUTH, RSA_PUBLIC_KEY, 0, offer.getBytes(StandardCharsets.US_ASCII));
@@ -353,12 +399,7 @@ final class LocalAdb {
         private void read() throws IOException {
             byte[] header = new byte[24];
             try {
-                long left = deadline - now();
-                if (left <= 0) {
-                    throw new SocketTimeoutException();
-                }
-                socket.setSoTimeout((int) left);
-                in.readFully(header);
+                readFully(header);
                 ByteBuffer fields = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                 command = fields.getInt();
                 arg0 = fields.getInt();
@@ -369,11 +410,34 @@ final class LocalAdb {
                     throw new IOException("not adbd: bad packet header");
                 }
                 data = new byte[length];
-                in.readFully(data);
+                readFully(data);
             } catch (SocketTimeoutException e) {
                 throw new SocketTimeoutException("adb timed out after " + timeoutMs + " ms");
             } catch (EOFException e) {
                 throw new IOException("adbd closed the connection");
+            }
+        }
+
+        /** Fills buffer before the deadline; socket reads ignore interrupts, so it polls for one. */
+        private void readFully(byte[] buffer) throws IOException {
+            for (int off = 0; off < buffer.length; ) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("cancelled");
+                }
+                long left = deadline - now();
+                if (left <= 0) {
+                    throw new SocketTimeoutException();
+                }
+                socket.setSoTimeout((int) Math.min(left, SLICE_MS));
+                try {
+                    int n = in.read(buffer, off, buffer.length - off);
+                    if (n < 0) {
+                        throw new EOFException();
+                    }
+                    off += n;
+                } catch (SocketTimeoutException e) {
+                    // A slice passed: check the deadline and for a cancel, then read on.
+                }
             }
         }
 

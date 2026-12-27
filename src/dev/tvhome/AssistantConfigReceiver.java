@@ -32,6 +32,14 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
             setResultData("unknown provider " + provider);
             return;
         }
+        for (String extra : new String[]{"primary_key", "secondary_key"}) {
+            // OK, BACK or the D-pad as the assistant key would leave nothing on the box selectable.
+            int key = intent.getIntExtra(extra, 0);
+            if (key != 0 && !AgentService.bindableKey(key)) {
+                setResultData(extra + " " + key + " is a navigation or reserved key; nothing changed");
+                return;
+            }
+        }
         AgentPrefs.setProvider(context, provider);
         if (intent.hasExtra("base_url")) {
             AgentPrefs.setBaseUrl(context, provider, intent.getStringExtra("base_url"));

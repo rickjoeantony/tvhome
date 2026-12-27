@@ -204,6 +204,91 @@ final class ChannelStore {
         return matches;
     }
 
+    /**
+     * The one channel a name means: equal to its name ignoring case, spaces, "TV", "HD" and "SD",
+     * else the first whose name starts that way; the HD twin unless the name says SD. Null when
+     * no name starts with it, so search() can try words inside names.
+     */
+    static Channel byName(Context context, String name) {
+        return pick(all(context), name);
+    }
+
+    static Channel pick(List<Channel> channels, String name) {
+        String wanted = nameKey(name);
+        if (wanted.isEmpty()) {
+            return null;
+        }
+        boolean sd = words(name).contains("sd");
+        Channel exact = null;
+        Channel prefix = null;
+        for (Channel channel : channels) {
+            String key = nameKey(channel.name);
+            if (key.equals(wanted)) {
+                exact = better(exact, channel, sd);
+            } else if (key.startsWith(wanted)) {
+                prefix = better(prefix, channel, sd);
+            }
+        }
+        return exact != null ? exact : prefix;
+    }
+
+    /** a, unless b is the kind (HD or SD) wanted and a is not; lists are in number order. */
+    private static Channel better(Channel a, Channel b, boolean sd) {
+        return a == null || words(a.name).contains("hd") == sd && words(b.name).contains("hd") != sd ? b : a;
+    }
+
+    /** "Sun TV HD" and "sun tv" are both "sun", "KTV" is "k", "Star Sports 1" is "starsports1". */
+    private static String nameKey(String name) {
+        StringBuilder key = new StringBuilder();
+        for (String word : words(name)) {
+            if (!word.equals("hd") && !word.equals("sd") && !word.equals("tv")) {
+                key.append(word);
+            }
+        }
+        String joined = key.toString();
+        return joined.length() > 2 && joined.endsWith("tv") ? joined.substring(0, joined.length() - 2) : joined;
+    }
+
+    private static List<String> words(String text) {
+        return Arrays.asList(trim(text).toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ").trim()
+                .split(" "));
+    }
+
+    /**
+     * "Title, until 21:30" for what Airtel's guide in the TV provider says is on a channel now, or
+     * null when Airtel publishes no programmes or they can't be read.
+     */
+    static String nowShowing(Context context, String number) {
+        String wanted = normalize(number);
+        long channelId = -1;
+        String[] channelColumns = {TvContract.Channels._ID, TvContract.Channels.COLUMN_DISPLAY_NUMBER};
+        long now = System.currentTimeMillis();
+        String[] programColumns = {TvContract.Programs.COLUMN_TITLE, TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS};
+        try (Cursor cursor = context.getContentResolver().query(
+                TvContract.buildChannelsUriForInput(AirtelTv.INPUT_ID), channelColumns, null, null, null)) {
+            while (cursor != null && cursor.moveToNext()) {
+                if (normalize(trim(cursor.getString(1))).equals(wanted)) {
+                    channelId = cursor.getLong(0);
+                    break;
+                }
+            }
+            if (channelId < 0) {
+                return null;
+            }
+            try (Cursor programs = context.getContentResolver().query(
+                    TvContract.buildProgramsUriForChannel(channelId, now, now + 1), programColumns, null, null, null)) {
+                if (programs == null || !programs.moveToFirst() || trim(programs.getString(0)).isEmpty()) {
+                    return null;
+                }
+                long end = programs.getLong(1);
+                return trim(programs.getString(0))
+                        + (end > now ? String.format(Locale.ROOT, ", until %tH:%<tM", end) : "");
+            }
+        } catch (RuntimeException e) {
+            return null; // no READ_TV_LISTINGS, or Airtel's provider failing
+        }
+    }
+
     private static final class Ranked {
         final Channel channel;
         final int score;

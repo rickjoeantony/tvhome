@@ -52,12 +52,46 @@ final class AgentPrefs {
         }
     }
 
+    /**
+     * The provider's key, but only while the base URL still points at the server it was saved
+     * for: a changed URL (from Settings, the config receiver or the assistant's own shell) must not
+     * carry the key to another host. Changing the URL back makes it usable again.
+     */
     static String apiKey(Context c, String provider) {
-        return prefs(c).getString(provider + "_api_key", "");
+        SharedPreferences prefs = prefs(c);
+        String key = prefs.getString(provider + "_api_key", "");
+        if (key.isEmpty()) {
+            return key;
+        }
+        String origin = origin(baseUrl(c, provider));
+        String bound = prefs.getString(provider + "_key_origin", null);
+        if (bound == null) {
+            // Saved before keys were bound: bind it to the server in use now.
+            prefs.edit().putString(provider + "_key_origin", origin).apply();
+            return key;
+        }
+        return bound.equals(origin) ? key : "";
     }
 
     static void setApiKey(Context c, String provider, String key) {
-        prefs(c).edit().putString(provider + "_api_key", key == null ? "" : key.trim()).apply();
+        prefs(c).edit().putString(provider + "_api_key", key == null ? "" : key.trim())
+                .putString(provider + "_key_origin", origin(baseUrl(c, provider))).apply();
+    }
+
+    /** "https://api.anthropic.com:443" style scheme, host and port of url, lower case. */
+    static String origin(String url) {
+        String text = url == null ? "" : url.trim();
+        try {
+            java.net.URI uri = new java.net.URI(text);
+            if (uri.getHost() != null) {
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+                int port = uri.getPort() >= 0 ? uri.getPort() : "http".equals(scheme) ? 80 : 443;
+                return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + port;
+            }
+        } catch (java.net.URISyntaxException e) {
+            // compared as typed below
+        }
+        return text.toLowerCase(java.util.Locale.ROOT);
     }
 
     static String model(Context c, String provider) {
