@@ -262,7 +262,7 @@ final class AppStore {
     /** Every pinned package, installed or not, in the user's order. */
     private List<String> pinnedOrder() {
         List<String> order = new ArrayList<>();
-        for (String pkg : prefs.getString(KEY_PINNED, "").split(",")) {
+        for (String pkg : Prefs.getString(prefs, KEY_PINNED, "").split(",")) {
             if (!pkg.isEmpty()) {
                 order.add(pkg);
             }
@@ -276,7 +276,7 @@ final class AppStore {
 
     /** A copy: the set SharedPreferences returns must not be modified. */
     private Set<String> hiddenSet() {
-        return new HashSet<>(prefs.getStringSet(KEY_HIDDEN, DEFAULT_HIDDEN));
+        return new HashSet<>(Prefs.getStringSet(prefs, KEY_HIDDEN, DEFAULT_HIDDEN));
     }
 
     /** {LAST_OPENED, TIMES_OPENED} for an app; zeros when it was never opened from Home. */
@@ -288,7 +288,7 @@ final class AppStore {
     private Map<String, long[]> usage() {
         if (usage == null) {
             usage = new HashMap<>();
-            for (String item : prefs.getString(KEY_USAGE, "").split(",")) {
+            for (String item : Prefs.getString(prefs, KEY_USAGE, "").split(",")) {
                 String[] fields = item.split(":");
                 if (fields.length == 3) {
                     try {

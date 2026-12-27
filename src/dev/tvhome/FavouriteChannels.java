@@ -22,7 +22,7 @@ final class FavouriteChannels {
 
     /** A copy the caller may change. */
     static List<String> numbers(Context context) {
-        String saved = prefs(context).getString(KEY, null);
+        String saved = Prefs.getString(prefs(context), KEY, null);
         if (saved == null) {
             return new ArrayList<>(DEFAULT);
         }

@@ -1130,7 +1130,8 @@ public class HomeActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(side, px(24), side, 0);
-        header.setClipChildren(false); // the gear's focus ring
+        header.setClipChildren(false); // the gear's focus ring...
+        header.setClipToPadding(false); // ...which reaches into the side margin
 
         shelf = new LinearLayout(this);
         shelf.setOrientation(LinearLayout.VERTICAL);

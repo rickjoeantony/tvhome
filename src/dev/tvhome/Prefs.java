@@ -64,7 +64,7 @@ final class Prefs {
 
     /** Null until a theme is picked; Theme.current() falls back to the default. */
     static String themeId(Context context) {
-        return prefs(context).getString(KEY_THEME, null);
+        return getString(prefs(context), KEY_THEME, null);
     }
 
     static void setThemeId(Context context, String id) {
@@ -72,7 +72,7 @@ final class Prefs {
     }
 
     static boolean clock24h(Context context) {
-        return prefs(context).getBoolean(KEY_CLOCK_24H, false);
+        return getBoolean(prefs(context), KEY_CLOCK_24H, false);
     }
 
     static void setClock24h(Context context, boolean on) {
@@ -82,7 +82,7 @@ final class Prefs {
     /** App tiles per row, MIN_COLUMNS to MAX_COLUMNS. */
     static int columns(Context context) {
         // 5 columns of 160x90 dp: Android TV's native banner size on this 960 dp-wide screen (DESIGN.md).
-        int columns = prefs(context).getInt(KEY_COLUMNS, 5);
+        int columns = getInt(prefs(context), KEY_COLUMNS, 5);
         return Math.max(MIN_COLUMNS, Math.min(MAX_COLUMNS, columns));
     }
 
@@ -90,18 +90,9 @@ final class Prefs {
         prefs(context).edit().putInt(KEY_COLUMNS, columns).apply();
     }
 
-    /** The "favourites" section; kept for callers from before sections could be reordered. */
-    static boolean showFavouritesRow(Context context) {
-        return sectionShown(context, "favourites");
-    }
-
-    static void setShowFavouritesRow(Context context, boolean on) {
-        setSectionShown(context, "favourites", on);
-    }
-
     /** No focus zoom or slide-ins: instant focus changes, for slow boxes or by taste. */
     static boolean reducedMotion(Context context) {
-        return prefs(context).getBoolean(KEY_REDUCED_MOTION, false);
+        return getBoolean(prefs(context), KEY_REDUCED_MOTION, false);
     }
 
     static void setReducedMotion(Context context, boolean on) {
@@ -109,7 +100,7 @@ final class Prefs {
     }
 
     static boolean showNetwork(Context context) {
-        return prefs(context).getBoolean(KEY_NETWORK, true);
+        return getBoolean(prefs(context), KEY_NETWORK, true);
     }
 
     static void setShowNetwork(Context context, boolean on) {
@@ -132,7 +123,7 @@ final class Prefs {
     /** All four section ids in the user's order, hidden ones included. */
     static List<String> sectionOrder(Context context) {
         List<String> order = new ArrayList<>();
-        for (String id : prefs(context).getString(KEY_SECTION_ORDER, "").split(",")) {
+        for (String id : getString(prefs(context), KEY_SECTION_ORDER, "").split(",")) {
             if (SECTION_IDS.contains(id) && !order.contains(id)) {
                 order.add(id);
             }
@@ -151,7 +142,7 @@ final class Prefs {
 
     static boolean sectionShown(Context context, String id) {
         // "show_favourites_row" is the key the Favourites switch has always used.
-        return prefs(context).getBoolean("show_" + id + "_row", true);
+        return getBoolean(prefs(context), "show_" + id + "_row", true);
     }
 
     static void setSectionShown(Context context, String id, boolean on) {
@@ -160,7 +151,7 @@ final class Prefs {
 
     /** Whether the first-run tips strip on Home has been dismissed; About can show it again. */
     static boolean tipsSeen(Context context) {
-        return prefs(context).getBoolean(KEY_TIPS_SEEN, false);
+        return getBoolean(prefs(context), KEY_TIPS_SEEN, false);
     }
 
     static void setTipsSeen(Context context, boolean seen) {
@@ -170,7 +161,7 @@ final class Prefs {
     /** Channel numbers tuned from TV Home, newest first, at most 12. */
     static List<String> recentChannels(Context context) {
         List<String> numbers = new ArrayList<>();
-        for (String number : prefs(context).getString(KEY_RECENT_CHANNELS, "").split(",")) {
+        for (String number : getString(prefs(context), KEY_RECENT_CHANNELS, "").split(",")) {
             if (!number.isEmpty() && !numbers.contains(number)) {
                 numbers.add(number);
             }
@@ -194,7 +185,7 @@ final class Prefs {
 
     /** When the sleep timer fires (System.currentTimeMillis()), or 0 when it's off. */
     static long sleepDeadline(Context context) {
-        return prefs(context).getLong(KEY_SLEEP_DEADLINE, 0);
+        return getLong(prefs(context), KEY_SLEEP_DEADLINE, 0);
     }
 
     static void setSleepDeadline(Context context, long deadline) {
@@ -203,7 +194,7 @@ final class Prefs {
 
     /** "large", "compact" or "hidden". */
     static String clockStyle(Context context) {
-        return oneOf(prefs(context).getString(KEY_CLOCK_STYLE, null), "large", "compact", "hidden");
+        return oneOf(getString(prefs(context), KEY_CLOCK_STYLE, null), "large", "compact", "hidden");
     }
 
     static void setClockStyle(Context context, String style) {
@@ -212,7 +203,7 @@ final class Prefs {
 
     /** "az" (name), "recent" (last opened first) or "most" (most opened first). */
     static String appSort(Context context) {
-        return oneOf(prefs(context).getString(KEY_APP_SORT, null), "az", "recent", "most");
+        return oneOf(getString(prefs(context), KEY_APP_SORT, null), "az", "recent", "most");
     }
 
     static void setAppSort(Context context, String sort) {
@@ -221,7 +212,7 @@ final class Prefs {
 
     /** Show the app name under banner tiles too, not only on icon tiles. */
     static boolean showAppLabels(Context context) {
-        return prefs(context).getBoolean(KEY_APP_LABELS, false);
+        return getBoolean(prefs(context), KEY_APP_LABELS, false);
     }
 
     static void setShowAppLabels(Context context, boolean on) {
@@ -229,7 +220,7 @@ final class Prefs {
     }
 
     static boolean showChannelLogos(Context context) {
-        return prefs(context).getBoolean(KEY_CHANNEL_LOGOS, true);
+        return getBoolean(prefs(context), KEY_CHANNEL_LOGOS, true);
     }
 
     static void setShowChannelLogos(Context context, boolean on) {
@@ -240,7 +231,7 @@ final class Prefs {
 
     /** Focused tile zoom, 1.0 (none) to 1.15. */
     static float focusScale(Context context) {
-        return Math.max(1f, Math.min(1.15f, prefs(context).getFloat(KEY_FOCUS_SCALE, 1.10f)));
+        return Math.max(1f, Math.min(1.15f, getFloat(prefs(context), KEY_FOCUS_SCALE, 1.10f)));
     }
 
     static void setFocusScale(Context context, float scale) {
@@ -249,7 +240,7 @@ final class Prefs {
 
     /** Focus glow and ambient light strength, 0 to 100. Low (30) unless the user picks another. */
     static int glowStrength(Context context) {
-        return Math.max(0, Math.min(100, prefs(context).getInt(KEY_GLOW, 30)));
+        return Math.max(0, Math.min(100, getInt(prefs(context), KEY_GLOW, 30)));
     }
 
     static void setGlowStrength(Context context, int strength) {
@@ -260,7 +251,7 @@ final class Prefs {
 
     /** Overall size of Home's text and tiles: 0.9, 1.0 or 1.1. */
     static float uiScale(Context context) {
-        return Math.max(0.9f, Math.min(1.1f, prefs(context).getFloat(KEY_UI_SCALE, 1.0f)));
+        return Math.max(0.9f, Math.min(1.1f, getFloat(prefs(context), KEY_UI_SCALE, 1.0f)));
     }
 
     static void setUiScale(Context context, float scale) {
@@ -269,7 +260,7 @@ final class Prefs {
 
     /** The user's accent colour, or 0 for the theme's own. Theme.current() applies it. */
     static int accentOverride(Context context) {
-        return prefs(context).getInt(KEY_ACCENT, 0);
+        return getInt(prefs(context), KEY_ACCENT, 0);
     }
 
     static void setAccentOverride(Context context, int colour) {
@@ -278,7 +269,7 @@ final class Prefs {
 
     /** Tile corner radius in dp, or -1 for the theme's own. Theme.current() applies it. */
     static int cornerRadiusOverride(Context context) {
-        return prefs(context).getInt(KEY_CORNER_RADIUS, -1);
+        return getInt(prefs(context), KEY_CORNER_RADIUS, -1);
     }
 
     static void setCornerRadiusOverride(Context context, int radiusDp) {
@@ -287,7 +278,7 @@ final class Prefs {
 
     /** One of Wallpaper.IDS; Wallpaper falls back to the theme gradient for anything else. */
     static String wallpaper(Context context) {
-        return prefs(context).getString(KEY_WALLPAPER, Wallpaper.GRADIENT);
+        return getString(prefs(context), KEY_WALLPAPER, Wallpaper.GRADIENT);
     }
 
     static void setWallpaper(Context context, String id) {
@@ -296,7 +287,7 @@ final class Prefs {
 
     /** How far the wallpaper is darkened, 0 to 80 %. */
     static int wallpaperDim(Context context) {
-        return Math.max(0, Math.min(80, prefs(context).getInt(KEY_WALLPAPER_DIM, 0)));
+        return Math.max(0, Math.min(80, getInt(prefs(context), KEY_WALLPAPER_DIM, 0)));
     }
 
     static void setWallpaperDim(Context context, int percent) {
@@ -305,7 +296,7 @@ final class Prefs {
 
     /** Whether the chosen wallpaper is drawn behind Home; off falls back to the theme gradient. */
     static boolean wallpaperEnabled(Context context) {
-        return prefs(context).getBoolean(KEY_WALLPAPER_ENABLED, true);
+        return getBoolean(prefs(context), KEY_WALLPAPER_ENABLED, true);
     }
 
     static void setWallpaperEnabled(Context context, boolean on) {
@@ -314,7 +305,7 @@ final class Prefs {
 
     /** Background blur strength: 0 off, 1 soft, 2 strong. Baked once into the wallpaper bitmap. */
     static int backgroundBlur(Context context) {
-        return Math.max(0, Math.min(2, prefs(context).getInt(KEY_BACKGROUND_BLUR, 0)));
+        return Math.max(0, Math.min(2, getInt(prefs(context), KEY_BACKGROUND_BLUR, 0)));
     }
 
     static void setBackgroundBlur(Context context, int strength) {
@@ -323,7 +314,7 @@ final class Prefs {
 
     /** Whether cards, rows and tiles let the background show through their surfaces. */
     static boolean translucentPanels(Context context) {
-        return prefs(context).getBoolean(KEY_TRANSLUCENT, false);
+        return getBoolean(prefs(context), KEY_TRANSLUCENT, false);
     }
 
     static void setTranslucentPanels(Context context, boolean on) {
@@ -384,7 +375,10 @@ final class Prefs {
                 Map<String, Object> values = new LinkedHashMap<>();
                 for (Iterator<String> keys = entries.keys(); keys.hasNext(); ) {
                     String key = keys.next();
-                    values.put(key, untag(entries.getJSONObject(key)));
+                    Object value = untag(entries.optJSONObject(key));
+                    if (value != null) {
+                        values.put(key, value); // an entry this version can't read is left out
+                    }
                 }
                 parsed.put(name, values);
             }
@@ -428,26 +422,35 @@ final class Prefs {
         return tagged;
     }
 
-    private static Object untag(JSONObject tagged) throws JSONException {
-        if (tagged.has("bool")) {
-            return tagged.getBoolean("bool");
-        } else if (tagged.has("int")) {
-            return tagged.getInt("int");
-        } else if (tagged.has("long")) {
-            return tagged.getLong("long");
-        } else if (tagged.has("float")) {
-            return (float) tagged.getDouble("float");
-        } else if (tagged.has("string")) {
-            return tagged.getString("string");
-        } else if (tagged.has("set")) {
-            JSONArray items = tagged.getJSONArray("set");
-            Set<String> set = new HashSet<>();
-            for (int i = 0; i < items.length(); i++) {
-                set.add(items.getString(i));
-            }
-            return set;
+    /** The value of a tagged entry, or null when it isn't one or its tag or value can't be read. */
+    private static Object untag(JSONObject tagged) {
+        if (tagged == null) {
+            return null;
         }
-        throw new JSONException("Unknown type in " + tagged);
+        try {
+            if (tagged.has("bool")) {
+                return tagged.getBoolean("bool");
+            } else if (tagged.has("int")) {
+                return tagged.getInt("int");
+            } else if (tagged.has("long")) {
+                return tagged.getLong("long");
+            } else if (tagged.has("float")) {
+                float value = (float) tagged.getDouble("float");
+                return Float.isInfinite(value) ? null : value;
+            } else if (tagged.has("string")) {
+                return tagged.getString("string");
+            } else if (tagged.has("set")) {
+                JSONArray items = tagged.getJSONArray("set");
+                Set<String> set = new HashSet<>();
+                for (int i = 0; i < items.length(); i++) {
+                    set.add(items.getString(i));
+                }
+                return set;
+            }
+        } catch (JSONException e) {
+            // {"int": "five"} and the like
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")
@@ -476,6 +479,60 @@ final class Prefs {
 
     private static void putBoolean(Context context, String key, boolean value) {
         prefs(context).edit().putBoolean(key, value).apply();
+    }
+
+    // Readers that return the fallback when the key holds another type, as an edited backup or one
+    // from another version can leave behind: SharedPreferences would throw ClassCastException, and
+    // Home reads these in onCreate, so it would crash on every start. AppStore and
+    // FavouriteChannels read their files through these too.
+
+    static boolean getBoolean(SharedPreferences prefs, String key, boolean fallback) {
+        try {
+            return prefs.getBoolean(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    static int getInt(SharedPreferences prefs, String key, int fallback) {
+        try {
+            return prefs.getInt(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    static long getLong(SharedPreferences prefs, String key, long fallback) {
+        try {
+            return prefs.getLong(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    static float getFloat(SharedPreferences prefs, String key, float fallback) {
+        try {
+            float value = prefs.getFloat(key, fallback);
+            return Float.isNaN(value) ? fallback : value;
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    static String getString(SharedPreferences prefs, String key, String fallback) {
+        try {
+            return prefs.getString(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    static Set<String> getStringSet(SharedPreferences prefs, String key, Set<String> fallback) {
+        try {
+            return prefs.getStringSet(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
     }
 
     private static SharedPreferences prefs(Context context) {
