@@ -20,6 +20,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.os.Environment;
 import android.util.DisplayMetrics;
+import android.util.LruCache;
 
 import java.io.File;
 import java.io.IOException;
@@ -32,7 +33,8 @@ import java.util.List;
  *
  * Patterns and pictures are drawn once into a screen-sized bitmap with the dim baked in, so the
  * window draws a single opaque bitmap per frame. The last one is kept, keyed by everything it was
- * drawn from, so recreating Home doesn't draw it again. Text sits straight on the wallpaper, so a
+ * drawn from, so recreating Home doesn't draw it again, and Settings shows it scaled down as the
+ * Appearance preview rather than drawing another. Text sits straight on the wallpaper, so a
  * picture too bright for the theme's text is dimmed more than the user asked (legibleDim).
  */
 final class Wallpaper {
@@ -54,8 +56,10 @@ final class Wallpaper {
     private static final int SAMPLE_WIDTH = 32;
     private static final int SAMPLE_HEIGHT = 18;
 
-    private static String cachedKey;
-    private static Bitmap cached;
+    /** The last pattern or picture drawn at screen size; replaced whole, so readers need no lock. */
+    private static volatile Rendered last;
+    /** Picker thumbnails, for about two themes' worth of options. */
+    private static final LruCache<String, Bitmap> THUMBNAILS = new LruCache<>(16);
 
     private Wallpaper() {
     }
@@ -80,76 +84,103 @@ final class Wallpaper {
 
     /** A drawable for the window background, already dimmed (and blurred) as the user chose. */
     static Drawable background(Context context, Theme theme) {
-        String id = Prefs.wallpaper(context);
-        int dim = Prefs.wallpaperDim(context);
+        Drawable ready = backgroundIfReady(context, theme);
+        return ready != null ? ready : renderBackground(context, theme);
+    }
+
+    /**
+     * background() when it needs no drawing (the gradient or solid colour, or the last render
+     * still fits), else null: Settings then draws it off the main thread. Each call returns a new
+     * drawable, so one can go behind a window and another into a preview.
+     */
+    static Drawable backgroundIfReady(Context context, Theme theme) {
         if (!Prefs.wallpaperEnabled(context)) {
             return plain(theme, GRADIENT, 0);
         }
+        String id = Prefs.wallpaper(context);
+        int dim = Prefs.wallpaperDim(context);
         Drawable plain = plain(theme, id, dim);
         if (plain != null) {
             return plain;
         }
-        int blur = Prefs.backgroundBlur(context);
         File image = CUSTOM.equals(id) ? customImage(context) : null;
         if (CUSTOM.equals(id) && image == null) {
             return plain(theme, GRADIENT, dim);
         }
+        Rendered rendered = last;
+        if (rendered == null || !rendered.key.equals(key(context, theme, id, dim, image))) {
+            return null;
+        }
+        // A picture that didn't decode is kept as null too, so it isn't tried again on every call.
+        return rendered.bitmap != null ? new BitmapDrawable(context.getResources(), rendered.bitmap)
+                : plain(theme, GRADIENT, dim);
+    }
+
+    /** Draws a pattern or picture wallpaper and keeps it in last; one at a time, on any thread. */
+    private static synchronized Drawable renderBackground(Context context, Theme theme) {
+        Drawable ready = backgroundIfReady(context, theme); // drawn by another thread while this one waited
+        if (ready != null) {
+            return ready;
+        }
+        String id = Prefs.wallpaper(context);
+        int dim = Prefs.wallpaperDim(context);
+        int blur = Prefs.backgroundBlur(context);
+        File image = CUSTOM.equals(id) ? customImage(context) : null;
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
         int width = Math.max(metrics.widthPixels, metrics.heightPixels);
         int height = Math.min(metrics.widthPixels, metrics.heightPixels);
-        String key = id + '|' + dim + '|' + blur + '|' + width + 'x' + height + '|' + theme.backgroundTop + ','
-                + theme.backgroundBottom + ',' + theme.surface + ',' + theme.accent + ',' + theme.live
-                + ',' + theme.text + ',' + theme.textSecondary + (image == null ? "" : '|' + image.getPath()
-                + ',' + image.lastModified() + ',' + image.length());
-        if (!key.equals(cachedKey)) {
-            cached = null; // let the old one go before drawing the new one
-            cached = blur > 0 ? renderBlurred(theme, id, dim, image, width, height, blur)
-                    : render(theme, id, dim, image, width, height, true);
-            cachedKey = key;
-            if (cached != null) {
-                cached.prepareToDraw(); // upload to the GPU now, not on the first frame
-            }
+        last = null; // let the old one go before drawing the new one
+        Bitmap bitmap = blur > 0 ? renderBlurred(theme, id, dim, image, width, height, blur)
+                : render(theme, id, dim, image, width, height, true);
+        if (bitmap != null) {
+            bitmap.prepareToDraw(); // upload to the GPU now, not on the first frame
         }
-        if (cached == null) {
-            return plain(theme, GRADIENT, dim); // the picture didn't decode
-        }
-        return new BitmapDrawable(context.getResources(), cached);
+        last = new Rendered(key(context, theme, id, dim, image), bitmap);
+        return bitmap != null ? new BitmapDrawable(context.getResources(), bitmap) : plain(theme, GRADIENT, dim);
+    }
+
+    /** Everything a rendered wallpaper depends on. */
+    private static String key(Context context, Theme theme, String id, int dim, File image) {
+        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+        return id + '|' + dim + '|' + Prefs.backgroundBlur(context) + '|' + metrics.widthPixels + 'x'
+                + metrics.heightPixels + '|' + themeKey(theme) + imageKey(image);
+    }
+
+    private static String themeKey(Theme theme) {
+        return theme.backgroundTop + "," + theme.backgroundBottom + ',' + theme.surface + ',' + theme.accent + ','
+                + theme.live + ',' + theme.text + ',' + theme.textSecondary;
+    }
+
+    private static String imageKey(File image) {
+        return image == null ? "" : "|" + image.getPath() + ',' + image.lastModified() + ',' + image.length();
     }
 
     /**
      * A picker thumbnail: the option at its own full strength, without the user's dim or blur, so
-     * all choices stay distinguishable in the list. Null when the custom image is missing.
+     * all choices stay distinguishable in the list. Null when the custom image is missing. Kept,
+     * so redrawing the picker after each choice draws nothing again.
      */
     static Bitmap optionPreview(Context context, Theme theme, String id, int width, int height) {
+        File image = CUSTOM.equals(id) ? customImage(context) : null;
+        String key = id + '|' + width + 'x' + height + '|' + themeKey(theme) + imageKey(image);
+        Bitmap kept = THUMBNAILS.get(key);
+        if (kept != null) {
+            return kept;
+        }
+        Bitmap bitmap;
         Drawable plain = plain(theme, id, 0);
         if (plain != null) {
-            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             plain.setBounds(0, 0, width, height);
             plain.draw(new Canvas(bitmap));
-            return bitmap;
-        }
-        File image = CUSTOM.equals(id) ? customImage(context) : null;
-        if (CUSTOM.equals(id) && image == null) {
+        } else if (CUSTOM.equals(id) && image == null) {
             return null;
+        } else {
+            bitmap = render(theme, id, 0, image, width, height, false);
         }
-        return render(theme, id, 0, image, width, height, false);
-    }
-
-    /** A small picture of wallpaper id in theme, for the settings list; null if there's no custom image. */
-    static Bitmap preview(Context context, Theme theme, String id, int dim, int width, int height) {
-        Drawable plain = plain(theme, id, dim);
-        if (plain == null) {
-            File image = CUSTOM.equals(id) ? customImage(context) : null;
-            if (CUSTOM.equals(id) && image == null) {
-                return null;
-            }
-            int blur = Prefs.backgroundBlur(context);
-            return blur > 0 ? renderBlurred(theme, id, dim, image, width, height, blur)
-                    : render(theme, id, dim, image, width, height, true);
+        if (bitmap != null) {
+            THUMBNAILS.put(key, bitmap);
         }
-        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        plain.setBounds(0, 0, width, height);
-        plain.draw(new Canvas(bitmap));
         return bitmap;
     }
 
@@ -452,6 +483,18 @@ final class Wallpaper {
             }
         } catch (IOException e) {
             return 0; // unreadable metadata: draw it as stored
+        }
+    }
+
+    /** A screen-sized wallpaper and the key it was drawn for; bitmap is null when the picture didn't decode. */
+    private static final class Rendered {
+
+        final String key;
+        final Bitmap bitmap;
+
+        Rendered(String key, Bitmap bitmap) {
+            this.key = key;
+            this.bitmap = bitmap;
         }
     }
 

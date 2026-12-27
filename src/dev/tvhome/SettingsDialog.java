@@ -59,6 +59,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -201,6 +203,11 @@ final class SettingsDialog {
     private String voicesError;
 
     private static volatile SettingsDialog openSettings;
+    /** Draws pattern and picture wallpapers off the main thread, one at a time. */
+    private static final ExecutorService WALLPAPERS = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "wallpaper"));
+    /** Counts showWallpaper() calls, so a render a later change replaced is skipped. */
+    private volatile int wallpaperRequests;
 
     /** True while the key binding page in Settings is waiting for a remote key. */
     static boolean capturingKey() {
@@ -2062,10 +2069,41 @@ final class SettingsDialog {
         redraw.run();
     }
 
-    /** Puts the new wallpaper (and theme, blur, transparency) behind this page and Home right now. */
+    /**
+     * Puts the new wallpaper (and theme, blur, transparency) behind this page and Home: at once when
+     * it needs no drawing, else once it is drawn on WALLPAPERS. Only the latest change is drawn, so
+     * holding a key on Wallpaper dim doesn't queue a render per step.
+     */
     private void showWallpaper() {
-        dialog.getWindow().setBackgroundDrawable(Wallpaper.background(activity, theme));
-        activity.getWindow().setBackgroundDrawable(Wallpaper.background(activity, theme));
+        int request = ++wallpaperRequests;
+        Drawable ready = Wallpaper.backgroundIfReady(activity, theme);
+        if (ready != null) {
+            setWallpaper(ready);
+            return;
+        }
+        Theme wanted = theme;
+        WALLPAPERS.execute(() -> {
+            if (request != wallpaperRequests) {
+                return; // a later change replaced this one
+            }
+            Wallpaper.background(activity, wanted);
+            activity.runOnUiThread(() -> {
+                if (request == wallpaperRequests && dialog.isShowing() && !activity.isDestroyed()) {
+                    setWallpaper(Wallpaper.background(activity, theme)); // drawn now, so quick
+                    if ("Appearance".equals(pageTitle)) {
+                        redraw.run(); // the preview card
+                    }
+                }
+            });
+        });
+    }
+
+    private void setWallpaper(Drawable wallpaper) {
+        dialog.getWindow().setBackgroundDrawable(wallpaper);
+        Drawable home = Wallpaper.backgroundIfReady(activity, theme); // its own: a drawable has one set of bounds
+        if (home != null) {
+            activity.getWindow().setBackgroundDrawable(home);
+        }
     }
 
     // --- Rows ------------------------------------------------------------------------------------
@@ -2205,24 +2243,19 @@ final class SettingsDialog {
         card.setBackground(base);
         card.setClipToOutline(true);
 
-        if (Prefs.wallpaperEnabled(activity)) {
-            Bitmap wallpaper = Wallpaper.preview(activity, theme, Prefs.wallpaper(activity),
-                    Prefs.wallpaperDim(activity), px(640), px(360));
-            if (wallpaper != null) {
-                // Show the top of the full 16:9 wallpaper, as Home does, not a squashed centre strip.
-                View band = new View(activity) {
-                    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
-                    private final RectF dest = new RectF();
-
-                    @Override
-                    protected void onDraw(Canvas canvas) {
-                        float scale = getWidth() / (float) wallpaper.getWidth();
-                        dest.set(0, 0, getWidth(), wallpaper.getHeight() * scale);
-                        canvas.drawBitmap(wallpaper, null, dest, paint);
-                    }
-                };
-                card.addView(band, new FrameLayout.LayoutParams(MATCH, MATCH));
-            }
+        // The wallpaper behind Home, scaled down: nothing is drawn again for the preview. While a new
+        // one is still being drawn (showWallpaper) the card shows the theme gradient.
+        Drawable wallpaper = Wallpaper.backgroundIfReady(activity, theme);
+        if (wallpaper != null) {
+            // Show the top of the full 16:9 wallpaper, as Home does, not a squashed centre strip.
+            View band = new View(activity) {
+                @Override
+                protected void onDraw(Canvas canvas) {
+                    wallpaper.setBounds(0, 0, getWidth(), getWidth() * 9 / 16);
+                    wallpaper.draw(canvas);
+                }
+            };
+            card.addView(band, new FrameLayout.LayoutParams(MATCH, MATCH));
         }
 
         // Border as a foreground so the wallpaper cannot hide it.
