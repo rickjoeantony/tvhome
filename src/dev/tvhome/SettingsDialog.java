@@ -23,6 +23,7 @@ import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.Voice;
 import android.text.InputType;
@@ -131,7 +132,7 @@ final class SettingsDialog {
     private static final String[] SARVAM_VOICES = {"", "meenakshi_ta_narration", "thenmozhi_ta_customer",
             "nila_ta_customer", "gokul_ta_narration", "vijay_ta_narration", "aravind_ta_ads",
             "arun_ta_customer", "ilango_ta_customer", "senthil_ta_documentary", "simran_en_conversation",
-            "aditi_en_stories", "shubh_en_narration", "dev_en_conversation"};
+            "aditi_en_stories", "shubh_en_narration", "dev_en_conversational"};
     private static final String[] SARVAM_VOICE_NAMES = {"Auto (by language)",
             "Meenakshi · Tamil narration", "Thenmozhi · Tamil customer", "Nila · Tamil customer",
             "Gokul · Tamil narration", "Vijay · Tamil narration", "Aravind · Tamil ads",
@@ -201,6 +202,10 @@ final class SettingsDialog {
     private String voicesLocale = "";
     private boolean voicesLoading;
     private String voicesError;
+    /** Test voice page: the recording while one runs, its outcome, and the last sample's report. */
+    private VoiceInput voiceTest;
+    private String voiceTestStatus;
+    private String voiceSampleStatus;
 
     private static volatile SettingsDialog openSettings;
     /** Draws pattern and picture wallpapers off the main thread, one at a time. */
@@ -731,6 +736,8 @@ final class SettingsDialog {
                         + " Get a key at console.deepgram.com.", 14, theme.textSecondary));
             }
         }
+        link(rows, "Test voice", "Record 5 seconds and see what the recognizer hears, or hear the reply voice",
+                "", this::showTestVoice);
 
         groupLabel(rows, "Model provider");
         choiceRow(rows, "Provider", PROVIDER_NAMES, indexOf(PROVIDERS, provider), i -> {
@@ -1108,9 +1115,8 @@ final class SettingsDialog {
                 : (ttsVoice.isEmpty() ? "Default" : ttsVoice);
         link(rows, "Voice", "Engine, voice and cloud provider for spoken replies",
                 voiceDetail, this::showReplyVoice);
-        row(rows, null, "Hear a sample", "Speaks one line with this voice, speed and pitch", null, () ->
-                AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
-                        + ". This is how my replies will sound."));
+        row(rows, null, "Hear a sample", "Speaks one line with this voice, speed and pitch", null,
+                this::previewVoice);
 
         groupLabel(rows, "Panel");
         choiceRow(rows, "Position", PANEL_POSITION_NAMES, indexOf(PANEL_POSITIONS, AgentPrefs.panelPosition(activity)),
@@ -1261,7 +1267,9 @@ final class SettingsDialog {
             });
         }
         rows.addView(line("Sarvam Bulbul v4 Flash speaks Tamil, English and code-mixed Tanglish."
-                + " Picking a voice previews it using your Sarvam key.", 14, theme.textSecondary));
+                + " Each reply is read in the language it is written in: the chosen voice reads its own"
+                + " language, Auto picks a voice for the others. Picking a voice previews it using your"
+                + " Sarvam key.", 14, theme.textSecondary));
         focus(rows, null);
     }
 
@@ -1354,9 +1362,181 @@ final class SettingsDialog {
                 + " · " + label;
     }
 
+    /**
+     * Speaks a line in the selected voice's language: replies get a voice by the script they are
+     * written in, so an English line would never play a Tamil voice.
+     */
     private void previewVoice() {
-        AgentLoop.get(activity).speak("Hi, I'm " + AgentPrefs.assistantName(activity)
-                + ". This is how my replies will sound.");
+        String chosen = AgentPrefs.ttsSarvamVoice(activity);
+        String[] parts = chosen.split("_");
+        String language = AgentPrefs.VOICE_SARVAM.equals(AgentPrefs.ttsProvider(activity)) && parts.length >= 3
+                ? parts[1] : Locale.forLanguageTag(AgentPrefs.speechLanguage(activity)).getLanguage();
+        AgentLoop.get(activity).speak(voiceSample(language));
+    }
+
+    private String voiceSample(String language) {
+        switch (language) {
+            case "ta": return "வணக்கம்! நான் உங்க TV assistant. இன்னைக்கு என்ன பார்க்கலாம்?";
+            case "hi": return "नमस्ते! मैं आपका TV assistant हूँ। आज क्या देखना है?";
+            case "te": return "నమస్కారం! నేను మీ TV assistant. ఈ రోజు ఏం చూద్దాం?";
+            case "ml": return "നമസ്കാരം! ഞാൻ നിങ്ങളുടെ TV assistant ആണ്.";
+            case "kn": return "ನಮಸ್ಕಾರ! ನಾನು ನಿಮ್ಮ TV assistant.";
+            default: return "Hi, I'm " + AgentPrefs.assistantName(activity) + ". This is how my replies will sound.";
+        }
+    }
+
+    /**
+     * Records five seconds with the chosen recognizer and shows what it measured and heard, and
+     * plays Tamil and English samples with the reply voice, reporting which voice spoke and how fast.
+     */
+    private void showTestVoice() {
+        LinearLayout rows = page("Test voice", this::showTestVoice, () -> {
+            stopVoiceTest();
+            showAssistant();
+        });
+        groupLabel(rows, "Voice input");
+        String recognizer = AgentPrefs.recognizer(activity);
+        row(rows, null, voiceTest != null ? "Recording… press OK to stop" : "Record 5 seconds",
+                "With " + AgentPrefs.recognizerName(recognizer) + ". Press OK, then talk as you would to the assistant",
+                null, this::recordVoiceTest);
+        if (voiceTestStatus != null) {
+            rows.addView(line(voiceTestStatus, 15, theme.text));
+        }
+        groupLabel(rows, "Reply voice");
+        row(rows, null, "Hear Tamil sample", "A Tamil line with the reply voice, speed and pitch", null,
+                () -> hearVoiceSample("ta"));
+        row(rows, null, "Hear English sample", "An English line with the reply voice", null,
+                () -> hearVoiceSample("en"));
+        if (voiceSampleStatus != null) {
+            rows.addView(line(voiceSampleStatus, 15, theme.text));
+        }
+        rows.addView(line("Timings also go to the log: adb logcat -s TVHome.voice", 13, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void recordVoiceTest() {
+        if (voiceTest != null) {
+            voiceTest.stop();
+            return;
+        }
+        if (!granted(Manifest.permission.RECORD_AUDIO)) {
+            voiceTestStatus = "TV Home can't use the microphone yet. Allow it under Assistant > Permissions";
+            redraw.run();
+            return;
+        }
+        VoiceInput[] test = new VoiceInput[1];
+        float[] peak = {0f};
+        test[0] = new VoiceInput(activity, new VoiceInput.Listener() {
+            @Override
+            public void onPreparing() {
+                progress("Opening the microphone…");
+            }
+
+            @Override
+            public void onListening() {
+                progress("Recording for 5 seconds: speak now");
+            }
+
+            @Override
+            public void onHearing() {
+                progress("Hearing you…");
+            }
+
+            @Override
+            public void onLevel(float level) {
+                peak[0] = Math.max(peak[0], level);
+            }
+
+            @Override
+            public void onPartial(String text) {
+            }
+
+            @Override
+            public void onEndOfSpeech() {
+                progress("Recognising…");
+            }
+
+            @Override
+            public void onFinal(String text) {
+                finished("Heard: “" + text + "”");
+            }
+
+            @Override
+            public void onError(int error) {
+                String noise = test[0].stats().noise;
+                finished(error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                        ? noise.isEmpty() ? "Heard no words" : "Dropped “" + noise + "” as noise"
+                        : "Recognizer error " + error);
+            }
+
+            @Override
+            public void onErrorText(String message) {
+                finished(message);
+            }
+
+            private void progress(String text) {
+                if (voiceTest == test[0]) {
+                    voiceTestStatus = text;
+                    redrawIf("Test voice");
+                }
+            }
+
+            private void finished(String outcome) {
+                if (voiceTest != test[0]) {
+                    return;
+                }
+                voiceTest = null;
+                voiceTestStatus = outcome + "\n" + voiceTestReport(test[0].stats(), peak[0]);
+                redrawIf("Test voice");
+            }
+        });
+        String problem = test[0].problem();
+        if (problem != null) {
+            voiceTestStatus = problem;
+            redraw.run();
+            return;
+        }
+        voiceTest = test[0];
+        voiceTestStatus = "Opening the microphone…";
+        redraw.run();
+        voiceTest.startTest(AgentPrefs.speechLanguage(activity), 5000);
+    }
+
+    private static String voiceTestReport(VoiceInput.Stats stats, float peak) {
+        StringBuilder out = new StringBuilder("Recognizer: ").append(stats.recognizer);
+        out.append("\nMicrophone open after ").append(stats.micMs < 0 ? "never" : stats.micMs + " ms");
+        if (stats.speechMs >= 0) {
+            out.append(", speech at ").append(String.format(Locale.ROOT, "%.1f s", stats.speechMs / 1000f));
+        }
+        if (stats.floor >= 0) {
+            out.append(String.format(Locale.ROOT, "\nRoom level %.2f, speech threshold %.2f, loudest %.2f"
+                    + " (0 silent, 1 very loud)", stats.floor, stats.threshold, peak));
+        }
+        if (stats.resultMs >= 0) {
+            out.append("\nText ").append(stats.resultMs).append(" ms after recording ended");
+        }
+        if (!stats.language.isEmpty()) {
+            out.append(", language ").append(stats.language);
+        }
+        return out.toString();
+    }
+
+    private void stopVoiceTest() {
+        if (voiceTest != null) {
+            voiceTest.cancel();
+            voiceTest = null;
+            voiceTestStatus = null;
+        }
+    }
+
+    private void hearVoiceSample(String language) {
+        voiceSampleStatus = "Speaking…";
+        redraw.run();
+        AgentLoop loop = AgentLoop.get(activity);
+        loop.speak(voiceSample(language), null, () -> {
+            voiceSampleStatus = loop.voiceReport();
+            redrawIf("Test voice");
+        });
     }
 
     private void shutdownVoices() {
