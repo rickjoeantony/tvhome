@@ -70,6 +70,11 @@ final class AgentPrefs {
     static void setModel(Context c, String provider, String model);
     static boolean freeOnly(Context c);             // OpenRouter model list filter, default true
     static void setFreeOnly(Context c, boolean on);
+    static int primaryKey(Context c);               // 0 = default voice assistant key
+    static int secondaryKey(Context c);             // 0 = none
+    static boolean isAssistantKey(Context c, int keyCode);
+    static void setPrimaryKey(Context c, int keyCode);
+    static void setSecondaryKey(Context c, int keyCode);
     static boolean anthropicBearer(Context c);      // send Authorization: Bearer instead of x-api-key
     static void setAnthropicBearer(Context c, boolean on);
     static boolean speakReplies(Context c);         // TextToSpeech, default true

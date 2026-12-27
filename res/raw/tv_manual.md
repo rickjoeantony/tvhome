@@ -593,11 +593,10 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.1, versionCode 3 (last updated 2026-12-27 01:02) [V `dumpsys
-  package dev.tvhome`]. Source and `build/tvhome.apk` are 2.2 / code 4 with Kilo Code, OpenCode and
-  the extra voice-key fallback; installed on the emulator only until the TV copy is updated. Runtime
-  grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES; appops
-  WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
+- Installed on the TV: versionName 2.3, versionCode 5 (Kilo Code, OpenCode, extra voice-key
+  fallback and Assistant key bindings; 2.2 was code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
+  appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
   `.HomeActivity` (HOME), `.AssistantActivity` (ASSIST, VOICE_COMMAND; extra `voice` true opens
   listening), `.HomeKeyService` and `.AgentService` (accessibility), `.AssistService`
@@ -741,6 +740,18 @@ tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
   when `isFree` is true or its id ends `:free`; free models have `mayTrainOnYourPrompts: true` and
   share a per-IP quota. Requests send `Authorization: Bearer` only when a key is set, plus
   `HTTP-Referer`/`X-Title`.
+- Assistant key bindings [V live 2026-12-27, emulator]: Settings > Assistant > Assistant keys has
+  Primary key (default "Voice assistant", meaning the built-in remotes' voice key) and Secondary key
+  (default "None"). OK on either row opens a press-a-key page; the next non-reserved remote key is
+  saved at once and returns to Assistant. BACK cancels. D-pad, OK, BACK, Home, volume, power,
+  Settings and Options are reserved and show a hint instead of binding. A bound primary replaces the
+  default voice aliases in AgentService (the ASSISTANT role still handles the BT voice key); a
+  secondary key is added on top. The pages show "Reset primary key" / "Remove secondary key" when
+  set. Stored as ints `assist_primary_key` and `assist_secondary_key` in SharedPreferences
+  `assistant`; 0 means default/None. `AgentPrefs.isAssistantKey(c, keyCode)` is the single check
+  used by AgentService and AssistantActivity. While the capture page is open,
+  `SettingsDialog.capturingKey()` makes AgentService pass keys through to the dialog. adb can set
+  them with `--ei primary_key CODE --ei secondary_key CODE` on AssistantConfigReceiver.
 - OpenCode [V live 2026-12-27, emulator]: free models need no key; the free-tier gate needs the
   OpenCode CLI client identity, not just an endpoint: `User-Agent: opencode/latest/2.2.5/cli`,
   `x-opencode-session`/`-session-id` headers shaped `ses_` + 12 lowercase hex + 14 base62 (hex is
@@ -830,6 +841,7 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 From `SettingsDialog.java` [U at runtime]:
 
 - Personalise (link to the page below).
+- Assistant keys: Primary key (default Voice assistant), Secondary key (default None), as above.
 - Model provider: Provider (Claude compatible, OpenAI compatible, OpenRouter, Kilo Code, OpenCode),
   Base URL, API key (masked; "Not needed" for Kilo Code and OpenCode's free models; the field starts
   empty so get_screen never reads the key; `adb shell input text KEY` types into it), Model (fetched

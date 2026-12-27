@@ -2,6 +2,7 @@ package dev.tvhome;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.view.KeyEvent;
 
 /**
  * The assistant's settings, kept in SharedPreferences "assistant" rather than Prefs: they hold
@@ -85,6 +86,40 @@ final class AgentPrefs {
 
     static void setFreeOnly(Context c, boolean on) {
         putBoolean(c, "free_only", on);
+    }
+
+    /** Primary assistant key; 0 keeps the built-in voice assistant key. */
+    static int primaryKey(Context c) {
+        return prefs(c).getInt("assist_primary_key", 0);
+    }
+
+    static void setPrimaryKey(Context c, int keyCode) {
+        prefs(c).edit().putInt("assist_primary_key", keyCode).apply();
+    }
+
+    /** Extra assistant key; 0 means none. */
+    static int secondaryKey(Context c) {
+        return prefs(c).getInt("assist_secondary_key", 0);
+    }
+
+    static void setSecondaryKey(Context c, int keyCode) {
+        prefs(c).edit().putInt("assist_secondary_key", keyCode).apply();
+    }
+
+    /** The voice assistant keys built into the remotes: BT ASSIST and the IR aliases. */
+    static boolean isVoiceKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_SEARCH || keyCode == KeyEvent.KEYCODE_ASSIST
+                || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST || keyCode == KeyEvent.KEYCODE_BUTTON_14;
+    }
+
+    /** True when this hardware key opens the assistant under the current key bindings. */
+    static boolean isAssistantKey(Context c, int keyCode) {
+        int primary = primaryKey(c);
+        if (primary != 0 ? keyCode == primary : isVoiceKey(keyCode)) {
+            return true;
+        }
+        int secondary = secondaryKey(c);
+        return secondary != 0 && keyCode == secondary;
     }
 
     /** Claude-compatible proxies that want Authorization: Bearer instead of x-api-key. */

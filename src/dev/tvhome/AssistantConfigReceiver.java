@@ -41,6 +41,12 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         if (intent.hasExtra("free_only")) {
             AgentPrefs.setFreeOnly(context, intent.getBooleanExtra("free_only", true));
         }
+        if (intent.hasExtra("primary_key")) {
+            AgentPrefs.setPrimaryKey(context, intent.getIntExtra("primary_key", 0));
+        }
+        if (intent.hasExtra("secondary_key")) {
+            AgentPrefs.setSecondaryKey(context, intent.getIntExtra("secondary_key", 0));
+        }
         String request = intent.getStringExtra("request");
         if (request != null) {
             // Runs like a spoken request: progress and the reply on the overlay card.

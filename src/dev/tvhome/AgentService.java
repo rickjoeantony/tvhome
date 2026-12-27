@@ -107,9 +107,11 @@ public class AgentService extends AccessibilityService {
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
+        if (SettingsDialog.capturingKey()) {
+            return false; // the key binding page in Settings reads this key
+        }
         int code = event.getKeyCode();
-        boolean voiceKey = code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_BUTTON_14
-                || code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_ASSIST;
+        boolean voiceKey = AgentPrefs.isAssistantKey(this, code);
         // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app.
         if (!voiceKey || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
             return false;

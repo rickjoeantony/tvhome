@@ -267,9 +267,8 @@ public class AssistantActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        // The remote's voice key, when AgentService isn't there to catch it.
-        if (keyCode == KeyEvent.KEYCODE_SEARCH || keyCode == KeyEvent.KEYCODE_BUTTON_14
-                || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST || keyCode == KeyEvent.KEYCODE_ASSIST) {
+        // The assistant key, when AgentService isn't there to catch it.
+        if (AgentPrefs.isAssistantKey(this, keyCode)) {
             if (event.getRepeatCount() == 0) {
                 startListening();
             }

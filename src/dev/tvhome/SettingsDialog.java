@@ -157,8 +157,20 @@ final class SettingsDialog {
     private Boolean adbOk;
     private String adbDetail;
     private boolean adbBusy;
+    /** 1 while the primary key page waits for a key, 2 for the secondary key, 0 normally. */
+    private volatile int captureTarget;
+    /** The key whose UP is swallowed after capture or cancel so it can't act on the next page. */
+    private int captureSwallowKey;
+    /** Shown under the key capture heading when a reserved key is pressed. */
+    private String captureMessage;
 
-    private static SettingsDialog openSettings;
+    private static volatile SettingsDialog openSettings;
+
+    /** True while the key binding page in Settings is waiting for a remote key. */
+    static boolean capturingKey() {
+        SettingsDialog panel = openSettings;
+        return panel != null && panel.captureTarget != 0;
+    }
 
     static void show(Activity activity, Runnable onChanged) {
         if (activity.isFinishing() || activity.isDestroyed()) {
@@ -193,6 +205,21 @@ final class SettingsDialog {
         window.setBackgroundDrawable(Wallpaper.background(activity, theme));
         window.setWindowAnimations(0); // the page fades in itself, unless motion is reduced
         dialog.setOnKeyListener((d, keyCode, event) -> {
+            if (captureTarget != 0) {
+                captureKey(keyCode, event);
+                return true;
+            }
+            if (captureSwallowKey != 0) {
+                if (keyCode == captureSwallowKey) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) {
+                        captureSwallowKey = 0;
+                    }
+                    return true;
+                }
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    captureSwallowKey = 0;
+                }
+            }
             if (keyCode != KeyEvent.KEYCODE_BACK || back == null) {
                 return false;
             }
@@ -591,6 +618,12 @@ final class SettingsDialog {
         link(rows, "Personalise", "Name, language, voice, panel and status card", AgentPrefs.assistantName(activity),
                 this::showPersonalise);
 
+        groupLabel(rows, "Assistant keys");
+        link(rows, "Primary key", "Opens the assistant; default is the remote's voice key",
+                keyName(AgentPrefs.primaryKey(activity), true), () -> showKeyCapture(true));
+        link(rows, "Secondary key", "Another remote key that opens the assistant",
+                keyName(AgentPrefs.secondaryKey(activity), false), () -> showKeyCapture(false));
+
         groupLabel(rows, "Model provider");
         choiceRow(rows, "Provider", PROVIDER_NAMES, indexOf(PROVIDERS, provider), i -> {
             AgentPrefs.setProvider(activity, PROVIDERS[i]);
@@ -663,6 +696,138 @@ final class SettingsDialog {
             showPermissions();
         });
         focus(rows, null);
+    }
+
+    /** Waits for one remote key press and saves it as the primary or secondary assistant key. */
+    private void showKeyCapture(boolean primary) {
+        captureTarget = primary ? 1 : 2;
+        LinearLayout rows = page(primary ? "Primary key" : "Secondary key",
+                () -> showKeyCapture(primary), this::showAssistant);
+        groupLabel(rows, "Press a key");
+        String instruction = captureMessage != null ? captureMessage
+                : "Press the remote key you want for the " + (primary ? "primary" : "secondary")
+                + " assistant button. BACK cancels.";
+        TextView hint = line(instruction, 16, theme.text);
+        hint.setPadding(px(8), px(6), px(8), px(12));
+        rows.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
+        int current = primary ? AgentPrefs.primaryKey(activity) : AgentPrefs.secondaryKey(activity);
+        link(rows, primary ? "Primary key" : "Secondary key",
+                primary ? "Default is the remote's voice assistant key" : "Another key that opens the assistant",
+                keyName(current, primary), () -> {
+                });
+        if (primary && current != 0) {
+            link(rows, "Reset primary key", "Use the voice assistant key again", "Default", () -> {
+                captureTarget = 0;
+                captureMessage = null;
+                AgentPrefs.setPrimaryKey(activity, 0);
+                showAssistant();
+            });
+        } else if (!primary && current != 0) {
+            link(rows, "Remove secondary key", "No secondary key", "None", () -> {
+                captureTarget = 0;
+                captureMessage = null;
+                AgentPrefs.setSecondaryKey(activity, 0);
+                showAssistant();
+            });
+        }
+        rows.addView(line("Reserved buttons stay as they are: D-pad, OK, BACK, Home, volume, power,"
+                + " Settings and Options.", 13, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    /** Handles a key press on the capture page; BACK cancels, reserved keys stay unbound. */
+    private void captureKey(int keyCode, KeyEvent event) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() > 0) {
+            return;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            captureSwallowKey = keyCode;
+            captureTarget = 0;
+            captureMessage = null;
+            showAssistant();
+            return;
+        }
+        if (reservedKey(keyCode)) {
+            captureMessage = "That button stays reserved. Press another key, or BACK to cancel.";
+            showKeyCapture(captureTarget == 1);
+            return;
+        }
+        int target = captureTarget;
+        captureTarget = 0;
+        captureSwallowKey = keyCode;
+        captureMessage = null;
+        if (target == 1) {
+            AgentPrefs.setPrimaryKey(activity, keyCode);
+        } else {
+            AgentPrefs.setSecondaryKey(activity, keyCode);
+        }
+        showAssistant();
+    }
+
+    private static boolean reservedKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_UNKNOWN:
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_HOME:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_POWER:
+            case KeyEvent.KEYCODE_SLEEP:
+            case KeyEvent.KEYCODE_WAKEUP:
+            case KeyEvent.KEYCODE_SETTINGS:
+            case KeyEvent.KEYCODE_MENU:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Friendly name for a bound key code; 0 is the default voice key (primary) or None (secondary). */
+    private static String keyName(int keyCode, boolean primary) {
+        if (keyCode == 0) {
+            return primary ? "Voice assistant" : "None";
+        }
+        String name = KeyEvent.keyCodeToString(keyCode);
+        if (name.startsWith("KEYCODE_")) {
+            name = name.substring("KEYCODE_".length());
+        }
+        switch (name) {
+            case "PROG_RED": return "Red";
+            case "PROG_GREEN": return "Green";
+            case "PROG_YELLOW": return "Yellow";
+            case "PROG_BLUE": return "Blue";
+            case "CHANNEL_UP": return "Channel up";
+            case "CHANNEL_DOWN": return "Channel down";
+            case "MEDIA_PLAY_PAUSE": return "Play/Pause";
+            case "MEDIA_FAST_FORWARD": return "Fast forward";
+            case "MEDIA_REWIND": return "Rewind";
+            case "GUIDE": return "Guide";
+            case "INFO": return "Info";
+            case "CAPTIONS": return "Captions";
+            default:
+                break;
+        }
+        StringBuilder out = new StringBuilder();
+        for (String word : name.split("_")) {
+            if (word.isEmpty()) {
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append(' ');
+            }
+            boolean shortCode = word.length() <= 2 && !Character.isLetter(word.charAt(0));
+            boolean fKey = word.length() == 2 && word.charAt(0) == 'F' && Character.isDigit(word.charAt(1));
+            out.append(shortCode || fKey ? word
+                    : Character.toUpperCase(word.charAt(0)) + word.substring(1).toLowerCase(Locale.ROOT));
+        }
+        return out.toString();
     }
 
     /** The assistant's name, voice and look; each change is saved and the page redrawn. */
@@ -1301,6 +1466,8 @@ final class SettingsDialog {
             case "Reset settings": return "Put theme, layout and motion back to defaults";
             case "About": return "Version, accessibility and tips";
             case "Assistant": return "The AI that the voice button talks to";
+            case "Primary key": return "Press a key to open the assistant";
+            case "Secondary key": return "Press an extra key to open the assistant";
             case "Base URL": return "Where the assistant sends its requests";
             case "API key": return "Your provider's key, kept on this TV only";
             case "Model": return "The model the assistant thinks with";
