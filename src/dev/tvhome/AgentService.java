@@ -274,6 +274,10 @@ public class AgentService extends AccessibilityService {
      * text, a description, an app view id or an action are listed. Ids work for click, focus, setText
      * and scroll until the next dump, and only while their node still shows the same thing.
      */
+    String dumpUi(int maxNodes) {
+        return dumpUi(maxNodes, false);
+    }
+
     synchronized String dumpUi(int maxNodes, boolean bounds) {
         AccessibilityNodeInfo root = activeRoot();
         if (root == null) {

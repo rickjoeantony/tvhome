@@ -69,9 +69,12 @@ final class ShellPolicy {
     /** Flags that make logcat clear, resize or write instead of read. */
     private static final Pattern LOGCAT_WRITES = Pattern.compile("\\s-[a-zA-Z]*[cGPf]\\b|--(?:clear|prune|file"
             + "|buffer-size|rotate)");
-    /** am start intents that lead to uninstalling, resetting or wiping. */
-    private static final Pattern DESTRUCTIVE = Pattern.compile("delete|uninstall|master_clear|factory|reset|wipe"
-            + "|clear", Pattern.CASE_INSENSITIVE);
+    /** am start intents that lead to uninstalling, resetting or wiping, or open the assistant itself. */
+    private static final Pattern NOT_NAVIGATION = Pattern.compile("delete|uninstall|master_clear|factory|reset"
+            + "|wipe|clear|assist|voice_command", Pattern.CASE_INSENSITIVE);
+    /** dumpsys arguments that make a service change state (battery, doze, ...) instead of reporting it. */
+    private static final Pattern DUMPSYS_CHANGES = Pattern.compile("\\s(?:set|reset|unplug|force-\\S*|unforce"
+            + "|disable|enable|step|light-step|kill\\S*|clear|put|delete|add|remove|\\S*whitelist)(?=\\s|$)");
     /** Keys that open the system assistant, which is TV Home's own listening panel. */
     private static final Pattern ASSIST_KEY = Pattern.compile("(?:^|\\s)(?:84|219|231|201|(?:KEYCODE_)?(?:SEARCH"
             + "|ASSIST|VOICE_ASSIST|BUTTON_14))(?=\\s|$)", Pattern.CASE_INSENSITIVE);
@@ -122,7 +125,10 @@ final class ShellPolicy {
                     return !LOGCAT_WRITES.matcher(part).find();
                 }
                 if (part.startsWith("am")) {
-                    return !DESTRUCTIVE.matcher(part).find();
+                    return !NOT_NAVIGATION.matcher(part).find();
+                }
+                if (part.startsWith("dumpsys")) {
+                    return !DUMPSYS_CHANGES.matcher(part).find();
                 }
                 if (part.startsWith("input")) {
                     return !ASSIST_KEY.matcher(part).find();
