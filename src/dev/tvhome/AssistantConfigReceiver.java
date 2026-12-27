@@ -58,6 +58,10 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
             AgentPrefs.setSpeechApiKey(context, AgentPrefs.recognizer(context),
                     intent.getStringExtra("speech_key"));
         }
+        if (intent.hasExtra("bubble")) {
+            AgentPrefs.setAssistantBubble(context, intent.getBooleanExtra("bubble", false));
+            AgentService.refreshBubble();
+        }
         String request = intent.getStringExtra("request");
         if (request != null) {
             // Runs like a spoken request: progress and the reply on the overlay card.

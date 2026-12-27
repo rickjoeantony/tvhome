@@ -81,6 +81,8 @@ final class AgentPrefs {
     static void setRecognizer(Context c, String recognizer);
     static String speechApiKey(Context c, String recognizer);
     static void setSpeechApiKey(Context c, String recognizer, String key);
+    static boolean assistantBubble(Context c);       // default false
+    static void setAssistantBubble(Context c, boolean on);
     static boolean anthropicBearer(Context c);      // send Authorization: Bearer instead of x-api-key
     static void setAnthropicBearer(Context c, boolean on);
     static boolean speakReplies(Context c);         // TextToSpeech, default true

@@ -57,6 +57,7 @@ public class AgentService extends AccessibilityService {
     /** The last dump's nodes: a node id is an index here, valid until the next dump. */
     private List<AccessibilityNodeInfo> nodes = new ArrayList<>();
     private AgentOverlay overlay;
+    private AssistantBubble bubble;
 
     /** Null when the service is not enabled. */
     static AgentService instance() {
@@ -67,13 +68,18 @@ public class AgentService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         overlay = new AgentOverlay(this);
+        bubble = new AssistantBubble(this);
         instance = this;
+        refreshBubble();
     }
 
     @Override
     public void onDestroy() {
         if (instance == this) {
             instance = null;
+        }
+        if (bubble != null) {
+            bubble.release();
         }
         if (overlay != null) {
             overlay.release();
@@ -83,6 +89,26 @@ public class AgentService extends AccessibilityService {
 
     AgentOverlay overlay() {
         return overlay;
+    }
+
+    /** Re-checks whether the idle bubble belongs on screen (toggled in Settings or UI changed). */
+    static void refreshBubble() {
+        AgentService service = instance;
+        if (service != null && service.bubble != null) {
+            service.bubble.refresh();
+        }
+    }
+
+    /** Opens the assistant panel, listening; used by the key filter and the bubble. */
+    void openAssistant() {
+        try {
+            startActivity(new Intent()
+                    .setComponent(new ComponentName(getPackageName(), ASSISTANT))
+                    .putExtra("voice", true)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException e) {
+            // an old build without the assistant
+        }
     }
 
     @Override
@@ -126,14 +152,7 @@ public class AgentService extends AccessibilityService {
             return false;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            try {
-                startActivity(new Intent()
-                        .setComponent(new ComponentName(getPackageName(), ASSISTANT))
-                        .putExtra("voice", true)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            } catch (ActivityNotFoundException e) {
-                // an old build without the assistant: the key is still swallowed with its up
-            }
+            openAssistant();
         }
         return true;
     }

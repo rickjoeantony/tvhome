@@ -151,6 +151,15 @@ final class AgentPrefs {
         prefs(c).edit().putString("speech_" + recognizer + "_key", key == null ? "" : key.trim()).apply();
     }
 
+    /** Always-on circular assistant bubble in the Status card corner while idle. */
+    static boolean assistantBubble(Context c) {
+        return prefs(c).getBoolean("assistant_bubble", false);
+    }
+
+    static void setAssistantBubble(Context c, boolean on) {
+        putBoolean(c, "assistant_bubble", on);
+    }
+
     /** Claude-compatible proxies that want Authorization: Bearer instead of x-api-key. */
     static boolean anthropicBearer(Context c) {
         return prefs(c).getBoolean("anthropic_bearer", false);

@@ -237,6 +237,7 @@ final class SettingsDialog {
             if (changed && !activity.isDestroyed()) {
                 onChanged.run();
             }
+            AgentService.refreshBubble();
         });
         // Back from Accessibility settings, the microphone prompt or the TV's debugging prompt.
         window.getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
@@ -978,8 +979,15 @@ final class SettingsDialog {
         groupLabel(rows, "Status card");
         choiceRow(rows, "Corner", CORNER_NAMES, indexOf(CORNERS, AgentPrefs.overlayCorner(activity)), i -> {
             AgentPrefs.setOverlayCorner(activity, CORNERS[i]);
+            AgentService.refreshBubble();
             redraw.run();
         });
+        quietToggle(rows, "Always-on bubble",
+                "Idle circle in the Status card corner; tap it or use the assistant key to open the panel",
+                AgentPrefs.assistantBubble(activity), on -> {
+                    AgentPrefs.setAssistantBubble(activity, on);
+                    AgentService.refreshBubble();
+                });
         choiceRow(rows, "Keep replies on screen", HOLD_NAMES,
                 nearest(HOLD_SECONDS, AgentPrefs.replyHoldSeconds(activity)), i -> {
                     AgentPrefs.setReplyHoldSeconds(activity, HOLD_SECONDS[i]);
@@ -1638,6 +1646,7 @@ final class SettingsDialog {
         changed = true;
         theme = Theme.current(activity);
         showWallpaper();
+        AgentService.refreshBubble(); // theme, accent or corner may have changed
         redraw.run();
     }
 

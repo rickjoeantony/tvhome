@@ -105,6 +105,11 @@ final class AgentOverlay {
         main.post(fadeOut);
     }
 
+    /** True while the status card is on screen; the always-on bubble stays out of its way. */
+    boolean showing() {
+        return attached;
+    }
+
     /** Removes the card at once; for the service's onDestroy, on the main thread. */
     void release() {
         main.removeCallbacks(fadeOut);
@@ -215,6 +220,7 @@ final class AgentOverlay {
         card.setAlpha(motion ? 0f : 1f);
         windows.addView(card, params);
         attached = true;
+        AgentService.refreshBubble();
         if (motion) {
             card.animate().alpha(1f).setDuration(FADE_MS).start();
         }
@@ -267,6 +273,7 @@ final class AgentOverlay {
             } catch (IllegalArgumentException e) {
                 // the system already removed it with the service's windows
             }
+            AgentService.refreshBubble();
         }
     }
 

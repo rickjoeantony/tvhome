@@ -593,10 +593,10 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.8, versionCode 10 (Kilo Code, OpenCode, extra voice-key
-  fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation and
-  selectable speech recognizer; 2.7 was code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5,
-  2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+- Installed on the TV: versionName 2.9, versionCode 11 (Kilo Code, OpenCode, extra voice-key
+  fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
+  selectable speech recognizer and always-on bubble; 2.8 was code 10, 2.7 code 9, 2.6 code 8, 2.5
+  code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -898,8 +898,20 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
 - Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Hear a sample.
 - Panel: Position (bottom, top, side), Style (follow TV Home, solid, translucent), Text size
   (1, 1.15, 1.3), Accent colour, Show earlier turns, Preview the panel.
-- Status card: Corner (four corners, default bottom right), Keep replies on screen (4, 8, 15,
-  30 s; default 8), Show step details.
+- Status card: Corner (four corners, default bottom right), Always-on bubble (default off: shows a
+  64 dp circular mic orb in the Status card corner while the assistant is idle; a pointer/touch tap
+  opens the assistant panel listening, the voice/assistant key opens it too; hidden while the panel
+  or status card is showing and back when they close; needs AgentService), Keep replies on screen
+  (4, 8, 15, 30 s; default 8), Show step details.
+- Always-on bubble implementation (2.9): pref `assistant_bubble` in SharedPreferences `assistant`;
+  `AssistantBubble` is a non-focusable TYPE_ACCESSIBILITY_OVERLAY with
+  FLAG_NOT_FOCUSABLE|FLAG_NOT_TOUCH_MODAL so D-pad stays with the app below while mouse/pointer taps
+  hit the circle. `AgentService.refreshBubble()` is called from the service connect, Settings
+  toggle/saved/dismiss, AssistantActivity onResume/onStop/onDestroy and AgentOverlay present/remove;
+  visibility is `assistantBubble && !AssistantActivity.panelShowing() && !overlay.showing()`.
+  AssistantConfigReceiver extra `--ez bubble true|false` sets it for adb. Verified on the emulator:
+  window frame [1736,898,1864,1026] at 1920x1080/320dpi, tap opened AssistantActivity and removed
+  the bubble, BACK returned it; a status-card reply hid it and it returned after the hold.
 
 ### 8.14 Instant commands
 

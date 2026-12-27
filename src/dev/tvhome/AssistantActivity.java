@@ -77,6 +77,12 @@ public class AssistantActivity extends Activity {
     /** The open panel, so a run's progress can be drawn into it; null when it's closed. */
     private static AssistantActivity current;
 
+    /** True while the assistant panel is on screen; the idle bubble hides behind it. */
+    static boolean panelShowing() {
+        AssistantActivity panel = current;
+        return panel != null && panel.visible && !panel.isFinishing();
+    }
+
     private final Runnable onConfirmChanged = this::confirmChanged;
     private final Runnable fit = this::fit;
     private Theme theme;
@@ -217,6 +223,7 @@ public class AssistantActivity extends Activity {
         if (overlay != null) {
             overlay.hide(); // it would sit on top of this panel
         }
+        AgentService.refreshBubble(); // hidden while the panel is up
     }
 
     @Override
@@ -229,6 +236,7 @@ public class AssistantActivity extends Activity {
             }
             idle(READY_HINT);
         }
+        AgentService.refreshBubble(); // back to the idle circle when closed
         super.onStop();
     }
 
@@ -245,6 +253,7 @@ public class AssistantActivity extends Activity {
         if (current == this) {
             current = null;
         }
+        AgentService.refreshBubble();
         super.onDestroy();
     }
 
