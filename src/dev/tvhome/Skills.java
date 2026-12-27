@@ -39,7 +39,7 @@ final class Skills {
     private static final String[] BUILT_IN_NAMES = {"live_tv", "apps_and_search", "youtube_and_music",
             "playback_and_volume", "settings_pages", "screen_navigation", "device_tasks",
             "troubleshooting", "tamil_requests", "live_facts", "power_and_sleep", "files_and_casting",
-            "tv_home"};
+            "tv_home", "iptv"};
 
     /** One skill; immutable, so lists can be handed to any thread. */
     static final class Skill {

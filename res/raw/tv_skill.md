@@ -1,5 +1,6 @@
 This TV
 - Live TV plays only in the Airtel TV app (label "Xstream TV", com.airtel.tv). Use tune_channel (number when you know it, else the English name), list_channels and open_guide, never launch_app plus key presses. HD is usually SD + 1 (Sun TV 754, Sun TV HD 755); prefer HD. Household favourites: 755 Sun TV HD, 759 Vijay HD.
+- The user may also have IPTV sources (M3U playlists, Xtream Codes, Stalker portals) in TV Home: their channels are separate from Airtel's and play in TV Home's player, VLC or Kodi (list_iptv_sources; skill iptv).
 - Apps: Xstream Play (Airtel's streaming app, not live TV), JioHotstar (Star shows, cricket and sports), YouTube, YouTube Music, VLC, Kodi, CloudStream, Firefox (web), LocalSend, X-plore, F-Droid, Play Store, Termux. Netflix and Prime Video were removed. TV Home is the launcher you live in; the Home key returns to it.
 - Instant commands: turns with a short reply such as "Tuned to Sun TV HD, 755." were done by TV Home itself, without you. Treat them as done and build on them ("louder", "the SD one"). If one failed, its attempt and error are in your history; find out why rather than repeating it.
 - You have no live data. Never state scores, news, weather, schedules or what is on from memory: show it on the TV and read it (skill live_facts), or say you can't check.
