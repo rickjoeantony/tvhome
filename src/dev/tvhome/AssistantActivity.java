@@ -59,6 +59,8 @@ public class AssistantActivity extends Activity {
     static final String EXTRA_LIVE = "live_followup";
     /** How long an automatic live follow-up waits for speech before closing the session. */
     private static final long LIVE_IDLE_MS = 25000;
+    /** A live handoff whose reply never starts to sound waits this long before listening anyway. */
+    private static final long LIVE_START_WAIT_MS = 15000;
     static final int VOICE_IDLE = 0, VOICE_PREPARING = 1, VOICE_LISTENING = 2, VOICE_HEARING = 3;
     /** Orb looks beyond the voice states. */
     private static final int ORB_WORKING = 4, ORB_ERROR = 5;
@@ -131,6 +133,10 @@ public class AssistantActivity extends Activity {
     /** This panel is the automatic next listening turn of Live conversation mode. */
     private boolean liveFollowUp;
     private boolean listenAfterPermission;
+    /** The request being submitted was spoken, not typed: only spoken ones continue Live conversation. */
+    private boolean spoken;
+    /** This panel closed to let a run work: the live handoff that run arms is not this panel's to cancel. */
+    private boolean submitted;
     private int voice = VOICE_IDLE;
     /** The transcript shows the user's words, not "Speak now" or a prompt. */
     private boolean heard;
@@ -141,6 +147,7 @@ public class AssistantActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        VoiceInput.restoreMuteIfNeeded(this);
         current = this;
         dp = getResources().getDisplayMetrics().density;
         theme = AgentPrefs.theme(this);
@@ -169,7 +176,7 @@ public class AssistantActivity extends Activity {
             showConfirm();
         } else if (wantsVoice(intent)) {
             takeFocus(speakButton);
-            if (AgentPrefs.listenOnOpen(this)) {
+            if (liveFollowUp || AgentPrefs.listenOnOpen(this)) {
                 startListening();
             }
         } else {
@@ -200,7 +207,7 @@ public class AssistantActivity extends Activity {
         if (intent.getBooleanExtra(EXTRA_CONFIRM, false)) {
             showConfirm();
         } else if (wantsVoice(intent)) {
-            startListening();
+            voiceKey();
         }
     }
 
@@ -245,7 +252,9 @@ public class AssistantActivity extends Activity {
             }
             idle(READY_HINT);
         }
-        Relay.cancelHandoff();
+        if (!submitted) {
+            Relay.cancelHandoff();
+        }
         AgentService.refreshBubble(); // back to the idle circle when closed
         super.onStop();
     }
@@ -263,7 +272,9 @@ public class AssistantActivity extends Activity {
         if (current == this) {
             current = null;
         }
-        Relay.cancelHandoff();
+        if (!submitted) {
+            Relay.cancelHandoff();
+        }
         AgentService.refreshBubble();
         super.onDestroy();
     }
@@ -292,7 +303,7 @@ public class AssistantActivity extends Activity {
         // The assistant key, when AgentService isn't there to catch it.
         if (AgentPrefs.isAssistantKey(this, keyCode)) {
             if (event.getRepeatCount() == 0) {
-                startListening();
+                voiceKey();
             }
             return true;
         }
@@ -316,6 +327,18 @@ public class AssistantActivity extends Activity {
     }
 
     // --- Listening -------------------------------------------------------------------------------
+
+    /**
+     * The voice key or Speak: starts listening, or while listening ends the turn and sends what was
+     * said, as Google's assistant does. Ignored while the microphone is still opening.
+     */
+    private void voiceKey() {
+        if (!listening) {
+            startListening();
+        } else if (voice != VOICE_PREPARING) {
+            voiceInput.stop();
+        }
+    }
 
     private void startListening() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -410,6 +433,7 @@ public class AssistantActivity extends Activity {
             }
             listening = false;
             setTranscript(text, theme.text, 26);
+            spoken = true;
             submit(text);
         }
 
@@ -455,7 +479,16 @@ public class AssistantActivity extends Activity {
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
                 return "TV Home can't use the microphone. Type your request below";
             case SpeechRecognizer.ERROR_AUDIO:
-                return "The microphone isn't working. Type your request below";
+                return "The remote's microphone didn't respond. Press the voice button again, or type below";
+            case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED:
+            case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
+                return "Voice input in this language isn't installed on this TV. Choose Sarvam in"
+                        + " TV Home Settings > Assistant, or another speech language";
+            case SpeechRecognizer.ERROR_SERVER_DISCONNECTED:
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                return "The TV's speech service restarted. Press OK on Speak to try again";
+            case SpeechRecognizer.ERROR_TOO_MANY_REQUESTS:
+                return "Too many voice requests in a row. Wait a moment, then try again";
             default:
                 return "Voice input failed. Press OK on Speak to try again, or type below";
         }
@@ -576,8 +609,10 @@ public class AssistantActivity extends Activity {
         AgentLoop loop = AgentLoop.get(this);
         earlier = loop.recentTurns();
         request = said;
-        boolean live = AgentPrefs.liveConversation(this);
+        boolean live = spoken && AgentPrefs.liveConversation(this); // typing means the room is quiet
+        spoken = false;
         if (AgentService.instance() != null) {
+            submitted = true;
             finish(); // before run(): progress then goes to the overlay, not this closing panel
             loop.run(said, new Relay(getApplicationContext(), said, live));
             return;
@@ -926,11 +961,10 @@ public class AssistantActivity extends Activity {
 
         fieldPill();
         speakButton = button("Speak", () -> {
-            if (listening) {
-                voiceInput.stop(); // done talking: results follow
-            } else {
-                startListening();
+            if (!listening) {
+                liveFollowUp = false; // a manual try doesn't close the panel on silence
             }
+            voiceKey(); // done talking: results follow
         });
         speakButton.setMinWidth(px(128));
         stopButton = button("Close", this::stopOrClose);
@@ -1465,14 +1499,21 @@ public class AssistantActivity extends Activity {
                 done[0] = true;
                 handler.removeCallbacksAndMessages(null);
             };
-            long fallback = 900;
             if (AgentPrefs.speakReplies(app) && text != null) {
                 float speed = Math.max(0.5f, AgentPrefs.voiceSpeed(app));
                 long chars = text.codePointCount(0, text.length());
-                fallback = Math.max(3000L, (long) (chars * 95f / speed)) + 1800L;
-                AgentLoop.get(app).speak(text, fire);
+                long length = Math.max(3000L, (long) (chars * 95f / speed)) + 1800L;
+                // The estimate starts with the audio: a slow cloud voice or voice load mustn't cut it.
+                AgentLoop.get(app).speak(text, () -> {
+                    if (!done[0]) {
+                        handler.removeCallbacksAndMessages(null);
+                        handler.postDelayed(fire, length);
+                    }
+                }, fire);
+                handler.postDelayed(fire, LIVE_START_WAIT_MS + length);
+            } else {
+                handler.postDelayed(fire, 900);
             }
-            handler.postDelayed(fire, fallback);
         }
 
         /** The status card, started for this run the first time it's used. */
