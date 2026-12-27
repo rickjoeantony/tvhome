@@ -172,6 +172,26 @@ final class AppMenu {
         showList(activity, "Show a hidden app", null, labels, actions);
     }
 
+    /** Lists the apps not yet in My apps; picking one pins it at the end. */
+    static void showPinApps(Activity activity, AppStore store, Runnable onChanged) {
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        for (AppEntry app : store.load("az")) {
+            if (!store.isPinned(app.packageName)) {
+                labels.add(app.label);
+                actions.add(() -> {
+                    store.setPinned(app.packageName, true);
+                    onChanged.run();
+                });
+            }
+        }
+        if (labels.isEmpty()) {
+            toast(activity, "Every app is in My apps");
+            return;
+        }
+        showList(activity, "Pin to My apps", null, labels, actions);
+    }
+
     /** Quick toggles from holding OK on the gear: sleep timer, next theme, system settings. */
     static void showQuickSettings(Activity activity, Runnable onChanged) {
         long left = Prefs.sleepDeadline(activity) - System.currentTimeMillis();
@@ -199,7 +219,7 @@ final class AppMenu {
             onChanged.run();
         });
         items.put("Android TV settings", () -> start(activity, new Intent(Settings.ACTION_SETTINGS)));
-        items.put("All settings", () -> SettingsDialog.show(activity, onChanged));
+        items.put("TV Home settings", () -> SettingsDialog.show(activity, onChanged));
         showList(activity, "Quick settings", note,
                 new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
     }

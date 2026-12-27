@@ -73,6 +73,11 @@ final class Wallpaper {
         }
     }
 
+    /** Whether Background blur changes wallpaper id: the gradient and solid colour have nothing to blur. */
+    static boolean blurs(String id) {
+        return IDS.contains(id) && !GRADIENT.equals(id) && !SOLID.equals(id);
+    }
+
     /** A drawable for the window background, already dimmed (and blurred) as the user chose. */
     static Drawable background(Context context, Theme theme) {
         String id = Prefs.wallpaper(context);

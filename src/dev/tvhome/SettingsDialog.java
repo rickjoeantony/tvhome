@@ -304,7 +304,7 @@ final class SettingsDialog {
         link(rows, "Assistant", assistantSummary(), "", this::showAssistant);
         groupLabel(rows, "System");
         link(rows, "Sleep timer", "Turn the picture off after a while", sleepValue(), this::showSleep);
-        link(rows, "Apps", "Hidden apps and app options", "", this::showApps);
+        link(rows, "Apps", "Pin apps to My apps, show hidden ones", "", this::showApps);
         groupLabel(rows, "Data");
         link(rows, "Backup", "Export, import or reset settings", "", this::showBackup);
         link(rows, "About", "Version, accessibility and tips", "", this::showAbout);
@@ -331,22 +331,26 @@ final class SettingsDialog {
                 this::showAccents);
 
         groupLabel(rows, "Background");
-        link(rows, "Wallpaper", Prefs.wallpaperEnabled(activity) ? null : "Wallpaper is off",
+        boolean wallpaperOn = Prefs.wallpaperEnabled(activity);
+        link(rows, "Wallpaper", wallpaperOn ? null : "Wallpaper is off",
                 Wallpaper.name(Prefs.wallpaper(activity)), this::showWallpapers);
-        toggleRow(rows, "Enable wallpaper", "Show the chosen wallpaper behind Home and menus",
-                Prefs.wallpaperEnabled(activity), on -> Prefs.setWallpaperEnabled(activity, on));
-        String[] dims = new String[DIMS.length];
-        for (int i = 0; i < DIMS.length; i++) {
-            dims[i] = DIMS[i] == 0 ? "Off" : DIMS[i] + " %";
+        // Dim and blur only change a shown wallpaper, and blur only a pattern or picture.
+        if (wallpaperOn) {
+            String[] dims = new String[DIMS.length];
+            for (int i = 0; i < DIMS.length; i++) {
+                dims[i] = DIMS[i] == 0 ? "Off" : DIMS[i] + " %";
+            }
+            choiceRow(rows, "Wallpaper dim", dims, nearest(DIMS, Prefs.wallpaperDim(activity)), i -> {
+                Prefs.setWallpaperDim(activity, DIMS[i]);
+                saved();
+            });
         }
-        choiceRow(rows, "Wallpaper dim", dims, nearest(DIMS, Prefs.wallpaperDim(activity)), i -> {
-            Prefs.setWallpaperDim(activity, DIMS[i]);
-            saved();
-        });
-        choiceRow(rows, "Background blur", BLUR_NAMES, Prefs.backgroundBlur(activity), i -> {
-            Prefs.setBackgroundBlur(activity, i);
-            saved();
-        });
+        if (wallpaperOn && Wallpaper.blurs(Prefs.wallpaper(activity))) {
+            choiceRow(rows, "Background blur", BLUR_NAMES, Prefs.backgroundBlur(activity), i -> {
+                Prefs.setBackgroundBlur(activity, i);
+                saved();
+            });
+        }
         toggleRow(rows, "Translucent panels", "Let the background show through cards and rows",
                 Prefs.translucentPanels(activity), on -> Prefs.setTranslucentPanels(activity, on));
 
@@ -406,7 +410,7 @@ final class SettingsDialog {
 
     private void showWallpapers() {
         LinearLayout rows = page("Wallpaper", this::showWallpapers, this::showAppearance);
-        toggleRow(rows, "Enable wallpaper", "Use the picked background behind Home and menus",
+        toggleRow(rows, "Enable wallpaper", "Show the picked background behind Home and menus",
                 Prefs.wallpaperEnabled(activity), on -> Prefs.setWallpaperEnabled(activity, on));
         String chosen = Prefs.wallpaper(activity);
         File image = Wallpaper.customImage(activity);
@@ -436,10 +440,6 @@ final class SettingsDialog {
             if (id.equals(chosen)) {
                 current = row;
             }
-        }
-        if (!Prefs.wallpaperEnabled(activity)) {
-            rows.addView(line("Wallpaper is switched off in Appearance; pick one here to turn it back on.",
-                    14, theme.accentText));
         }
         rows.addView(line("Custom image: a JPG, PNG or WebP at", 14, theme.textSecondary));
         rows.addView(line(shown(Wallpaper.customImagePlaces(activity).get(0)), 14, theme.text));
@@ -472,7 +472,9 @@ final class SettingsDialog {
             Prefs.setClockStyle(activity, CLOCK_STYLES[i]);
             saved();
         });
-        toggleRow(rows, "24-hour clock", Prefs.clock24h(activity), on -> Prefs.setClock24h(activity, on));
+        if (!"hidden".equals(Prefs.clockStyle(activity))) {
+            toggleRow(rows, "24-hour clock", Prefs.clock24h(activity), on -> Prefs.setClock24h(activity, on));
+        }
         toggleRow(rows, "Network status", Prefs.showNetwork(activity), on -> Prefs.setShowNetwork(activity, on));
         focus(rows, null);
     }
@@ -543,9 +545,11 @@ final class SettingsDialog {
     private void showApps() {
         LinearLayout rows = page("Apps", this::showApps, this::showMain);
         // Home redraws when settings close, not under the page.
+        link(rows, "Pin apps…", "Add apps to the My apps row", "",
+                () -> AppMenu.showPinApps(activity, new AppStore(activity), () -> changed = true));
         link(rows, "Hidden apps…", null, "",
                 () -> AppMenu.showHiddenApps(activity, new AppStore(activity), () -> changed = true));
-        rows.addView(line("Hold OK on an app tile to pin it to My apps, move, hide or uninstall it.",
+        rows.addView(line("Hold OK on an app tile on Home to pin, move, hide or uninstall it.",
                 14, theme.textSecondary));
         focus(rows, null);
     }
@@ -594,13 +598,16 @@ final class SettingsDialog {
             rows.addView(line("File:", 14, theme.textSecondary));
             rows.addView(line(shown(file), 14, theme.text));
         }
+        rows.addView(line("A backup also holds recent channels and when apps were opened. Assistant keys"
+                + " are never in it.", 14, theme.textSecondary));
         focus(rows, null);
     }
 
     private void showReset() {
         LinearLayout rows = page("Reset settings", this::showReset, this::showBackup);
         rows.addView(line("Put theme, wallpaper, layout, motion and background style back to the defaults? "
-                + "Favourites, hidden apps and channels are kept.", 16, theme.textSecondary));
+                + "Favourite channels, My apps, hidden apps and recent channels are kept.", 16,
+                theme.textSecondary));
         View cancel = row(rows, null, "Cancel", null, null, this::showBackup);
         row(rows, null, "Reset", null, null, () -> {
             Prefs.reset(activity);
@@ -803,10 +810,7 @@ final class SettingsDialog {
         hint.setPadding(px(8), px(6), px(8), px(12));
         rows.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
         int current = primary ? AgentPrefs.primaryKey(activity) : AgentPrefs.secondaryKey(activity);
-        link(rows, primary ? "Primary key" : "Secondary key",
-                primary ? "Default is the remote's voice assistant key" : "Another key that opens the assistant",
-                keyName(current, primary), () -> {
-                });
+        rows.addView(line("Now: " + keyName(current, primary), 16, theme.textSecondary));
         if (primary && current != 0) {
             link(rows, "Reset primary key", "Use the voice assistant key again", "Default", () -> {
                 captureTarget = 0;
@@ -822,10 +826,14 @@ final class SettingsDialog {
                 showAssistant();
             });
         }
-        link(rows, "Cancel", "Keep the current key", "", this::cancelCapture);
-        rows.addView(line("Reserved buttons stay as they are: volume, power, Home, Menu and Settings."
-                + " Hotkeys such as Netflix, YouTube and Hotstar can be bound.", 13, theme.textSecondary));
-        focus(rows, null);
+        View cancel = link(rows, "Cancel", "Keep the current key", "", this::cancelCapture);
+        String note = "Number, channel and playback keys stay as they are, and so do volume, power, Home,"
+                + " Menu and Settings. Hotkeys such as Netflix, YouTube and Hotstar can be bound.";
+        if (AgentService.instance() == null) {
+            note += " Hotkeys need Screen control on (Assistant > Permissions).";
+        }
+        rows.addView(line(note, 14, theme.textSecondary));
+        focus(rows, cancel); // OK on the safe choice does nothing surprising
     }
 
     private void cancelCapture() {
@@ -909,8 +917,31 @@ final class SettingsDialog {
         showAssistant();
     }
 
-    private static boolean reservedKey(int keyCode) {
+    /**
+     * Keys the assistant can't take: AgentService consumes a bound key everywhere, so a digit would
+     * stop channel entry box-wide, CH+/CH- zapping and play/pause every player.
+     */
+    static boolean reservedKey(int keyCode) {
+        if ((keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9)
+                || (keyCode >= KeyEvent.KEYCODE_NUMPAD_0 && keyCode <= KeyEvent.KEYCODE_NUMPAD_9)) {
+            return true;
+        }
         switch (keyCode) {
+            case KeyEvent.KEYCODE_CHANNEL_UP:
+            case KeyEvent.KEYCODE_CHANNEL_DOWN:
+            case KeyEvent.KEYCODE_DEL:
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_STOP:
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_REWIND:
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+            case KeyEvent.KEYCODE_TV_POWER:
+            case KeyEvent.KEYCODE_TV_INPUT:
+            case KeyEvent.KEYCODE_ESCAPE:
             case KeyEvent.KEYCODE_UNKNOWN:
             case KeyEvent.KEYCODE_BACK:
             case KeyEvent.KEYCODE_HOME:
@@ -1941,7 +1972,7 @@ final class SettingsDialog {
             case "Home layout": return "Rows, tiles and clock";
             case "Sections": return "Show, hide and reorder Home rows";
             case "Motion": return "Focus zoom, glow and animation";
-            case "Apps": return "Hidden apps and app options";
+            case "Apps": return "Pinned and hidden apps";
             case "Sleep timer": return "Turn the picture off after a while";
             case "Backup": return "Export, import or reset settings";
             case "Reset settings": return "Put theme, layout and motion back to defaults";
@@ -2214,7 +2245,8 @@ final class SettingsDialog {
         clock.setOrientation(LinearLayout.VERTICAL);
         clock.setGravity(Gravity.END);
         java.util.Date now = new java.util.Date();
-        TextView time = text(new java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(now),
+        String timeFormat = Prefs.clock24h(activity) ? "HH:mm" : "h:mm a";
+        TextView time = text(new java.text.SimpleDateFormat(timeFormat, java.util.Locale.getDefault()).format(now),
                 22, theme.text);
         time.setGravity(Gravity.END);
         clock.addView(time, new LinearLayout.LayoutParams(WRAP, WRAP));
@@ -2225,6 +2257,7 @@ final class SettingsDialog {
         LinearLayout.LayoutParams clockParams = new LinearLayout.LayoutParams(WRAP, WRAP);
         clockParams.leftMargin = px(12);
         header.addView(clock, clockParams);
+        clock.setVisibility("hidden".equals(Prefs.clockStyle(activity)) ? View.GONE : View.VISIBLE);
         content.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         List<Channel> favourites = FavouriteChannels.channels(activity);

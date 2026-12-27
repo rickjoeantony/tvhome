@@ -323,9 +323,15 @@ final class Prefs {
 
     // --- Backup ----------------------------------------------------------------------------------
 
-    /** Back to the defaults. Favourites and hidden apps are kept: they live in other files. */
+    /**
+     * Back to the defaults. Favourites and hidden apps are kept (they live in other files), and so
+     * are the recent channels and whether the tips were dismissed, which aren't settings.
+     */
     static void reset(Context context) {
-        prefs(context).edit().clear().commit();
+        String recent = getString(prefs(context), KEY_RECENT_CHANNELS, "");
+        boolean tipsSeen = tipsSeen(context);
+        prefs(context).edit().clear().putString(KEY_RECENT_CHANNELS, recent).putBoolean(KEY_TIPS_SEEN, tipsSeen)
+                .commit();
     }
 
     /**
