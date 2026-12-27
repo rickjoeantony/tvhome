@@ -2,7 +2,6 @@ package dev.tvhome;
 
 import android.content.Context;
 import android.content.Intent;
-import android.content.res.Resources;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.os.Handler;
@@ -15,11 +14,8 @@ import android.util.Log;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -103,7 +99,6 @@ final class AgentLoop {
     /** Bumped by every run and cancel; a worker whose number is stale stops and reports nothing. */
     private volatile int generation;
     private Thread worker;
-    private String skill;
 
     private volatile Confirmation confirmation;
     private Runnable confirmListener;
@@ -484,18 +479,7 @@ final class AgentLoop {
             prompt.append(name).append(", ");
         }
         prompt.append(PROMPT);
-        prompt.append("\n\nNow: ")
-                .append(new SimpleDateFormat("EEEE d MMMM yyyy, HH:mm zzz", Locale.US).format(new Date()));
-        prompt.append("\nForeground app: ").append(foreground());
-        String tag = AgentPrefs.speechLanguage(app);
-        prompt.append("\nVoice input language: ").append(tag.isEmpty()
-                ? "the TV's (" + Locale.getDefault().toLanguageTag() + ")"
-                : AgentPrefs.SPEECH_LANGUAGE_NAMES[indexOf(AgentPrefs.SPEECH_LANGUAGES, tag)] + " (" + tag + ")");
-        // The user may move and rename the card, which get_screen's own note can't know.
-        prompt.append("\nYour own status card on screen is headed ").append(name.toUpperCase(Locale.ROOT))
-                .append(", in the ").append(AgentPrefs.overlayCorner(app).replace('_', ' '))
-                .append(" corner. It is not part of the app.");
-        String skillText = skill();
+        String skillText = Skills.promptSection(app);
         if (!skillText.isEmpty()) {
             prompt.append("\n\n").append(skillText);
         }
@@ -508,7 +492,26 @@ final class AgentLoop {
         if (!custom.isEmpty()) {
             prompt.append("\n\nUser's instructions:\n").append(custom);
         }
+        // Last, so the stable part above stays a cacheable prefix.
+        prompt.append("\n\n").append(turnContext());
         return prompt.toString();
+    }
+
+    /** Lines that change from step to step: the clock, the app in front, the language, the card. */
+    private String turnContext() {
+        String name = AgentPrefs.assistantName(app);
+        StringBuilder context = new StringBuilder("Now: ")
+                .append(new SimpleDateFormat("EEEE d MMMM yyyy, HH:mm zzz", Locale.US).format(new Date()));
+        context.append("\nForeground app: ").append(foreground());
+        String tag = AgentPrefs.speechLanguage(app);
+        context.append("\nVoice input language: ").append(tag.isEmpty()
+                ? "the TV's (" + Locale.getDefault().toLanguageTag() + ")"
+                : AgentPrefs.SPEECH_LANGUAGE_NAMES[indexOf(AgentPrefs.SPEECH_LANGUAGES, tag)] + " (" + tag + ")");
+        // The user may move and rename the card, which get_screen's own note can't know.
+        context.append("\nYour own status card on screen is headed ").append(name.toUpperCase(Locale.ROOT))
+                .append(", in the ").append(AgentPrefs.overlayCorner(app).replace('_', ' '))
+                .append(" corner. It is not part of the app.");
+        return context.toString();
     }
 
     private static int indexOf(String[] values, String value) {
@@ -532,28 +535,6 @@ final class AgentLoop {
             return "unknown, call get_screen";
         }
         return shown;
-    }
-
-    /** res/raw/tv_skill, looked up by name so TV Home builds without it. */
-    private String skill() {
-        if (skill == null) {
-            int id = app.getResources().getIdentifier("tv_skill", "raw", app.getPackageName());
-            skill = id == 0 ? "" : readRaw(id);
-        }
-        return skill;
-    }
-
-    private String readRaw(int id) {
-        try (InputStream in = app.getResources().openRawResource(id)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            for (int n; (n = in.read(buffer)) > 0; ) {
-                out.write(buffer, 0, n);
-            }
-            return out.toString("UTF-8").trim();
-        } catch (IOException | Resources.NotFoundException e) {
-            return "";
-        }
     }
 
     // --- Messages --------------------------------------------------------------------------------
