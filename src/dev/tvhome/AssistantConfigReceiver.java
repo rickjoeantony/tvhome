@@ -50,13 +50,18 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         if (intent.hasExtra("recognizer")) {
             String recognizer = intent.getStringExtra("recognizer");
             if (AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer) || AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)
-                    || AgentPrefs.RECOGNIZER_DEEPGRAM.equals(recognizer)) {
+                    || AgentPrefs.RECOGNIZER_DEEPGRAM.equals(recognizer)
+                    || AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)) {
                 AgentPrefs.setRecognizer(context, recognizer);
             }
         }
         if (intent.hasExtra("speech_key")) {
             AgentPrefs.setSpeechApiKey(context, AgentPrefs.recognizer(context),
                     intent.getStringExtra("speech_key"));
+        }
+        if (intent.hasExtra("speech_model")) {
+            AgentPrefs.setSpeechModel(context, AgentPrefs.recognizer(context),
+                    intent.getStringExtra("speech_model"));
         }
         if (intent.hasExtra("bubble")) {
             AgentPrefs.setAssistantBubble(context, intent.getBooleanExtra("bubble", false));

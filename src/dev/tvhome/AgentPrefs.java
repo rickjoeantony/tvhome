@@ -125,12 +125,12 @@ final class AgentPrefs {
     // --- Speech recognizer -----------------------------------------------------------------------
 
     static final String RECOGNIZER_GOOGLE = "google", RECOGNIZER_GROQ = "groq",
-            RECOGNIZER_DEEPGRAM = "deepgram";
+            RECOGNIZER_DEEPGRAM = "deepgram", RECOGNIZER_GEMINI = "gemini";
 
-    /** google (built in), groq (Whisper cloud) or deepgram (Nova-3 cloud). */
+    /** google (built in), groq (Whisper), deepgram (Nova-3) or gemini (cloud transcription). */
     static String recognizer(Context c) {
         return oneOf(prefs(c).getString("speech_recognizer", RECOGNIZER_GOOGLE),
-                RECOGNIZER_GOOGLE, RECOGNIZER_GROQ, RECOGNIZER_DEEPGRAM);
+                RECOGNIZER_GOOGLE, RECOGNIZER_GROQ, RECOGNIZER_DEEPGRAM, RECOGNIZER_GEMINI);
     }
 
     static void setRecognizer(Context c, String recognizer) {
@@ -139,16 +139,45 @@ final class AgentPrefs {
 
     static String recognizerName(String recognizer) {
         return RECOGNIZER_GROQ.equals(recognizer) ? "Groq"
-                : RECOGNIZER_DEEPGRAM.equals(recognizer) ? "Deepgram" : "Google";
+                : RECOGNIZER_DEEPGRAM.equals(recognizer) ? "Deepgram"
+                : RECOGNIZER_GEMINI.equals(recognizer) ? "Gemini" : "Google";
     }
 
-    /** API key for a cloud speech recognizer, kept per provider and never backed up. */
+    /**
+     * API key for a cloud speech recognizer, kept per provider and never backed up. Gemini speech
+     * falls back to the assistant's Gemini key when it is the OpenAI-compatible provider.
+     */
     static String speechApiKey(Context c, String recognizer) {
-        return prefs(c).getString("speech_" + recognizer + "_key", "");
+        String key = prefs(c).getString("speech_" + recognizer + "_key", "").trim();
+        if (key.isEmpty() && RECOGNIZER_GEMINI.equals(recognizer)
+                && baseUrl(c, OPENAI).contains("generativelanguage.googleapis.com")) {
+            key = apiKey(c, OPENAI).trim();
+        }
+        return key;
     }
 
     static void setSpeechApiKey(Context c, String recognizer, String key) {
         prefs(c).edit().putString("speech_" + recognizer + "_key", key == null ? "" : key.trim()).apply();
+    }
+
+    /** Speech model for a cloud recognizer, e.g. whisper-large-v3-turbo or gemini-3.5-transcribe. */
+    static String speechModel(Context c, String recognizer) {
+        String saved = prefs(c).getString("speech_" + recognizer + "_model", "").trim();
+        if (!saved.isEmpty()) {
+            return saved;
+        }
+        if (RECOGNIZER_GROQ.equals(recognizer)) {
+            return "whisper-large-v3-turbo";
+        }
+        if (RECOGNIZER_GEMINI.equals(recognizer)) {
+            return "gemini-3.5-transcribe";
+        }
+        return RECOGNIZER_DEEPGRAM.equals(recognizer) ? "nova-3" : "";
+    }
+
+    static void setSpeechModel(Context c, String recognizer, String model) {
+        prefs(c).edit().putString("speech_" + recognizer + "_model", model == null ? "" : model.trim())
+                .apply();
     }
 
     /** Preferred TTS voice name, or "" for the engine's default for the reply language. */

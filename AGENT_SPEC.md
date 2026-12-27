@@ -81,6 +81,8 @@ final class AgentPrefs {
     static void setRecognizer(Context c, String recognizer);
     static String speechApiKey(Context c, String recognizer);
     static void setSpeechApiKey(Context c, String recognizer, String key);
+    static String speechModel(Context c, String recognizer);
+    static void setSpeechModel(Context c, String recognizer, String model);
     static boolean assistantBubble(Context c);       // default false
     static void setAssistantBubble(Context c, boolean on);
     static String ttsVoice(Context c);               // "" = engine default

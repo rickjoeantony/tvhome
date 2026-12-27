@@ -110,8 +110,14 @@ final class SettingsDialog {
     private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter",
             "Kilo Code", "OpenCode"};
     private static final String[] RECOGNIZERS = {AgentPrefs.RECOGNIZER_GOOGLE,
-            AgentPrefs.RECOGNIZER_GROQ, AgentPrefs.RECOGNIZER_DEEPGRAM};
-    private static final String[] RECOGNIZER_NAMES = {"Google", "Groq Whisper", "Deepgram Nova-3"};
+            AgentPrefs.RECOGNIZER_GROQ, AgentPrefs.RECOGNIZER_DEEPGRAM, AgentPrefs.RECOGNIZER_GEMINI};
+    private static final String[] RECOGNIZER_NAMES = {"Google", "Groq Whisper", "Deepgram Nova-3", "Gemini"};
+    private static final String[] GROQ_SPEECH_MODELS = {"whisper-large-v3-turbo", "whisper-large-v3"};
+    private static final String[] GROQ_SPEECH_NAMES = {"Whisper large-v3 turbo", "Whisper large-v3"};
+    private static final String[] GEMINI_SPEECH_MODELS = {"gemini-3.5-transcribe", "gemini-transcribe-1",
+            "gemini-3.5-flash-lite", "gemini-2.5-flash"};
+    private static final String[] GEMINI_SPEECH_NAMES = {"Gemini 3.5 Transcribe", "Gemini Transcribe 1",
+            "Gemini 3.5 Flash-Lite", "Gemini 2.5 Flash"};
     private static final int[] MAX_STEPS = {10, 15, 25, 40};
     private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
     private static final float[] VOICE_SPEEDS = {0.8f, 1f, 1.2f, 1.4f};
@@ -646,14 +652,31 @@ final class SettingsDialog {
         String recognizer = AgentPrefs.recognizer(activity);
         if (!AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer)) {
             String speechKey = AgentPrefs.speechApiKey(activity, recognizer);
-            link(rows, "Speech API key", "Kept on this TV only, never in backups",
+            link(rows, "Speech API key",
+                    AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)
+                            ? "Uses the assistant Gemini key when empty" : "Kept on this TV only, never in backups",
                     speechKey.isEmpty() ? "Not set" : masked(speechKey), this::showSpeechKey);
-            rows.addView(line(AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)
-                    ? "Groq's free tier runs Whisper large-v3-turbo in the cloud: about 8 audio hours a day."
-                            + " Get a key at console.groq.com/keys."
-                    : "Deepgram Nova-3 runs in the cloud and comes with $200 free credit."
-                            + " Get a key at console.deepgram.com.",
-                    14, theme.textSecondary));
+            if (AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)) {
+                choiceRow(rows, "Speech model", GROQ_SPEECH_NAMES,
+                        indexOf(GROQ_SPEECH_MODELS, AgentPrefs.speechModel(activity, recognizer)), i -> {
+                            AgentPrefs.setSpeechModel(activity, recognizer, GROQ_SPEECH_MODELS[i]);
+                            redraw.run();
+                        });
+                rows.addView(line("Groq's free tier runs Whisper in the cloud: fast, about 8 audio hours a day."
+                        + " Key from console.groq.com/keys. Turbo is fastest; large-v3 is slightly more accurate.",
+                        14, theme.textSecondary));
+            } else if (AgentPrefs.RECOGNIZER_GEMINI.equals(recognizer)) {
+                choiceRow(rows, "Speech model", GEMINI_SPEECH_NAMES,
+                        indexOf(GEMINI_SPEECH_MODELS, AgentPrefs.speechModel(activity, recognizer)), i -> {
+                            AgentPrefs.setSpeechModel(activity, recognizer, GEMINI_SPEECH_MODELS[i]);
+                            redraw.run();
+                        });
+                rows.addView(line("Gemini transcribes the recorded WAV through your Gemini API key."
+                        + " Transcribe models are fastest; Flash models also work.", 14, theme.textSecondary));
+            } else {
+                rows.addView(line("Deepgram Nova-3 runs in the cloud and comes with $200 free credit."
+                        + " Get a key at console.deepgram.com.", 14, theme.textSecondary));
+            }
         }
 
         groupLabel(rows, "Model provider");

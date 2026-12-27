@@ -593,12 +593,12 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.12, versionCode 14 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.13, versionCode 15 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer, always-on bubble, reading-time reply hold, reply voice picker and
-  Gemini thought-signature round-trip; 2.11 was code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10,
-  2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+  selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
+  hold, reply voice picker and Gemini thought-signature round-trip; 2.12 was code 14, 2.11 code 13,
+  2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
+  code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -844,20 +844,28 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   the audio queue at each recognizer onEndOfSpeech, starts a fresh segment on the same recognizer for
   what follows, appends each segment's text, and ends the turn only after 2000 ms without speech
   (`END_SILENCE_MS`, level >= 0.15 or partial results keep it alive). Final result wait is 1500 ms.
-- Speech recognizer choice (2.8): Settings > Assistant > Voice input > Speech recognizer cycles
-  Google (built in, default), Groq Whisper (`whisper-large-v3-turbo` via
-  `https://api.groq.com/openai/v1/audio/transcriptions`, `Authorization: Bearer`, recurring free tier
-  about 8 audio hours/day, 20 requests/min, 2000/day; key from console.groq.com/keys) and Deepgram
-  Nova-3 (`https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true`, `Authorization: Token`,
-  $200 one-time credit, no expiry; key from console.deepgram.com). Keys are stored per provider as
-  `speech_groq_key` / `speech_deepgram_key` in SharedPreferences `assistant`, never backed up, and
-  set in Settings > Speech API key or with `tools/assistant-config.sh speech groq KEY` (receiver
-  extras `recognizer`, `speech_key`). Cloud mode skips the first 350 ms (TV audio and chime), ends
-  after 1600 ms silence, uploads a 16 kHz mono WAV and parses the JSON text; errors show on the
-  panel (bad key, rate limit, network). `VoiceInput.problem()` blocks listening with a settings hint
-  when a cloud key is missing. Other free STT options researched 2026-12-27: Cloudflare Workers AI
-  Whisper (10k neurons/day, ~4 audio hours/day), AssemblyAI ($50 credit), Deepgram streaming
-  WebSocket, Google STT (60 min/month).
+- Speech recognizer choice (2.13): Settings > Assistant > Voice input > Speech recognizer cycles
+  Google (built in, default), Groq Whisper, Deepgram Nova-3 and Gemini. Groq sends a multipart WAV
+  to `https://api.groq.com/openai/v1/audio/transcriptions` (`Authorization: Bearer`); its Speech
+  model row offers `whisper-large-v3-turbo` (default, fastest) and `whisper-large-v3`, stored as
+  `speech_groq_model`. Gemini sends the WAV as base64 `inline_data` to
+  `https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with
+  `x-goog-api-key` and returns only non-thought text parts; its Speech model row offers
+  `gemini-3.5-transcribe` (default), `gemini-transcribe-1`, `gemini-3.5-flash-lite`, `gemini-2.5-flash`,
+  stored as `speech_gemini_model`. Gemini speech uses `speech_gemini_key`, falling back to the
+  assistant's Gemini key when the OpenAI-compatible base URL is generativelanguage.googleapis.com.
+  Deepgram uses `https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true` with
+  `Authorization: Token` and `$200` one-time credit. Keys stay per provider in SharedPreferences
+  `assistant`, never backed up, set in Settings > Speech API key or
+  `tools/assistant-config.sh speech [google|groq|deepgram|gemini] [KEY [MODEL]]` (receiver extras
+  `recognizer`, `speech_key`, `speech_model`). Cloud mode skips the first 350 ms (TV audio and
+  chime), ends after 1600 ms silence, uploads a 16 kHz mono WAV and parses the transcript; errors
+  show on the panel. `VoiceInput.problem()` blocks listening with a settings hint when the cloud key
+  is missing. Measured on 2026-12-27 with an espeak WAV: Groq turbo 0.29 s and large-v3 0.40 s;
+  Gemini `gemini-3.5-transcribe`/`transcribe-1`/`3.5-flash-lite` about 1.33 s, `2.5-flash` 1.68 s,
+  `4-hydrogen` 13.7 s (do not use Hydrogen for speech). Groq Whisper is best for voice input speed;
+  Gemini 4 Hydrogen is best for the assistant model. Other free STT options: Cloudflare Workers AI
+  Whisper (10k neurons/day), AssemblyAI ($50 credit), Speechmatics ($100), Google STT (60 min/month).
 - While listening it takes audio focus (`AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`, usage ASSISTANT) so
   players pause, and mutes STREAM_MUSIC 350 ms after the mic starts (after the 260 ms chime) for
   apps that ignore focus (CloudStream keeps playing). Both are released when the audio ends.

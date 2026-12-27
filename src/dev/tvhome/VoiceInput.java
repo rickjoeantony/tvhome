@@ -18,7 +18,9 @@ import android.os.ParcelFileDescriptor;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
+import android.util.Base64;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -834,10 +836,17 @@ final class VoiceInput {
                 return;
             }
             String provider = recognizer;
+            String model = AgentPrefs.speechModel(context, provider);
             new Thread(() -> {
                 try {
-                    String text = AgentPrefs.RECOGNIZER_GROQ.equals(provider)
-                            ? groq(wave, key) : deepgram(wave, key, language);
+                    String text;
+                    if (AgentPrefs.RECOGNIZER_GROQ.equals(provider)) {
+                        text = groq(wave, key, model);
+                    } else if (AgentPrefs.RECOGNIZER_GEMINI.equals(provider)) {
+                        text = gemini(wave, key, model);
+                    } else {
+                        text = deepgram(wave, key, language);
+                    }
                     main.post(() -> finishText(text));
                 } catch (CloudError e) {
                     main.post(() -> finishError(e.getMessage()));
@@ -1031,11 +1040,12 @@ final class VoiceInput {
         }
     }
 
-    private static String groq(byte[] wave, String key) throws IOException, CloudError {
+    private static String groq(byte[] wave, String key, String model) throws IOException, CloudError {
         String boundary = "----TVHome" + System.nanoTime();
         ByteArrayOutputStream body = new ByteArrayOutputStream(wave.length + 512);
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
-                + "whisper-large-v3-turbo\r\n").getBytes(StandardCharsets.UTF_8));
+                + (model == null || model.isEmpty() ? "whisper-large-v3-turbo" : model) + "\r\n")
+                .getBytes(StandardCharsets.UTF_8));
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n"
                 + "json\r\n").getBytes(StandardCharsets.UTF_8));
         write(body, ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\";"
@@ -1049,6 +1059,60 @@ final class VoiceInput {
             return new JSONObject(text).optString("text", "").trim();
         } catch (JSONException e) {
             throw new CloudError(0, "Groq sent something unreadable. Try again");
+        }
+    }
+
+    /** Gemini's native generateContent with an inline WAV, returning only the transcript text. */
+    private static String gemini(byte[] wave, String key, String model) throws IOException, CloudError {
+        try {
+            JSONObject inline = new JSONObject().put("mime_type", "audio/wav")
+                    .put("data", Base64.encodeToString(wave, Base64.NO_WRAP));
+            JSONArray parts = new JSONArray()
+                    .put(new JSONObject().put("inline_data", inline))
+                    .put(new JSONObject().put("text", "Transcribe the speech in this audio clip."
+                            + " Reply with only the spoken text, with no extra commentary."));
+            JSONArray contents = new JSONArray().put(new JSONObject().put("parts", parts));
+            byte[] payload = new JSONObject().put("contents", contents).toString()
+                    .getBytes(StandardCharsets.UTF_8);
+            String name = model == null || model.isEmpty() ? "gemini-3.5-transcribe" : model;
+            String url = "https://generativelanguage.googleapis.com/v1beta/models/"
+                    + URLEncoder.encode(name, "UTF-8").replace("+", "%20") + ":generateContent";
+            HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(30000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("x-goog-api-key", key);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setRequestProperty("Accept", "application/json");
+            connection.setRequestProperty("User-Agent", "TVHome/2.8 (Android)");
+            connection.setDoOutput(true);
+            connection.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = connection.getOutputStream()) {
+                out.write(payload);
+            }
+            String text = cloudReply(connection, "Gemini");
+            JSONObject json = new JSONObject(text);
+            JSONArray candidates = json.optJSONArray("candidates");
+            JSONObject first = candidates == null ? null : candidates.optJSONObject(0);
+            JSONObject content = first == null ? null : first.optJSONObject("content");
+            JSONArray resultParts = content == null ? null : content.optJSONArray("parts");
+            StringBuilder said = new StringBuilder();
+            for (int i = 0; resultParts != null && i < resultParts.length(); i++) {
+                JSONObject part = resultParts.optJSONObject(i);
+                if (part == null || part.optBoolean("thought", false)) {
+                    continue;
+                }
+                String piece = part.optString("text", "").trim();
+                if (!piece.isEmpty()) {
+                    if (said.length() > 0) {
+                        said.append(' ');
+                    }
+                    said.append(piece);
+                }
+            }
+            return said.toString();
+        } catch (JSONException e) {
+            throw new CloudError(0, "Gemini sent something unreadable. Try again");
         }
     }
 

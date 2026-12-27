@@ -4,7 +4,7 @@
 #   tools/assistant-config.sh openrouter KEY [MODEL]
 #   tools/assistant-config.sh kilo [KEY [MODEL]]    # free models need no key
 #   tools/assistant-config.sh opencode [KEY [MODEL]] # free models need no key
-#   tools/assistant-config.sh speech [google|groq|deepgram] [KEY]
+#   tools/assistant-config.sh speech [google|groq|deepgram|gemini] [KEY [MODEL]]
 #   tools/assistant-config.sh openai BASE_URL KEY MODEL
 #   tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
 set -euo pipefail
@@ -30,7 +30,8 @@ case "${1:-}" in
     opencode)
         send --es provider opencode ${2:+--es api_key "$(q "$2")"} ${3:+--es model "$(q "$3")"} ;;
     speech)
-        send --es recognizer "$(q "${2:-google}")" ${3:+--es speech_key "$(q "$3")"} ;;
+        send --es recognizer "$(q "${2:-google}")" ${3:+--es speech_key "$(q "$3")"} \
+            ${4:+--es speech_model "$(q "$4")"} ;;
     openai)
         send --es provider openai --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" ;;
     anthropic)
