@@ -85,7 +85,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private static final int NONE = 0, CHANNELS = 1, GROUPS = 2, OPTIONS = 3;
     /** MediaPlayer error extras: status_t values from frameworks/av MediaErrors.h. */
     private static final int ERROR_IO = -1004, ERROR_MALFORMED = -1007, ERROR_UNSUPPORTED = -1010,
-            ERROR_TIMED_OUT = -110, ERROR_NO_VIDEO = 1;
+            ERROR_TIMED_OUT = -110;
+    /** builtinFailed() for TV Home's own checks (timeouts, no video track): no error code to show. */
+    private static final int NO_CODE = 0;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final Typeface LIGHT = Typeface.create("sans-serif-light", Typeface.NORMAL);
@@ -104,7 +106,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private final Runnable endNumber = this::endNumber;
     private final Runnable hideBanner = () -> fadeOut(this.banner);
     private final Runnable hideDigits = () -> this.digitsView.setVisibility(View.GONE);
-    private final Runnable prepareTimeout = () -> builtinFailed(ERROR_TIMED_OUT, false, "The stream didn't start in time");
+    private final Runnable prepareTimeout = () -> builtinFailed(NO_CODE, false, "The stream didn't start in time");
     private final Runnable firstFrameTimeout = this::noFirstFrame;
     private final Runnable stallTimeout = this::reconnect;
     private final StringBuilder digits = new StringBuilder();
@@ -119,6 +121,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     // Views
     private FrameLayout root;
     private SurfaceView surface;
+    /** Black over the surface until the new channel's first frame: the last one's picture stays on it. */
+    private View shutter;
     private View radioPanel;
     private ImageView radioLogo;
     private TextView radioName;
@@ -333,6 +337,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         applyAspect();
         radio = isRadio(channel);
         showRadio(radio);
+        shutter.setVisibility(View.VISIBLE);
         hideCard();
         showStatus("Tuning");
         showBanner(channel);
@@ -545,7 +550,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         // HLS lists only alternate renditions here, so a missing video track counts for TS and files.
         if (!hls && !radio && !hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_VIDEO)
                 && hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_AUDIO)) {
-            builtinFailed(ERROR_NO_VIDEO, true, "No picture: the video is probably HEVC");
+            builtinFailed(NO_CODE, true, "No picture: the video is probably HEVC");
             return;
         }
         mp.start();
@@ -561,6 +566,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return false;
         }
         if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+            shutter.setVisibility(View.GONE);
             started();
         } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && prepared) {
             showStatus("Buffering");
@@ -648,9 +654,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         if (playing && videoWidth == 0) {
             // Sound but no picture: HEVC in TS, or a radio stream not marked as one.
-            builtinFailed(ERROR_NO_VIDEO, true, "No picture: the video is probably HEVC");
+            builtinFailed(NO_CODE, true, "No picture: the video is probably HEVC");
         } else {
-            builtinFailed(ERROR_TIMED_OUT, false, "No picture in time");
+            builtinFailed(NO_CODE, false, "No picture in time");
         }
     }
 
@@ -665,7 +671,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             reconnect();
             return;
         }
-        failure = new String[]{"Couldn't play " + title(current), why + " (error " + extra + ")."};
+        failure = new String[]{"Couldn't play " + title(current), why + (extra == NO_CODE ? "." : " (error " + extra + ").")};
         if (!probed && ExternalPlayers.isHttp(stream.url) && !isStalker()) {
             probed = true;
             showStatus("Checking the stream");
@@ -1666,6 +1672,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         root.addView(surface, new FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER));
+        shutter = new View(this);
+        shutter.setBackgroundColor(0xFF000000);
+        root.addView(shutter, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         // Radio: the logo and name over the theme's dark background.
         LinearLayout radioColumn = new LinearLayout(this);
