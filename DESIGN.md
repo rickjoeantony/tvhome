@@ -10,24 +10,37 @@ Design in dp at 960×540 ([Android TV layouts](https://developer.android.com/des
 | Safe margins | **48 dp** left/right, **24 dp** top/bottom | Android TV: 5% = 48/27 dp ([layouts](https://developer.android.com/design/ui/tv/guides/styles/layouts)). tvOS: 80/60 pt at 1080p = 40/30 dp ([HIG Layout](https://developer.apple.com/design/human-interface-guidelines/layout)) |
 | Content width | 864 dp | 960 − 2×48 |
 | Banner tile | **160×90 dp**, radius **12 dp** | 160×90 dp is the Android TV banner size (320×180 px xhdpi, [banner spec](https://developer.android.com/design/ui/tv/guides/system/tv-app-icon-guidelines)), so unfocused tiles map 1:1 to pixels on this box |
-| Columns | **5 × 160 + 4 × 16 gap = 864 dp** | Fits the safe width exactly. Scaled 1.1, a tile grows 8 dp per side, leaving 8 dp to its neighbour |
-| Header | y 24→64 (40 dp) | Clock and date on the left, network status on the right |
-| Top shelf | y 64→136 (72 dp) | Name and meta of the focused item |
-| Row block | title 20 + gap 8 + tile 90 + gap 28 = **146 dp** | tvOS asks for extra spacing around titled rows. Focus scale adds 4.5 dp top and bottom |
-| Row keyline | the focused row's title sits at **y = 152** | Header and shelf stay fixed. Content scrolls under a viewport that starts at y = 136 |
+| Columns | **5 × 160 + 4 × 16 gap = 864 dp** | Fits the safe width exactly. Scaled 1.1, a tile grows 8 dp per side, leaving 8 dp to its neighbour. 6 or 7 columns (Tiles per row) shrink the tile; rows always fill 864 dp |
+| Header | y 24 → about 106 (Large clock) or 97 | One row: the shelf (kind, title, detail of the focused item) on the left, then the clock, date and network status, then the 44 dp settings gear. The header clips nothing in its padding, so the gear's ring and glow reach into the right margin |
+| Row block | title 16 sp + 4/14 dp padding (≈ 39) + tile 90 + gap 24 = **≈ 153 dp** | tvOS asks for extra spacing around titled rows. Focus scale adds 4.5 dp top and bottom |
+| Chips row | chip 40 + gap 24 = **64 dp**, no title | The assistant's suggestions: short enough that Continue's tiles stay above the scrim |
+| Viewport | the rows scroll under the fixed header; the column has 24 dp top padding for the first row's zoom, ring and glow | `HomeScrollView` keeps 40 dp above the focused row (its title) and 48 dp below it (ring and glow, clear of the scrim) |
 | Bleed | horizontal rows run past the right margin to the screen edge (`clipToPadding=false`) | "Allow partial display of offscreen elements" ([layouts](https://developer.android.com/design/ui/tv/guides/styles/layouts)) |
 
 ```
-y=24   48│ 21:45  Thu 26 Dec                         ● Ethernet │48
-y=64     │ Sun TV HD                                  (glow ↖)    │
-         │ Channel 101 · Live                                     │
-y=152    │ Live TV                                                │
-y=180    │ [LIVE TV][ GUIDE ][  101  ][  102  ][  103  ][ 10…  ──▶ bleed
-y=298    │ Favourites                                             │
-y=326    │ [       ][       ][       ][       ][       ]          │
-y=444    │ All apps                                               │
-y=472    │ [       ][       ][  bottom fade scrim, 56 dp ]        │
+y=24   48│ AIRTEL XSTREAM                              9:45 PM      │48
+         │ Live TV                              Thursday, 26 Dec    │
+         │ Watch now · Continue Sun TV HD       ● Ethernet     [⚙] │
+y≈106    ├─ rows scroll under here ──────────────────────────────── │
+y≈130    │ Live TV                                                  │
+y≈169    │ [LIVE TV][ FAVS  ][ALL CH ][  755  ][  759  ][ 4…  ──▶ bleed
+y≈283    │ (Ask)(Put on Sun TV HD)(What's on now?)(Play Tamil…  ──▶
+y≈347    │ Continue                                                 │
+y≈386    │ [Sun TV ][YouTube][  453  ][Netflix][Hotstar]            │
+y≈500    │ My apps          [ bottom fade scrim, 56 dp ]            │
 ```
+
+Sections, in the user's order (Settings > Home layout > Sections, each can be hidden or moved):
+
+| Section | What it shows |
+|---|---|
+| Live TV | Live TV (resumes the last channel tuned from TV Home; "Watch now" until there is one), Favourites, All channels, then the favourite channels. One row that slides |
+| Assistant suggestions | An Ask chip (opens the assistant listening), then 3 or 4 requests ("Put on" the first named favourite, "What's on now?", "Play Tamil songs on YouTube", "Sleep in 30 minutes"). OK opens `AssistantActivity` with a String extra `request`. Chips are tiles 40 dp tall, zoom capped at 1.05 |
+| Continue | One row, newest first: channels tuned from TV Home (`Prefs.recentChannelTimes`) mixed with apps used from anywhere (`UsageStatsManager`, falling back to Home's own launch records). Airtel's own app is left out; its channels stand for it |
+| My apps | Pinned apps. Empty, it shows one Add apps tile that lists apps to pin |
+| All apps | Every launchable app not hidden, then a Hidden apps tile when any are hidden |
+
+Rows with nothing to show are hidden rather than holding a placeholder.
 
 Icon-only app tile: same 160×90 card, 40 dp icon centred, then 6 dp, then a 14 sp label, single line, ellipsized.
 
@@ -61,7 +74,8 @@ static final TimeInterpolator GLIDE = t -> (float) (1 - Math.exp(-7 * t) * Math.
 | Key repeat (`event.getRepeatCount() > 0`) | **≤ 90 ms** or snap; skip the shelf animation | linear |
 | Shelf text swap | fade out and move 12 dp in 100 ms, fade in in 180 ms | EASE |
 | Ambient glow colour | `ArgbEvaluator` over 360 ms; alpha dips to 0.35, then returns to 1 over 500 ms | EASE |
-| Theme switch | none: Home recreates when Settings closes; Settings redraws itself and Home's window background at once | – |
+| Theme switch | none: Home recreates when Settings closes, on the tile or gear that had focus and without the slide-in; Settings redraws itself and Home's window background as soon as the wallpaper is drawn | – |
+| First build | rows stay hidden until the first `loadHome` result (or 500 ms), then sections rise in 12 dp and fade in over 260 ms, 60 ms apart | EASE |
 
 Reduced motion (`Prefs.reducedMotion`) turns off every zoom, fade, slide and focus-driven smooth scroll (`setSmoothScrollingEnabled(false)` on every `ScrollView` and `HorizontalScrollView`).
 
@@ -76,7 +90,9 @@ Stock Android 14 ships **variable Roboto**. The families available are `sans-ser
 | Clock | 34 | 300 light, `setFontFeatureSettings("tnum")` | text | ≈ displaySmall 36 |
 | Date / greeting | 14 | 500 | textSecondary | titleSmall |
 | Shelf title | 28 | 500 | text | headlineMedium 28 |
-| Shelf meta | 14 | 400 | textSecondary | bodyMedium |
+| Shelf meta | 15 | 400 | textSecondary | bodyMedium |
+| Suggestion chip | 15 | 500 | text | labelLarge |
+| Idle clock / date | 96 / 20 | 300 light, tnum / 500 | text / textSecondary (light grey on light themes) | displayLarge |
 | Row title | 16 | 500, letterSpacing 0.02 | text at 85% (100% on light themes) | titleMedium 16/500 |
 | Tile label | 14 (min 12) | 500 | text | labelLarge |
 | Channel number | 24 | 700, tnum | text | headlineSmall |
@@ -148,16 +164,16 @@ Notes:
    - Show the channel number large in tabular digits, with the name below.
    - Tint each tile with a gradient whose hue comes from `name.hashCode()` (saturation and value fixed per theme), so channels are easy to tell apart.
    - Add a LIVE pill. Its dot pulses (alpha 1→0.4, 1.2 s) only on the focused tile.
-6. **Idle dim** (tvOS: "after a period of inactivity, out-of-focus content dims", [HIG Images](https://developer.apple.com/design/human-interface-guidelines/images)): after 30 s with no key press, fade unfocused rows to 0.4 and raise the glow. Any key restores them in 150 ms.
+6. **Idle dim** (tvOS: "after a period of inactivity, out-of-focus content dims", [HIG Images](https://developer.apple.com/design/human-interface-guidelines/images)): after 30 s with no key press, fade unfocused rows to 0.4 and raise the glow. Any key restores them in 150 ms. *Not built.* Built instead, off by default: the **idle clock** (Settings > Home layout). After 5, 10 or 30 minutes on Home with no key, Home dims under 85 % black with a 96 sp clock and the date, placed a little differently each time; the next key only wakes it.
 7. **Theme picker with live preview** using a flavour + accent model, as in Catppuccin ports:
    - Swatch cards render a miniature home: background, three tiles and the ring.
    - The second step picks an accent from the theme's own palette.
 8. **Customisation options**, stored in `SharedPreferences`, in the spirit of Projectivy's per-row styles and wallpaper brightness/blur controls and ATV Launcher Pro's 7 tile layouts and per-row backgrounds ([Projectivy](https://play.google.com/store/apps/details?id=com.spocky.projengmenu), [ATV Launcher Pro](https://play.google.com/store/apps/details?id=ca.dstudio.atvlauncher.pro)):
    - Corner radius: 0, 8, 12, 16 or 24.
-   - Focus style: ring, glass, halo or lift-only.
-   - 4, 5 or 6 columns.
-   - 12 h or 24 h clock.
-   - Glow on or off.
+   - Focus style: ring, glass, halo or lift-only. *Not built: ring and glow only.*
+   - 5, 6 or 7 columns (as built).
+   - 12 h or 24 h clock; Large, Compact or Hidden clock (as built).
+   - Glow Off, Low, Medium or High (as built).
    - Wallpaper image: bake the dim into a 1280×720 bitmap rather than using an overlay View. As built, the bitmap is screen-sized, and bright pictures get extra dim so text stays readable (§5).
 
 Wolf Launcher was not reviewed because its listing was unavailable.
@@ -178,14 +194,15 @@ Wolf Launcher was not reviewed because its listing was unavailable.
   - Make the theme gradient the `windowBackground` and give the root view no background.
   - Opaque banners get no card background behind them.
   - Don't use `ScrollView` fading edges, which call `saveLayer` every frame. Use one static scrim View at the bottom instead.
-- Banners:
-  - Load with `getDrawableForDensity(id, DENSITY_XXHIGH)` so the larger asset is used when present.
-  - Render once to the focused size: 176×99 dp = 352×198 px, about 280 KB in ARGB_8888, about 8 MB for 30 apps.
-  - Reject "banners" with an aspect ratio below 1.4, since square ones blur when cropped (CleanYourTV `isBannerShaped`).
-  - Free the cache in `onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)` and above.
-- Grid: `LinearLayout` rows of 5, or the framework's `android.widget.GridLayout` (not AndroidX), are fine for about 60 items. Build them once and rebuild only on package changes.
-- Focus memory: override `addFocusables` on each row. When `!hasFocus()` and the direction is up or down, add only the last-focused child.
-- Clock: update from an `ACTION_TIME_TICK` receiver, not a one-second `Handler`.
+- Off the main thread (as built): `HomeActivity.loadHome` runs on one background thread. It loads the channel list, the package scan, usage stats, Continue, My apps and All apps, and each app's art, then posts the lists back. Building tiles then decodes nothing. The main thread only looks channels up with `ChannelStore.peek`, which never queries; an empty channel list is kept 30 s before the provider is asked again.
+- Banners (as built):
+  - Loaded with `loadBanner` and drawn once into a bitmap when not one already. Each app's bitmap and glow colour are kept per package (`APP_ART`) across recreates, and dropped on that package's `PACKAGE_REPLACED` or `PACKAGE_CHANGED`.
+  - Not resized to the focused size, and the system's own drawable cache is not bypassed with `getDrawableForDensity`.
+  - "Banners" with an aspect ratio below 1.4 are rejected, since square ones blur when cropped (CleanYourTV `isBannerShaped`).
+- Grid: `LinearLayout` rows. The package scan is shared and kept until a package broadcast or 5 minutes. Each resume compares the new lists with what is shown and rebuilds only a section that changed.
+- Focus: rebuilt rows refocus the tile with the same tag. Home recreated after Settings refocuses the tile focused before. A section above the focus that changes height scrolls the focused tile back into view. The Home key from inside an app keeps the focus; pressed on Home, it goes back to the top row. *Not built:* per-row focus memory (override `addFocusables` on each row; when `!hasFocus()` and the direction is up or down, add only the last-focused child). UP and DOWN land on the nearest tile.
+- Wallpaper: patterns and pictures are drawn once at screen size. In Settings they are drawn on a background thread, only for the latest change. The Appearance preview scales the window's wallpaper rather than drawing another.
+- Clock: `TextClock`, which ticks once a minute itself.
 
 ## 8. Do / Don't
 

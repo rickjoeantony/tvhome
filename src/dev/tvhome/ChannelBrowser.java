@@ -2,7 +2,6 @@ package dev.tvhome;
 
 import android.app.Activity;
 import android.app.Dialog;
-import android.content.ComponentCallbacks2;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;

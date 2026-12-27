@@ -129,10 +129,8 @@ public class HomeActivity extends Activity {
     private int columns;
     private int tileWidth;
     private int tileHeight;
-    /** Tile insets and icons are sized for a 160x90 dp tile (5 columns) and scaled by this. */
+    /** Tile insets, icons and text are sized for a 160x90 dp tile (5 columns) and scaled by this and Prefs.uiScale. */
     private float tileScale;
-    /** The same for tile text: tile size times Prefs.uiScale. */
-    private float textScale;
 
     private AppStore appStore;
 
@@ -214,7 +212,6 @@ public class HomeActivity extends Activity {
         tileWidth = fit;
         tileHeight = tileWidth * 9 / 16;
         tileScale = tileHeight / (90 * dp) * uiScale;
-        textScale = tileHeight / (90 * dp) * uiScale;
         // The only full-screen layer: the root, the rows and the header draw no background.
         getWindow().setBackgroundDrawable(Wallpaper.background(this, theme));
 
@@ -920,7 +917,8 @@ public class HomeActivity extends Activity {
         if (!Prefs.recentChannels(this).isEmpty()) {
             String last = AirtelTv.lastChannel(this);
             Channel resumed = ChannelStore.peek(last);
-            liveDetail += "  ·  Continue  " + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
+            liveDetail += "  ·  Continue  "
+                    + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
         }
         StringBuilder shown = new StringBuilder(liveDetail).append('|');
         for (Channel channel : favourites) {
@@ -1977,7 +1975,7 @@ public class HomeActivity extends Activity {
 
     /** Tile text size: sp scaled to the tile, but never below 12 sp (or sp itself if smaller), times uiScale. */
     private float tsp(float sp) {
-        return Math.max(sp * textScale, Math.min(sp, 12) * Math.max(1f, uiScale));
+        return Math.max(sp * tileScale, Math.min(sp, 12) * Math.max(1f, uiScale));
     }
 
     /** Tile inset or icon size: dp scaled to the tile, in pixels. */
