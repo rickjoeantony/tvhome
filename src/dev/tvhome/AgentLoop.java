@@ -1340,6 +1340,7 @@ final class AgentLoop {
             case "ask_user":
             case "list_schedule":
             case "now_playing":
+            case "list_iptv_sources":
                 return true;
             default:
                 return false;

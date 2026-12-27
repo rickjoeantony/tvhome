@@ -1283,7 +1283,8 @@ final class SettingsDialog {
             if (label.length() > 0) {
                 label.append(' ');
             }
-            label.append(word.equals("tv") ? "TV" : label.length() == 0
+            boolean acronym = word.equals("tv") || word.equals("iptv");
+            label.append(acronym ? word.toUpperCase(Locale.ROOT) : label.length() == 0
                     ? Character.toUpperCase(word.charAt(0)) + word.substring(1) : word);
         }
         return label.length() == 0 ? name : label.toString();
