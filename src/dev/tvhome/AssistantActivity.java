@@ -547,12 +547,15 @@ public class AssistantActivity extends Activity {
         }
     }
 
-    /** Two soft notes on the media stream, made here so TV Home ships no sound file. */
+    /**
+     * Two soft notes, made here so TV Home ships no sound file. A sonification sound (same volume
+     * as media on a TV), so VoiceInput's check for a show still playing doesn't count the chime.
+     */
     private static void chime() {
         try {
             AudioTrack track = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build())
                     .setAudioFormat(new AudioFormat.Builder()

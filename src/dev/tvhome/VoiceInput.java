@@ -141,7 +141,7 @@ final class VoiceInput {
     private static volatile Object muteOwner;
     private static volatile String detectedLanguage = "";
     private static volatile long detectedAt;
-    private static List<String> keyterms;
+    private static List<String> keytermCache;
     private static long keytermsAt;
 
     private final Context context;
@@ -1154,8 +1154,8 @@ final class VoiceInput {
     /** Up to 50 names Saaras v4 should expect: the assistant's name, favourite and Tamil channels, apps. */
     private static synchronized List<String> keyterms(Context context) {
         long now = SystemClock.elapsedRealtime();
-        if (keyterms != null && now - keytermsAt < KEYTERMS_MS) {
-            return keyterms;
+        if (keytermCache != null && now - keytermsAt < KEYTERMS_MS) {
+            return keytermCache;
         }
         Map<String, String> terms = new LinkedHashMap<>();
         String name = AgentPrefs.assistantName(context);
@@ -1180,9 +1180,9 @@ final class VoiceInput {
             // no app list
         }
         List<String> list = new ArrayList<>(terms.values());
-        keyterms = list.size() > 50 ? new ArrayList<>(list.subList(0, 50)) : list;
+        keytermCache = list.size() > 50 ? new ArrayList<>(list.subList(0, 50)) : list;
         keytermsAt = now;
-        return keyterms;
+        return keytermCache;
     }
 
     private static void addTerm(Map<String, String> terms, String term) {
