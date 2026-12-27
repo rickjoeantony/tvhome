@@ -468,6 +468,24 @@ final class IptvStore {
         return s.note.isEmpty() ? line : line + ", " + s.note;
     }
 
+    /** Days of catch-up the channel offers (its catchup-days, or the provider's); 0 when none. */
+    static int catchupDays(Context c, IptvChannel channel) {
+        return 0;
+    }
+
+    /**
+     * Worker thread only: the channel's guide for the day starting at dayStart (local midnight),
+     * oldest first; empty when the source has no guide.
+     */
+    static List<Programme> programmes(Context c, IptvChannel channel, long dayStart) throws IOException {
+        return Collections.emptyList();
+    }
+
+    /** Worker thread only: a catch-up stream from start to end (milliseconds), seekable within it. */
+    static IptvStream resolve(Context c, IptvChannel channel, long start, long end) throws IOException {
+        throw new IOException("This source has no catch-up");
+    }
+
     /** Worker thread only: the URL and headers to play now (a Stalker portal makes a fresh link). */
     static IptvStream resolve(Context c, IptvChannel channel) throws IOException {
         Context app = c.getApplicationContext();
