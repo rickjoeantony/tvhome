@@ -3,21 +3,26 @@ package dev.tvhome;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.util.Log;
+import android.widget.Toast;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -107,11 +112,32 @@ final class AgentLoop {
     private String pendingDoneId;
     private Runnable pendingDone;
     private int utteranceSeq;
+    /** Runs when the reply waiting on pendingDoneId starts to sound. */
+    private Runnable pendingStart;
+    /** The utterance playing now, whose end gives the audio focus back. */
+    private String speakingId;
+    private long speakAskedAt;
+    /** A failed engine start is retried once; true while that retry is pending or running. */
+    private boolean ttsRetried;
+    /** Whether the TV has a voice for the language last applied (ttsKey). */
+    private boolean ttsVoiceFound = true;
+    private Locale lastReplyLocale;
+    private AudioFocusRequest speechFocus;
+    /** The cloud reply now: its pieces, clips synthesised ahead, the piece playing, the first one that failed. */
+    private List<String> cloudParts = new ArrayList<>();
+    private SarvamTts.Clip[] cloudClips;
+    private int cloudIndex;
+    private int cloudFailedAt = -1;
+    private String cloudId;
+    /** The utterance Sarvam failed on, so the TV's voice doesn't hand it back to Sarvam. */
+    private String cloudFailedId;
     private MediaPlayer cloudPlayer;
-    private File cloudFile;
-    private String cloudText;
-    private int cloudSeq;
+    private SarvamTts.Clip cloudClip;
+    private volatile int cloudSeq;
     private boolean cloudBusy;
+    /** Sarvam refused the key or the credit ran out: replies use the TV's voice until then. */
+    private long cloudBrokenUntil;
+    private String voiceReport = "";
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
     /** Spoken progress while a model run works, taken from the model's own line or the step. */
@@ -723,38 +749,51 @@ final class AgentLoop {
 
     // --- Speech ----------------------------------------------------------------------------------
 
+    private static final String VOICE_TAG = "TVHome.voice";
+    /** Cloud replies go in pieces: a short first one that comes back quickly, then longer ones. */
+    private static final int CLOUD_FIRST_CHARS = 120;
+    private static final int CLOUD_PIECE_CHARS = 500;
+    /** How long a refused Sarvam key or empty account keeps replies on the TV's voice. */
+    private static final long CLOUD_PAUSE_MS = 5 * 60 * 1000;
+
     /**
-     * Reads text aloud with the system TTS engine. Held here, not by the panel, so replies are
-     * spoken after it closes; released after a minute of silence. Main thread only.
+     * Reads text aloud with Sarvam's cloud voice or the system TTS engine, in a voice for the script
+     * the text is written in. Held here, not by the panel, so replies are spoken after it closes;
+     * the engine is released after three idle minutes. Main thread only.
      */
     void speak(String text) {
-        speak(text, null);
+        speak(text, null, null);
     }
 
     /** Speaks text, then runs onDone on the main thread when the final utterance finishes. */
     void speak(String text, Runnable onDone) {
-        if (text == null || text.trim().isEmpty()) {
+        speak(text, null, onDone);
+    }
+
+    /**
+     * Speaks text; onStart runs when its first audio plays, onDone when the last of it has played
+     * or it can't be spoken. A newer speak or stopSpeaking drops both.
+     */
+    void speak(String text, Runnable onStart, Runnable onDone) {
+        String clean = VoiceText.speakable(text);
+        if (clean.isEmpty()) {
             if (onDone != null) {
                 onDone.run();
             }
             return;
         }
-        prepareSpeech();
-        String id;
-        if (onDone != null) {
-            pendingDone = onDone;
-            pendingDoneId = "finish-" + (++utteranceSeq);
-            id = pendingDoneId;
-        } else {
-            pendingDone = null;
-            pendingDoneId = null;
-            id = "reply";
-        }
+        keepTts();
+        String id = "reply-" + (++utteranceSeq);
+        pendingDoneId = id;
+        pendingDone = onDone;
+        pendingStart = onStart;
+        speakAskedAt = SystemClock.elapsedRealtime();
+        lastReplyLocale = voiceLocale(clean);
         if (useCloudSpeech()) {
             stopLocalSpeechOnly();
-            sayCloud(text, id);
+            sayCloud(clean, id);
         } else {
-            sayLocal(text, id);
+            sayLocal(clean, id);
         }
     }
 
@@ -764,81 +803,127 @@ final class AgentLoop {
                 && !AgentPrefs.sarvamApiKey(app).isEmpty();
     }
 
+    /** A Sarvam key is set and Sarvam hasn't just refused it. */
+    private boolean cloudVoiceUsable() {
+        return AgentPrefs.speakReplies(app) && !AgentPrefs.sarvamApiKey(app).isEmpty()
+                && SystemClock.elapsedRealtime() >= cloudBrokenUntil;
+    }
+
+    /** One line on how the latest reply was spoken, for Settings > Test voice. */
+    String voiceReport() {
+        return voiceReport;
+    }
+
     /**
      * Starts the TTS engine early, while the panel listens or the model works, so the first word
-     * plays with the reply text instead of a second or two after it. Main thread only.
+     * plays with the reply text instead of a second or two after it. With the cloud voice too, as
+     * the fallback when Sarvam fails. Main thread only.
      */
     void prepareSpeech() {
         if (!AgentPrefs.speakReplies(app)) {
             return;
         }
-        main.removeCallbacks(ttsShutdown);
-        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
-        if (!useCloudSpeech()) {
-            prepareLocalSpeech();
+        prepareLocalSpeech();
+        if (tts != null && ttsReady && !isSpeaking()) {
+            applyVoice(preferredLocale()); // loads e.g. the Tamil voice once Sarvam heard Tamil
         }
     }
 
-    private void prepareLocalSpeech() {
+    private void keepTts() {
         main.removeCallbacks(ttsShutdown);
         main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+    }
+
+    private void prepareLocalSpeech() {
+        keepTts();
         if (tts != null) {
             return;
         }
         ttsReady = false;
         ttsKey = "";
-        tts = new TextToSpeech(app, status -> {
-            if (tts == null) {
-                return;
-            }
-            ttsReady = status == TextToSpeech.SUCCESS;
-            if (ttsReady) {
-                // Load the voice now, while the panel listens or the model works. Switching
-                // language at reply time made Google TTS load the en-in voice for 7 s first.
-                applyVoice(preferredLocale());
-                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override
-                    public void onStart(String utteranceId) {
-                    }
+        TextToSpeech[] engine = new TextToSpeech[1];
+        // Posted: a failed bind calls back inside the constructor, before engine[0] is set.
+        engine[0] = new TextToSpeech(app, status -> main.post(() -> ttsStarted(engine[0], status)));
+        tts = engine[0];
+    }
 
-                    @Override
-                    public void onDone(String utteranceId) {
-                        main.post(() -> utteranceDone(utteranceId));
+    private void ttsStarted(TextToSpeech engine, int status) {
+        if (engine != tts) {
+            return; // replaced or shut down meanwhile
+        }
+        if (status != TextToSpeech.SUCCESS) {
+            // Usual at boot or while Play updates the engine: start a new one next time, not never.
+            Log.w(VOICE_TAG, "The TV's speech engine didn't start (" + status + ")");
+            engine.shutdown();
+            tts = null;
+            ttsReady = false;
+            if (ttsPending != null && !ttsRetried) {
+                ttsRetried = true;
+                main.postDelayed(() -> {
+                    if (tts == null && ttsPending != null) {
+                        prepareLocalSpeech();
                     }
-
-                    @Override
-                    public void onError(String utteranceId) {
-                        main.post(() -> utteranceDone(utteranceId));
-                    }
-                });
-            }
-            if (ttsReady && ttsPending != null) {
-                String queued = ttsPending;
-                String id = ttsPendingId != null ? ttsPendingId : "reply";
+                }, 1500);
+            } else {
+                String id = ttsPendingId;
+                ttsRetried = false;
                 ttsPending = null;
                 ttsPendingId = null;
-                sayLocalNow(queued, id);
-            } else if (!ttsReady) {
-                ttsPending = null;
-                ttsPendingId = null;
-                pendingDone = null;
-                pendingDoneId = null;
+                if (id != null) {
+                    utteranceDone(id); // nothing will be heard: a waiting live handoff goes on
+                }
+            }
+            return;
+        }
+        ttsRetried = false;
+        ttsReady = true;
+        engine.setAudioAttributes(speechAttributes());
+        // Load the voice now, while the panel listens or the model works. Switching language at
+        // reply time made Google TTS load the en-in voice for 7 s first.
+        applyVoice(preferredLocale());
+        engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) {
+                main.post(() -> speechStarted(utteranceId));
+            }
+
+            @Override
+            public void onDone(String utteranceId) {
+                main.post(() -> utteranceDone(utteranceId));
+            }
+
+            @Override
+            public void onError(String utteranceId) {
+                main.post(() -> utteranceDone(utteranceId));
             }
         });
+        if (ttsPending != null) {
+            String queued = ttsPending;
+            String id = ttsPendingId != null ? ttsPendingId : "reply";
+            ttsPending = null;
+            ttsPendingId = null;
+            sayLocalNow(queued, id);
+        }
+    }
+
+    private static AudioAttributes speechAttributes() {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
     }
 
     /** Queues a line for the system TTS, starting the engine first if needed. */
     private void sayLocal(String text, String id) {
         cancelCloudSpeech();
-        main.removeCallbacks(ttsShutdown);
-        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
-        ttsPending = text;
-        ttsPendingId = id;
-        if (ttsReady) {
+        keepTts();
+        if (tts != null && ttsReady) {
             ttsPending = null;
             ttsPendingId = null;
             sayLocalNow(text, id);
         } else {
+            ttsPending = text;
+            ttsPendingId = id;
             prepareLocalSpeech();
         }
     }
@@ -851,99 +936,203 @@ final class AgentLoop {
         }
     }
 
-    /** Speaks a line through Sarvam Bulbul, falling back to the system voice on failure. */
+    /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
+    private void sayLocalNow(String text, String id) {
+        Locale locale = voiceLocale(text);
+        boolean found = applyVoice(locale);
+        if (!found && !id.equals(cloudFailedId) && cloudVoiceUsable() && !"en".equals(locale.getLanguage())) {
+            Log.i(VOICE_TAG, "No " + locale.toLanguageTag() + " voice on this TV; using Sarvam for it");
+            sayCloud(text, id);
+            return;
+        }
+        if (id.startsWith("reply-") && !id.equals(cloudFailedId)) {
+            voiceReport = "TV voice " + locale.toLanguageTag() + (found ? "" : ", but the TV has no voice for it");
+        }
+        // The engine rejects text over its limit (4000): long replies go in pieces, done on the last.
+        int max = Math.max(200, Math.min(3900, TextToSpeech.getMaxSpeechInputLength() - 100));
+        List<String> pieces = text.length() <= max ? Collections.singletonList(text)
+                : VoiceText.sentences(text, max, max);
+        holdFocus();
+        speakingId = id;
+        boolean queued = true;
+        for (int i = 0; i < pieces.size() && queued; i++) {
+            String pieceId = i == pieces.size() - 1 ? id : id + "#" + i;
+            queued = tts.speak(pieces.get(i), i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD,
+                    null, pieceId) == TextToSpeech.SUCCESS;
+        }
+        if (!queued) {
+            // The engine died after it started: a new one says this line, once.
+            Log.w(VOICE_TAG, "The TV's speech engine stopped answering; starting it again");
+            tts.shutdown();
+            tts = null;
+            ttsReady = false;
+            ttsKey = "";
+            if (!ttsRetried) {
+                ttsRetried = true;
+                sayLocal(text, id);
+            } else {
+                ttsRetried = false;
+                utteranceDone(id);
+            }
+        }
+    }
+
+    /** Speaks text through Sarvam Bulbul piece by piece, falling back to the system voice on failure. */
     private void sayCloud(String text, String id) {
         cancelCloudSpeech();
+        keepTts();
+        if (SystemClock.elapsedRealtime() < cloudBrokenUntil) {
+            cloudFailedId = id;
+            sayLocal(text, id);
+            return;
+        }
         int gen = ++cloudSeq;
         cloudBusy = true;
-        cloudText = text;
-        main.removeCallbacks(ttsShutdown);
-        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
         String key = AgentPrefs.sarvamApiKey(app);
         Locale locale = voiceLocale(text);
         String language = locale.toLanguageTag();
         String speaker = AgentPrefs.sarvamSpeaker(app, locale.getLanguage());
         float speed = AgentPrefs.voiceSpeed(app);
         float pitch = (AgentPrefs.voicePitch(app) - 1f) * 0.5f;
+        // A short first piece comes back quickly; the next is synthesised while it plays.
+        List<String> parts = VoiceText.sentences(text, CLOUD_FIRST_CHARS, CLOUD_PIECE_CHARS);
+        cloudParts = parts;
+        cloudClips = new SarvamTts.Clip[parts.size()];
+        cloudIndex = 0;
+        cloudFailedAt = -1;
+        cloudId = id;
+        if (id.startsWith("reply-")) {
+            voiceReport = "Sarvam " + SarvamTts.languageCode(language) + ", " + speaker;
+        }
         new Thread(() -> {
-            try {
-                byte[] wav = SarvamTts.synthesize(key, text, language, speaker, "bulbul:v4-flash",
-                        speed, pitch);
+            for (int i = 0; i < parts.size(); i++) {
                 if (gen != cloudSeq) {
                     return;
                 }
-                File file = new File(app.getCacheDir(), "voice-" + gen + ".wav");
-                try (FileOutputStream out = new FileOutputStream(file)) {
-                    out.write(wav);
+                int index = i;
+                try {
+                    SarvamTts.Clip clip = SarvamTts.clip(app, key, parts.get(i), language, speaker,
+                            "bulbul:v4-flash", speed, pitch);
+                    main.post(() -> cloudReady(gen, index, clip));
+                } catch (Exception e) {
+                    main.post(() -> cloudFailed(gen, index, e));
+                    return;
                 }
-                main.post(() -> {
-                    if (gen != cloudSeq) {
-                        file.delete();
-                        return;
-                    }
-                    playCloud(file, text, id, gen);
-                });
-            } catch (Exception e) {
-                Log.w(TAG, "Sarvam voice failed, using the system voice", e);
-                main.post(() -> {
-                    if (gen != cloudSeq) {
-                        return;
-                    }
-                    cloudBusy = false;
-                    cloudText = null;
-                    sayLocal(text, id); // falls back to the TV's own voice
-                });
             }
         }, "speech-sarvam").start();
     }
 
-    private void playCloud(File file, String text, String id, int gen) {
+    private void cloudReady(int gen, int index, SarvamTts.Clip clip) {
         if (gen != cloudSeq) {
-            file.delete();
+            clip.discard();
             return;
         }
-        releaseCloudPlayer();
+        cloudClips[index] = clip;
+        cloudAdvance(gen);
+    }
+
+    private void cloudFailed(int gen, int index, Exception e) {
+        if (gen != cloudSeq) {
+            return;
+        }
+        noteCloudFailure(e);
+        cloudFailedAt = index;
+        cloudAdvance(gen);
+    }
+
+    /**
+     * Plays the next piece once it's ready and nothing else plays. From a piece that failed on, the
+     * rest is read by the TV's voice; after the last, the reply is done.
+     */
+    private void cloudAdvance(int gen) {
+        if (gen != cloudSeq || cloudPlayer != null) {
+            return;
+        }
+        String id = cloudId;
+        if (cloudIndex >= cloudParts.size()) {
+            cloudDone(id);
+            return;
+        }
+        if (cloudFailedAt >= 0 && cloudIndex >= cloudFailedAt) {
+            String rest = String.join(" ", cloudParts.subList(cloudIndex, cloudParts.size()));
+            cloudFailedId = id;
+            sayLocal(rest, id);
+            return;
+        }
+        SarvamTts.Clip clip = cloudClips[cloudIndex];
+        if (clip != null) {
+            cloudClips[cloudIndex] = null;
+            playCloud(clip, gen, id);
+        }
+    }
+
+    private void playCloud(SarvamTts.Clip clip, int gen, String id) {
         MediaPlayer player = new MediaPlayer();
         cloudPlayer = player;
-        cloudFile = file;
+        cloudClip = clip;
         try {
-            player.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build());
-            player.setDataSource(file.getAbsolutePath());
+            player.setAudioAttributes(speechAttributes());
+            player.setDataSource(clip.file.getAbsolutePath());
             player.setOnCompletionListener(mp -> {
                 if (mp == cloudPlayer && gen == cloudSeq) {
-                    cloudDone(id);
+                    releaseCloudPlayer();
+                    cloudIndex++;
+                    cloudAdvance(gen);
                 }
             });
             player.setOnErrorListener((mp, what, extra) -> {
-                main.post(() -> {
-                    if (gen == cloudSeq) {
-                        cloudBusy = false;
-                        cloudText = null;
-                        sayLocal(text, id);
-                    }
-                });
+                if (mp == cloudPlayer && gen == cloudSeq) {
+                    Log.w(VOICE_TAG, "Sarvam clip didn't play (" + what + "/" + extra + ")");
+                    releaseCloudPlayer();
+                    cloudFailedAt = cloudIndex;
+                    cloudAdvance(gen);
+                }
                 return true;
             });
             player.prepare();
+            holdFocus();
+            speakingId = id;
             player.start();
+            if (cloudIndex == 0) {
+                speechStarted(id);
+            }
         } catch (Exception e) {
-            Log.w(TAG, "Couldn't play Sarvam voice, using the system voice", e);
-            cloudBusy = false;
-            cloudText = null;
+            Log.w(VOICE_TAG, "Couldn't play Sarvam voice, using the system voice", e);
             releaseCloudPlayer();
-            sayLocal(text, id);
+            cloudFailedAt = cloudIndex;
+            cloudAdvance(gen);
+        }
+    }
+
+    /**
+     * Remembers why Sarvam failed. A refused key or no credit skips Sarvam for a few minutes and says
+     * so once; no connection skips it for a minute, so every reply doesn't wait for the timeout.
+     */
+    private void noteCloudFailure(Exception e) {
+        int status = e instanceof SarvamTts.Failure ? ((SarvamTts.Failure) e).status : 0;
+        String reason = e instanceof SarvamTts.Failure ? e.getMessage()
+                : e instanceof SocketTimeoutException ? "Sarvam didn't answer in time"
+                : e instanceof IOException ? "Sarvam can't be reached" : "Sarvam voice failed";
+        if (e instanceof IOException) {
+            Log.w(VOICE_TAG, reason + "; using the TV's voice");
+        } else {
+            Log.w(VOICE_TAG, reason + "; using the TV's voice", e);
+        }
+        voiceReport = reason + "; used the TV's voice";
+        long pause = status == 401 || status == 402 || status == 403 ? CLOUD_PAUSE_MS
+                : status == 429 || status == 0 && e instanceof IOException ? 60_000 : 0;
+        if (pause > 0) {
+            cloudBrokenUntil = SystemClock.elapsedRealtime() + pause;
+        }
+        if (pause == CLOUD_PAUSE_MS) {
+            Toast.makeText(app, reason + ". Replies use the TV's voice for now", Toast.LENGTH_LONG).show();
         }
     }
 
     private void cloudDone(String id) {
         cloudBusy = false;
-        cloudText = null;
         releaseCloudPlayer();
-        main.removeCallbacks(ttsShutdown);
-        main.postDelayed(ttsShutdown, TTS_IDLE_MS);
+        keepTts();
         utteranceDone(id);
     }
 
@@ -966,18 +1155,26 @@ final class AgentLoop {
                 // already released
             }
         }
-        File file = cloudFile;
-        cloudFile = null;
-        if (file != null) {
-            file.delete();
+        SarvamTts.Clip clip = cloudClip;
+        cloudClip = null;
+        if (clip != null) {
+            clip.discard();
         }
     }
 
     private void cancelCloudSpeech() {
         cloudSeq++;
         cloudBusy = false;
-        cloudText = null;
         releaseCloudPlayer();
+        if (cloudClips != null) {
+            for (SarvamTts.Clip clip : cloudClips) {
+                if (clip != null) {
+                    clip.discard();
+                }
+            }
+            cloudClips = null;
+        }
+        cloudParts = new ArrayList<>();
     }
 
     private boolean isSpeaking() {
@@ -996,31 +1193,84 @@ final class AgentLoop {
         return tts != null && ttsReady && tts.isSpeaking();
     }
 
-    /** Fires the callback waiting for a final reply once its TTS utterance finishes. */
+    /** Ducks the show under speech: apps that honour audio focus turn down or pause. */
+    private void holdFocus() {
+        if (speechFocus != null) {
+            return;
+        }
+        speechFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(speechAttributes())
+                .build();
+        app.getSystemService(AudioManager.class).requestAudioFocus(speechFocus);
+    }
+
+    private void releaseFocus() {
+        if (speechFocus != null) {
+            app.getSystemService(AudioManager.class).abandonAudioFocusRequest(speechFocus);
+            speechFocus = null;
+        }
+    }
+
+    /** The first audio of an utterance: runs the reply's onStart once and logs the wait. */
+    private void speechStarted(String id) {
+        if (pendingDoneId == null || !(id.equals(pendingDoneId) || id.startsWith(pendingDoneId + "#"))
+                || pendingStart == null && speakAskedAt == 0) {
+            return;
+        }
+        if (speakAskedAt != 0) {
+            long waited = SystemClock.elapsedRealtime() - speakAskedAt;
+            speakAskedAt = 0;
+            Log.i(VOICE_TAG, "Reply audio after " + waited + " ms (" + voiceReport + ")");
+            voiceReport += String.format(Locale.ROOT, ", first audio %.1f s", waited / 1000f);
+        }
+        Runnable start = pendingStart;
+        pendingStart = null;
+        if (start != null) {
+            start.run();
+        }
+    }
+
+    /** Fires the callback waiting for a final reply once its last utterance finishes. */
     private void utteranceDone(String id) {
+        if (id.equals(speakingId)) {
+            speakingId = null;
+            releaseFocus();
+        }
         if (pendingDoneId != null && pendingDoneId.equals(id)) {
             Runnable done = pendingDone;
             pendingDone = null;
             pendingDoneId = null;
+            pendingStart = null;
             if (done != null) {
                 done.run();
             }
         }
     }
 
-    /** The language the next reply is likely to use: the chosen speech language, else the TV's. */
+    /**
+     * The language the next reply is likely in, to load its voice early: what Sarvam heard, else
+     * the last reply's, else the speech language, else the TV's.
+     */
     private Locale preferredLocale() {
+        String heard = VoiceInput.lastDetectedLanguage();
+        if (!heard.isEmpty()) {
+            return Locale.forLanguageTag(heard);
+        }
+        if (lastReplyLocale != null) {
+            return lastReplyLocale;
+        }
         String tag = AgentPrefs.speechLanguage(app);
         return tag.isEmpty() ? Locale.getDefault() : Locale.forLanguageTag(tag);
     }
 
-    private void applyVoice(Locale locale) {
+    /** Sets rate, pitch and a voice for locale; false when the TV has no voice for its language. */
+    private boolean applyVoice(Locale locale) {
         tts.setSpeechRate(AgentPrefs.voiceSpeed(app));
         tts.setPitch(AgentPrefs.voicePitch(app));
         String chosen = AgentPrefs.ttsVoice(app);
         String key = locale.toLanguageTag() + "|" + chosen;
         if (key.equals(ttsKey)) {
-            return;
+            return ttsVoiceFound;
         }
         boolean set = false;
         if (!chosen.isEmpty()) {
@@ -1040,39 +1290,54 @@ final class AgentLoop {
                 set = false;
             }
         }
-        if (!set && tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
-            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+        boolean found = set;
+        if (!set) {
+            found = tts.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE;
+            if (!found) {
+                tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+            }
         }
         ttsKey = key;
-    }
-
-    /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
-    private void sayLocalNow(String text, String utteranceId) {
-        applyVoice(voiceLocale(text));
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
+        ttsVoiceFound = found;
+        return found;
     }
 
     /**
-     * The speech language, or the TV's when none is set. A reply with only Latin letters (to a typed
-     * English request, say) gets the TV's voice too, rather than a Tamil or Hindi one reading English.
+     * The voice for text's own script, so a Tamil reply gets a Tamil voice whatever the speech
+     * language: the speech language when it matches the script (Marathi for Devanagari, say), else
+     * that script's language. Latin-only text gets English: the speech language's, else the TV's,
+     * else Indian English.
      */
     private Locale voiceLocale(String text) {
         String tag = AgentPrefs.speechLanguage(app);
-        boolean latinOnly = text.codePoints().noneMatch(cp -> Character.isLetter(cp)
-                && Character.UnicodeScript.of(cp) != Character.UnicodeScript.LATIN);
-        return tag.isEmpty() || latinOnly && !tag.startsWith("en") ? Locale.getDefault() : Locale.forLanguageTag(tag);
+        String script = VoiceText.scriptLanguage(text);
+        if (script != null) {
+            return tag.startsWith(script) ? Locale.forLanguageTag(tag) : new Locale(script, "IN");
+        }
+        if (tag.startsWith("en")) {
+            return Locale.forLanguageTag(tag);
+        }
+        Locale tv = Locale.getDefault();
+        return "en".equals(tv.getLanguage()) ? tv : new Locale("en", "IN");
     }
 
-    /** Before listening, so the microphone doesn't hear the last reply. */
+    /**
+     * Before listening, so the microphone doesn't hear the last reply. Also ends a pending Live
+     * conversation handoff, so BACK during a reply doesn't open the microphone after it.
+     */
     void stopSpeaking() {
         ttsPending = null;
         ttsPendingId = null;
         pendingDone = null;
         pendingDoneId = null;
+        pendingStart = null;
+        speakingId = null;
         cancelCloudSpeech();
         if (tts != null && ttsReady) {
             tts.stop();
         }
+        releaseFocus();
+        AssistantActivity.Relay.cancelHandoff();
     }
 
     /** Starts spoken progress for a model run; main thread only. */
@@ -1104,7 +1369,7 @@ final class AgentLoop {
         if (isSpeaking() || confirmation != null) {
             return;
         }
-        String line = progressLine(text);
+        String line = VoiceText.speakable(progressLine(text));
         if (line.isEmpty() || line.equals(lastProgress)) {
             return;
         }
@@ -1156,6 +1421,9 @@ final class AgentLoop {
         ttsPendingId = null;
         pendingDone = null;
         pendingDoneId = null;
+        pendingStart = null;
+        speakingId = null;
         cancelCloudSpeech();
+        releaseFocus();
     }
 }
