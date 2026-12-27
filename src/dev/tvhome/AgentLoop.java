@@ -45,7 +45,7 @@ final class AgentLoop {
     private static final String TAG = "TVHome";
     private static final long FOLLOW_UP_MS = 3 * 60 * 1000;
     private static final long CONFIRM_MS = 30 * 1000;
-    private static final long TTS_IDLE_MS = 60 * 1000;
+    private static final long TTS_IDLE_MS = 3 * 60 * 1000;
     /** Requests kept in the conversation, the current one included. */
     private static final int KEEP_REQUESTS = 4;
     /** Tool results from earlier steps are cut to this; the newest stay whole. */
@@ -90,6 +90,8 @@ final class AgentLoop {
 
     private TextToSpeech tts;
     private boolean ttsReady;
+    /** BCP-47 tag the current TTS connection is set to, so the same locale isn't loaded twice. */
+    private String ttsLocale = "";
     private String ttsPending;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
@@ -641,11 +643,17 @@ final class AgentLoop {
         main.postDelayed(ttsShutdown, TTS_IDLE_MS);
         if (tts == null) {
             ttsReady = false;
+            ttsLocale = "";
             tts = new TextToSpeech(app, status -> {
                 if (tts == null) {
                     return;
                 }
                 ttsReady = status == TextToSpeech.SUCCESS;
+                if (ttsReady) {
+                    // Load the voice now, while the panel listens or the model works. Switching
+                    // language at reply time made Google TTS load the en-in voice for 7 s first.
+                    applyVoice(preferredLocale());
+                }
                 if (ttsReady && ttsPending != null) {
                     say(ttsPending);
                 }
@@ -654,13 +662,29 @@ final class AgentLoop {
         }
     }
 
-    /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
-    private void say(String text) {
+    /** The language the next reply is likely to use: the chosen speech language, else the TV's. */
+    private Locale preferredLocale() {
+        String tag = AgentPrefs.speechLanguage(app);
+        return tag.isEmpty() ? Locale.getDefault() : Locale.forLanguageTag(tag);
+    }
+
+    private void applyVoice(Locale locale) {
         tts.setSpeechRate(AgentPrefs.voiceSpeed(app));
         tts.setPitch(AgentPrefs.voicePitch(app));
-        if (tts.setLanguage(voiceLocale(text)) < TextToSpeech.LANG_AVAILABLE) {
-            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+        String tag = locale.toLanguageTag();
+        if (tag.equals(ttsLocale)) {
+            return;
         }
+        if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
+            tts.setLanguage(Locale.getDefault()); // no voice for it on this TV
+            tag = Locale.getDefault().toLanguageTag();
+        }
+        ttsLocale = tag;
+    }
+
+    /** Speaks with the voice settings as they are now, so a change in Settings applies at once. */
+    private void say(String text) {
+        applyVoice(voiceLocale(text));
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply");
     }
 
@@ -694,6 +718,7 @@ final class AgentLoop {
         tts.shutdown();
         tts = null;
         ttsReady = false;
+        ttsLocale = "";
         ttsPending = null;
     }
 }

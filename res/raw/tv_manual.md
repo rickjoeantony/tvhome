@@ -593,9 +593,9 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.5, versionCode 7 (Kilo Code, OpenCode, extra voice-key
-  fallback, Assistant key bindings, hotkey capture and TTS prewarm; 2.4 was code 6, 2.3 code 5,
-  2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+- Installed on the TV: versionName 2.6, versionCode 8 (Kilo Code, OpenCode, extra voice-key
+  fallback, Assistant key bindings, hotkey capture and TTS voice preload; 2.5 was code 7, 2.4
+  code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -822,8 +822,11 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   `EXTRA_AUDIO_SOURCE_ENCODING`, `..._SAMPLING_RATE` and `..._CHANNEL_COUNT`. Nothing is lost while
   the model loads.
 - Reply speech starts with the reply text: `AgentLoop.prepareSpeech()` initializes TextToSpeech as
-  soon as the panel opens, listening starts or a run starts, and Relay.end() draws the text before
-  calling speak(). This removes the one-to-two second voice lag after the text appears (2.4).
+  soon as the panel opens, listening starts or a run starts, applies the speech-language voice once
+  the engine connects, and Relay.end() draws the text before calling speak(). Google TTS had been
+  loading the default en-US voice at init, then loading the selected en-IN voice for about 7 s at
+  reply time (V logs 2026-12-27 08:31: TTS dispatch 7.4 s after en-in pipeline start); preloading
+  the chosen locale during listening fixes that (2.6). The TTS connection is kept 3 minutes idle.
 - While listening it takes audio focus (`AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`, usage ASSISTANT) so
   players pause, and mutes STREAM_MUSIC 350 ms after the mic starts (after the 260 ms chime) for
   apps that ignore focus (CloudStream keeps playing). Both are released when the audio ends.
