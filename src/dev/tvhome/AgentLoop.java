@@ -59,6 +59,9 @@ final class AgentLoop {
             + " The user talks to you from across the room with the remote's voice button. You"
             + " control the TV through the tools.\n"
             + "- Act, don't explain: do what was asked with the tools, then say what you did.\n"
+            + "- When you call tools, first write one short natural sentence saying what you will do"
+            + " (for example \"Sure, let me open YouTube and search for lofi music.\"); it may be"
+            + " spoken as a progress update. If a tool fails and you retry, say so briefly.\n"
             + "- Prefer direct tools (tune_channel, launch_app, search_in_app, open_url,"
             + " media_control, set_volume) over pressing keys one at a time.\n"
             + "- After navigating or opening something, call get_screen to check where you are"
@@ -97,19 +100,14 @@ final class AgentLoop {
     private String ttsPending;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
-    /** Short spoken progress while a model run works; main thread only. */
-    private static final long PROGRESS_FIRST_MS = 6000;
+    /** Spoken progress while a model run works, taken from the model's own line or the step. */
+    private static final long PROGRESS_FIRST_MS = 7000;
     private static final long PROGRESS_EVERY_MS = 12000;
-    private static final String[] START_PHRASES = {"Sure, let me do it.", "Okay, on it.",
-            "Got it, let me check.", "Sure, one moment.", "Alright, let me try that."};
-    private static final String[] UPDATE_PHRASES = {"One moment, still working on it.",
-            "Let me try this.", "Almost there, thanks for waiting.",
-            "Still on it, sorry for the delay.", "Hmm, let me try another way."};
-    private static final String[] RETRY_PHRASES = {"That didn't work, let me try another way.",
-            "Hmm, let me try something else.", "Not quite, let me try this instead."};
-    private final java.util.Random random = new java.util.Random();
     private int progressRun = -1;
     private long lastProgressAt;
+    private String lastAction = "";
+    private String lastProgress = "";
+    private volatile boolean retryPending;
     private final Runnable progressTicker = new Runnable() {
         @Override
         public void run() {
@@ -118,7 +116,9 @@ final class AgentLoop {
                 return;
             }
             if (confirmation == null) {
-                speakProgress(UPDATE_PHRASES);
+                String line = lastAction.isEmpty() ? "One moment, still working on it."
+                        : "Still " + lowerFirst(stripEndDot(lastAction)) + ", one moment.";
+                speakProgressText(line);
             }
             main.postDelayed(this, PROGRESS_EVERY_MS);
         }
@@ -290,6 +290,30 @@ final class AgentLoop {
                     return;
                 }
                 messages.add(LlmClient.Message.assistant(reply.text, calls));
+                String action = describe(calls.get(0).name, calls.get(0).argsJson);
+                boolean retry = retryPending;
+                retryPending = false;
+                String progress = progressLine(reply.text);
+                if (progress.isEmpty()) {
+                    progress = retry ? "That didn't work, let me try another way."
+                            : action.isEmpty() ? "" : "Okay, " + lowerFirst(stripEndDot(action)) + ".";
+                }
+                if (!action.isEmpty()) {
+                    main.post(() -> {
+                        if (run == generation) {
+                            lastAction = action;
+                        }
+                    });
+                }
+                if (!progress.isEmpty()) {
+                    String line = progress;
+                    post(run, () -> listener.onStatus(line));
+                    main.post(() -> {
+                        if (run == generation && confirmation == null) {
+                            speakProgressText(line);
+                        }
+                    });
+                }
                 for (LlmClient.ToolCall call : calls) {
                     if (run != generation) {
                         return;
@@ -299,11 +323,7 @@ final class AgentLoop {
                     messages.add(result);
                     String resultText = result.text;
                     if (resultText != null && resultText.startsWith("Error")) {
-                        main.post(() -> {
-                            if (run == generation && confirmation == null) {
-                                speakProgress(RETRY_PHRASES);
-                            }
-                        });
+                        retryPending = true;
                     }
                     post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
                 }
@@ -781,7 +801,9 @@ final class AgentLoop {
             }
             progressRun = run;
             lastProgressAt = 0;
-            speakProgress(START_PHRASES);
+            lastAction = "";
+            lastProgress = "";
+            retryPending = false;
             main.removeCallbacks(progressTicker);
             main.postDelayed(progressTicker, PROGRESS_FIRST_MS);
         });
@@ -792,20 +814,44 @@ final class AgentLoop {
         main.removeCallbacks(progressTicker);
     }
 
-    /** Speaks one short progress phrase without cutting a phrase already playing or a confirm. */
-    private void speakProgress(String[] phrases) {
+    /** Speaks the model's own progress line or the real action, never cutting speech or a confirm. */
+    private void speakProgressText(String text) {
         if (!AgentPrefs.speakProgress(app) || !AgentPrefs.speakReplies(app)) {
             return;
         }
         if (tts == null || !ttsReady || tts.isSpeaking() || confirmation != null) {
             return;
         }
+        String line = progressLine(text);
+        if (line.isEmpty() || line.equals(lastProgress)) {
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (now - lastProgressAt < 2500) {
+        if (now - lastProgressAt < 1200) {
             return;
         }
         lastProgressAt = now;
-        say(phrases[random.nextInt(phrases.length)]);
+        lastProgress = line;
+        say(line);
+    }
+
+    private static String progressLine(String text) {
+        if (text == null) {
+            return "";
+        }
+        String flat = text.replaceAll("[*_`#>]+", "").replaceAll("\\s+", " ").trim();
+        if (flat.length() > 140) {
+            flat = flat.substring(0, 140).replaceAll("\\s+\\S*$", "") + ".";
+        }
+        return flat;
+    }
+
+    private static String lowerFirst(String text) {
+        return text.isEmpty() ? text : Character.toLowerCase(text.charAt(0)) + text.substring(1);
+    }
+
+    private static String stripEndDot(String text) {
+        return text.endsWith(".") ? text.substring(0, text.length() - 1) : text;
     }
 
     private void shutdownTtsWhenIdle() {
