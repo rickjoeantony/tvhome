@@ -1,2 +1,4 @@
 build*/
 tvhome.keystore
+*.apk
+libs/
