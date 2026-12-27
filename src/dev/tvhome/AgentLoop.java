@@ -157,6 +157,12 @@ final class AgentLoop {
     void run(String request, Listener listener) {
         cancel();
         prepareSpeech(); // warm the TTS engine while the model works so the reply speaks at once
+        if (isNewChat(request)) {
+            reset();
+            int run = generation;
+            post(run, () -> listener.onReply("Started a new chat."));
+            return;
+        }
         if (tools == null) {
             tools = new AgentTools(app);
             tools.setConfirm(this::confirm);
@@ -228,6 +234,33 @@ final class AgentLoop {
         if (worker != null) {
             worker.interrupt(); // ends a confirm or wait; an HTTP call finishes and is dropped
             worker = null;
+        }
+    }
+
+    /** True for short phrases that ask to clear the conversation and start over. */
+    static boolean isNewChat(String request) {
+        if (request == null) {
+            return false;
+        }
+        String s = request.toLowerCase(Locale.ROOT).replaceAll("[^a-z ]", " ")
+                .replaceAll("\\s+", " ").trim();
+        switch (s) {
+            case "new chat":
+            case "new chat please":
+            case "new conversation":
+            case "start a new chat":
+            case "start new chat":
+            case "start a new conversation":
+            case "clear chat":
+            case "clear the chat":
+            case "reset chat":
+            case "fresh chat":
+            case "forget this chat":
+            case "forget the chat":
+            case "start over":
+                return true;
+            default:
+                return false;
         }
     }
 

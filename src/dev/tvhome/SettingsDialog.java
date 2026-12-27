@@ -733,6 +733,15 @@ final class SettingsDialog {
         }
 
         groupLabel(rows, "Behaviour");
+        row(rows, null, "New chat", "Forget earlier requests and replies; the next request starts fresh",
+                null, () -> {
+                    AgentLoop.get(activity).reset();
+                    if (AgentService.instance() != null && AgentService.instance().overlay() != null) {
+                        AgentService.instance().overlay().hide();
+                    }
+                    testStatus = "Started a new chat";
+                    redraw.run();
+                });
         quietToggle(rows, "Send screenshots to the model", "Vision models see the screen; off keeps pictures on the TV",
                 AgentPrefs.sendScreenshots(activity), on -> AgentPrefs.setSendScreenshots(activity, on));
         quietToggle(rows, "Allow shell commands", "Lets the assistant run adb shell commands on this TV",

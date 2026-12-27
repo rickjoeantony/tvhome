@@ -617,13 +617,14 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.16, versionCode 18 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.17, versionCode 19 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
   selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
-  hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress and
-  screen-verified complex task rules; 2.15 was code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14,
-  2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4
-  code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  hold, reply voice picker, Gemini thought-signature round-trip, contextual spoken progress,
+  screen-verified complex task rules and New chat; 2.16 was code 18, 2.15 code 17, 2.14 code 16,
+  2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9,
+  2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -848,6 +849,13 @@ adb shell "am broadcast -n dev.tvhome/.AssistantConfigReceiver --es request 'wha
   to use a get_screen, act, get_screen loop for complex multi-step tasks (the Termux + nano + pkg
   install python + run hello world example is written out) and never claim opened/installed/written/
   done until the screen shows the result or verified output appears.
+- New chat (2.17): the assistant panel header has a small "New chat" pill; OK clears AgentLoop
+  history (cancel, reset, stopSpeaking, hide overlay), empties turns and the field, and returns to
+  the idle prompt with focus in the text field. Settings > Assistant > Behaviour also has a New chat
+  row (resets history, hides the status card, shows "Started a new chat"). Saying or typing "new
+  chat", "new conversation", "clear chat", "reset chat", "forget this chat", "start over" etc.
+  triggers `AgentLoop.isNewChat()`: inside the panel `submit()` calls startNewChat() and speaks
+  "Started a new chat."; other callers (broadcast/overlay) get Reply "Started a new chat.".
 - Tools: get_screen, press_key, click, click_text, type_text, scroll, launch_app, list_apps, open_url,
   search_in_app, tune_channel, list_channels, open_guide, set_volume, media_control, open_settings,
   adb_shell, wait, set_theme, read_tv_manual. press_key uses LocalAdb `input keyevent` when it is

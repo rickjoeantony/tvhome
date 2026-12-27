@@ -116,6 +116,7 @@ public class AssistantActivity extends Activity {
     private LinearLayout fieldPill;
     private EditText field;
     private TextView speakButton;
+    private TextView newChatButton;
     private TextView stopButton;
 
     private boolean motion;
@@ -543,6 +544,11 @@ public class AssistantActivity extends Activity {
         if (said.isEmpty()) {
             return;
         }
+        if (AgentLoop.isNewChat(said)) {
+            startNewChat();
+            AgentLoop.get(this).speak("Started a new chat.");
+            return;
+        }
         cancelListening();
         voiceState(VOICE_IDLE);
         hideKeyboard();
@@ -825,6 +831,7 @@ public class AssistantActivity extends Activity {
         TextView kicker = caps(name, theme.accentText);
         TextView model = text(AgentPrefs.model(this, AgentPrefs.provider(this)), 12, theme.textSecondary,
                 Typeface.DEFAULT);
+        newChatButton = newChatButton();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         LinearLayout header = new LinearLayout(this);
@@ -838,12 +845,18 @@ public class AssistantActivity extends Activity {
             LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
             titleParams.leftMargin = px(10);
             header.addView(titles, titleParams);
+            LinearLayout.LayoutParams newChatParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+            newChatParams.leftMargin = px(8);
+            header.addView(newChatButton, newChatParams);
             column.addView(header);
             panel.addView(column, new LinearLayout.LayoutParams(MATCH, 0, 1));
         } else {
             header.addView(kicker, new LinearLayout.LayoutParams(0, WRAP, 1));
             model.setMaxWidth(px(360));
             header.addView(model);
+            LinearLayout.LayoutParams newChatParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+            newChatParams.leftMargin = px(12);
+            header.addView(newChatButton, newChatParams);
             column.addView(header);
             LinearLayout body = new LinearLayout(this);
             LinearLayout.LayoutParams orbParams = new LinearLayout.LayoutParams(px(72), px(72));
@@ -1004,6 +1017,48 @@ public class AssistantActivity extends Activity {
         });
         fieldPill.addView(field, new LinearLayout.LayoutParams(0, WRAP, 1));
         return fieldPill;
+    }
+
+    /** The small header pill that forgets the conversation and keeps the panel open fresh. */
+    private TextView newChatButton() {
+        TextView button = text("New chat", 13, theme.accentText, MEDIUM);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(px(12), px(6), px(12), px(6));
+        button.setFocusable(true);
+        button.setClickable(true);
+        button.setDefaultFocusHighlightEnabled(false);
+        button.setBackground(buttonBackground());
+        button.setOnClickListener(v -> startNewChat());
+        return button;
+    }
+
+    /** Clears the conversation, stops any run or speech, and resets the panel to its prompt. */
+    private void startNewChat() {
+        if (confirmRow.getVisibility() == View.VISIBLE) {
+            AgentLoop.get(this).answerConfirm(false);
+        }
+        cancelListening();
+        AgentLoop loop = AgentLoop.get(this);
+        loop.reset();
+        loop.stopSpeaking();
+        AgentOverlay overlay = Relay.overlay();
+        if (overlay != null) {
+            overlay.hide();
+        }
+        earlier = loop.recentTurns();
+        request = null;
+        working = false;
+        heard = false;
+        confirmOnly = false;
+        confirmRow.setVisibility(View.GONE);
+        clearSteps();
+        showTurns();
+        showRequest(false);
+        field.setText("");
+        hideKeyboard();
+        idle(READY_HINT);
+        showPrompt();
+        takeFocus(field);
     }
 
     private TextView button(String label, Runnable onClick) {
