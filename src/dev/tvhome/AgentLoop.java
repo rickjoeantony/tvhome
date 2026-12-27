@@ -1177,7 +1177,8 @@ final class AgentLoop {
         cloudParts = new ArrayList<>();
     }
 
-    private boolean isSpeaking() {
+    /** A reply or progress line is being synthesised or played. Main thread. */
+    boolean isSpeaking() {
         if (cloudBusy) {
             return true;
         }

@@ -1403,6 +1403,11 @@ public class AssistantActivity extends Activity {
             this.live = live;
         }
 
+        /** True while a reply's end will reopen the microphone (Live conversation). */
+        static boolean handoffPending() {
+            return liveCancel != null;
+        }
+
         /** Cancels a pending Live conversation handoff (a manual open, BACK, or a new run). */
         static void cancelHandoff() {
             Runnable cancel = liveCancel;
