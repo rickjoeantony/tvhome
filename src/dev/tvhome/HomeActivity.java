@@ -58,9 +58,10 @@ import java.util.concurrent.Executors;
  *
  * Layout (DESIGN.md): a fixed header (the shelf naming whatever is focused, clock, network, settings)
  * over scrolling sections, in the order Prefs.sections gives: Live TV with the favourite channels
- * (Live TV, Favourites, All channels, then favourites), the assistant's suggestion chips, Continue
- * (recent channels and apps), My apps and all apps. An ambient glow behind the top of the screen
- * takes the focused tile's colour.
+ * (Live TV, Favourites, All channels, then Airtel favourites and IPTV ones), the assistant's
+ * suggestion chips, Continue (recent channels and apps), My apps and all apps. An ambient glow
+ * behind the top of the screen takes the focused tile's colour. IPTV channels play in TV Home's
+ * own player (IptvPlayer); the rows redraw when IptvStore says its sources or channels changed.
  *
  * The package scan, usage stats, channel list and app art are worked out on a background thread
  * and posted back, so returning to Home never waits on them; a section that is still empty stays
@@ -105,6 +106,17 @@ public class HomeActivity extends Activity {
         showRows();
     };
     private final Runnable idleClock = this::showIdleClock;
+    private final Runnable iptvChanged = () -> {
+        if (resumed && !isDestroyed()) {
+            reloadLive();
+            loadHome();
+        }
+    };
+    /** IptvStore may call this on any thread, and several times in a row while a list loads. */
+    private final Runnable iptvListener = () -> {
+        handler.removeCallbacks(iptvChanged);
+        handler.postDelayed(iptvChanged, 300);
+    };
     private final Rect onScreen = new Rect();
     /** Each section's rows, top to bottom. */
     private final List<LinearLayout> sectionRows = new ArrayList<>();
@@ -270,10 +282,13 @@ public class HomeActivity extends Activity {
         setContentView(root);
 
         listenForPackages();
+        IptvHooks.addListener(iptvListener);
+        IptvHooks.preload(this); // cached channel lists, off the main thread
     }
 
     @Override
     protected void onDestroy() {
+        IptvHooks.removeListener(iptvListener);
         if (packageReceiver != null) {
             unregisterReceiver(packageReceiver);
         }
@@ -914,6 +929,7 @@ public class HomeActivity extends Activity {
         // Names and logos only from a list already loaded: loadHome loads it off the main thread
         // and calls this again.
         List<Channel> favourites = FavouriteChannels.channelsNow(this);
+        List<Channel> iptvFavourites = iptvChannels(this, IptvStore.favourites(this));
         // The Live TV tile resumes the last channel tuned from TV Home; its name comes from
         // ChannelStore once Airtel has synced the list. Both are in the key so returning from a
         // tune rebuilds the row once. Before anything was tuned it would be Airtel's default.
@@ -929,6 +945,10 @@ public class HomeActivity extends Activity {
             shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl)
                     .append(',');
         }
+        for (Channel channel : iptvFavourites) {
+            shown.append(channel.iptv.key()).append('=').append(channel.name).append('=').append(channel.logoUrl)
+                    .append(',');
+        }
         if (shown.toString().equals(liveShown)) {
             return;
         }
@@ -936,9 +956,12 @@ public class HomeActivity extends Activity {
 
         List<View> tiles = new ArrayList<>();
         tiles.add(liveTile(liveDetail));
-        tiles.add(favouritesTile(favourites.size()));
+        tiles.add(favouritesTile(favourites.size() + iptvFavourites.size()));
         tiles.add(allChannelsTile());
         for (Channel channel : favourites) {
+            tiles.add(channelTile(channel, "channel:", "Favourite channel"));
+        }
+        for (Channel channel : iptvFavourites) {
             tiles.add(channelTile(channel, "channel:", "Favourite channel"));
         }
         fillRows(liveRows, tiles, tiles.size());
@@ -1002,21 +1025,39 @@ public class HomeActivity extends Activity {
     /**
      * A favourite channel: its logo on a plate, or else its number large in tabular digits, with
      * the name either way. Each is tinted with a hue from its name, so channels are easy to tell
-     * apart (DESIGN.md 6.5).
+     * apart (DESIGN.md 6.5). An IPTV channel names its source and plays in TV Home's player.
      */
     private TileView channelTile(Channel channel, String tagPrefix, String kind) {
         String number = channel.number;
+        IptvChannel iptv = channel.iptv;
         String title = channel.name.isEmpty() ? "Channel " + number : channel.name;
-        String detail = channel.name.isEmpty() ? CHANNEL_DETAIL : "Channel " + number + "  ·  " + CHANNEL_DETAIL;
+        String detail;
+        if (iptv != null) {
+            IptvSource source = IptvStore.source(this, iptv.sourceId);
+            detail = (source != null ? source.label() + "  ·  " : "") + CHANNEL_DETAIL;
+        } else {
+            detail = channel.name.isEmpty() ? CHANNEL_DETAIL : "Channel " + number + "  ·  " + CHANNEL_DETAIL;
+        }
         int hue = Color.HSVToColor(new float[]{Math.floorMod(title.hashCode(), 360), 0.55f, 0.75f});
-        TileView tile = tile(tagPrefix + number, theme.hueFill(hue), kind, title, detail,
-                () -> AirtelTv.tune(this, number));
+        TileView tile = tile(tagPrefix + (iptv != null ? iptv.key() : number), theme.hueFill(hue), kind, title,
+                detail, () -> {
+                    if (iptv != null) {
+                        IptvPlayer.play(this, iptv);
+                    } else {
+                        AirtelTv.tune(this, number);
+                    }
+                });
         tile.setGlow(hue);
         tile.setOnLongClickListener(v -> {
-            AppMenu.showChannel(this, number, title, () -> {
+            Runnable changed = () -> {
                 reloadLive();
                 loadHome();
-            });
+            };
+            if (iptv != null) {
+                ChannelBrowser.showIptvMenu(this, iptv, changed);
+            } else {
+                AppMenu.showChannel(this, number, title, changed);
+            }
             return true;
         });
         if (showLogos && channel.logoUrl != null) {
@@ -1096,6 +1137,19 @@ public class HomeActivity extends Activity {
         small.setIncludeFontPadding(false);
         corner(tile, big, Gravity.TOP | Gravity.START);
         corner(tile, small, Gravity.BOTTOM | Gravity.START);
+    }
+
+    /** The IPTV channels with these keys from enabled sources, in order; ones not loaded yet are left out. */
+    private static List<Channel> iptvChannels(Context context, List<String> keys) {
+        List<Channel> channels = new ArrayList<>();
+        for (String key : keys) {
+            IptvChannel channel = IptvStore.find(context, key);
+            IptvSource source = channel != null ? IptvStore.source(context, channel.sourceId) : null;
+            if (source != null && source.enabled) {
+                channels.add(new Channel(channel));
+            }
+        }
+        return channels;
     }
 
     /**
@@ -1222,8 +1276,8 @@ public class HomeActivity extends Activity {
     }
 
     /**
-     * Continue, newest first: channels tuned from TV Home and apps used from anywhere, max in all.
-     * Airtel's app is left out; its channels stand for it. On the worker.
+     * Continue, newest first: channels tuned from TV Home, IPTV channels watched and apps used from
+     * anywhere, max in all. Airtel's app is left out; its channels stand for it. On the worker.
      */
     private static List<ContinueItem> continueItems(Context context, AppStore store, int max) {
         List<ContinueItem> items = new ArrayList<>();
@@ -1231,6 +1285,9 @@ public class HomeActivity extends Activity {
             Channel channel = ChannelStore.peek(tuned.getKey());
             items.add(new ContinueItem(channel != null ? channel : new Channel(tuned.getKey(), "", "", null),
                     null, tuned.getValue()));
+        }
+        for (Channel watched : iptvChannels(context, IptvStore.recent(context))) {
+            items.add(new ContinueItem(watched, null, IptvHooks.watchedAt(context, watched.iptv.key())));
         }
         for (AppStore.Recent used : store.recent(max + 1)) {
             if (!AirtelTv.PACKAGE.equals(used.app.packageName)) {
@@ -1253,7 +1310,8 @@ public class HomeActivity extends Activity {
                     shown.append(item.app.packageName).append('=').append(item.app.label);
                 } else {
                     Channel channel = item.channel;
-                    shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl);
+                    shown.append(channel.iptv != null ? channel.iptv.key() : channel.number).append('=')
+                            .append(channel.name).append('=').append(channel.logoUrl);
                 }
                 shown.append(',');
             }

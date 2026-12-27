@@ -29,7 +29,8 @@ import java.util.function.Consumer;
 /**
  * The channel browser's Search tab: a themed search field that opens the system TV keyboard
  * (the default leanback IME chosen in Android settings), with live matches shown as the same
- * logo cards as the rest of the channel grid. Typing filters as you go; Search/Done or DOWN
+ * logo cards as the rest of the channel grid: Airtel's first, then every enabled IPTV source's,
+ * each tagged with its source. Typing filters as you go; Search/Done or DOWN
  * moves into the cards, where OK watches and holding OK toggles a favourite. UP from the first
  * row returns to the field, and BACK with the keyboard closed clears the query, then leaves.
  */
@@ -39,6 +40,8 @@ final class ChannelSearch {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private static final int MAX_QUERY = 24;
+    /** IPTV matches shown at most: a short query can match thousands in a big playlist. */
+    private static final int MAX_IPTV = 500;
 
     private final Activity activity;
     private final Theme theme;
@@ -47,7 +50,6 @@ final class ChannelSearch {
     private final Runnable onTabs;
     private final Consumer<String> onSubtitle;
     private final float dp;
-    private final int total;
 
     final LinearLayout root;
     private LinearLayout pill;
@@ -69,7 +71,6 @@ final class ChannelSearch {
         this.onTabs = onTabs;
         this.onSubtitle = onSubtitle;
         dp = activity.getResources().getDisplayMetrics().density;
-        total = ChannelStore.all(activity).size();
 
         root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -79,6 +80,7 @@ final class ChannelSearch {
 
         FrameLayout resultsFrame = new FrameLayout(activity);
         grid = new ChannelGrid(activity, onTune, onToggleFavourite);
+        grid.setShowSources(true);
         resultsFrame.addView(grid, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         emptyView = new TextView(activity);
@@ -137,9 +139,15 @@ final class ChannelSearch {
         boolean gridHadFocus = grid.hasFocus();
         results.clear();
         results.addAll(ChannelStore.search(activity, query));
+        if (!query.isEmpty()) {
+            List<IptvChannel> iptv = IptvStore.search(activity, query);
+            for (int i = 0; i < Math.min(iptv.size(), MAX_IPTV); i++) {
+                results.add(new Channel(iptv.get(i)));
+            }
+        }
         grid.setChannels(results, 0);
         if (query.isEmpty()) {
-            emptyView.setText("Search " + total + " channels by name or number.\n"
+            emptyView.setText("Search " + total() + " channels by name or number.\n"
                     + "Start typing on the TV keyboard.");
         } else if (results.isEmpty()) {
             emptyView.setText("No channels match “" + query + "”.\nTry a shorter name or a channel number.");
@@ -151,6 +159,17 @@ final class ChannelSearch {
             focusEdit();
         }
         onSubtitle.accept(subtitle());
+    }
+
+    /** Airtel's channels and every enabled IPTV source's loaded ones. */
+    private int total() {
+        int total = ChannelStore.all(activity).size();
+        for (IptvSource source : IptvStore.sources(activity)) {
+            if (source.enabled) {
+                total += IptvStore.channels(activity, source.id).size();
+            }
+        }
+        return total;
     }
 
     /** Redraws the favourite stars after they change. */

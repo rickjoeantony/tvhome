@@ -66,6 +66,10 @@ final class ChannelGrid extends FrameLayout {
 
     private List<Channel> channels = Collections.emptyList();
     private Set<String> favourites;
+    /** IPTV favourites by IptvChannel.key(). */
+    private Set<String> iptvFavourites;
+    /** Search results: IPTV cards name their source in the logo band. */
+    private boolean showSources;
     /** The focused card, or the one focus returns to. */
     private int index;
     /** The grid row at the top of the screen. */
@@ -81,6 +85,7 @@ final class ChannelGrid extends FrameLayout {
         motion = !Prefs.reducedMotion(context);
         logos = Prefs.showChannelLogos(context);
         favourites = new HashSet<>(FavouriteChannels.numbers(context));
+        iptvFavourites = new HashSet<>(IptvStore.favourites(context));
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
         dp = metrics.density;
         int side = px(SIDE_DP);
@@ -135,12 +140,20 @@ final class ChannelGrid extends FrameLayout {
     /** Redraws the stars after favourites change. */
     void refreshFavourites() {
         favourites = new HashSet<>(FavouriteChannels.numbers(getContext()));
+        iptvFavourites = new HashSet<>(IptvStore.favourites(getContext()));
         for (Row row : rows) {
             for (Card card : row.cards) {
-                card.star.setVisibility(card.channel != null && favourites.contains(card.channel.number)
-                        ? VISIBLE : GONE);
+                card.star.setVisibility(card.channel != null && isFavourite(card.channel) ? VISIBLE : GONE);
             }
         }
+    }
+
+    void setShowSources(boolean show) {
+        showSources = show;
+    }
+
+    private boolean isFavourite(Channel channel) {
+        return channel.iptv != null ? iptvFavourites.contains(channel.iptv.key()) : favourites.contains(channel.number);
     }
 
     @Override
@@ -273,12 +286,15 @@ final class ChannelGrid extends FrameLayout {
         }
         Channel channel = channels.get(i);
         card.view.setVisibility(VISIBLE);
-        card.star.setVisibility(favourites.contains(channel.number) ? VISIBLE : GONE);
+        card.star.setVisibility(isFavourite(channel) ? VISIBLE : GONE);
         if (channel == card.channel) {
             return;
         }
         card.channel = channel;
-        card.view.setContentDescription(channel.number + " " + channel.name);
+        String source = showSources && channel.iptv != null ? sourceLabel(channel.iptv.sourceId) : null;
+        card.source.setText(source);
+        card.source.setVisibility(source != null ? VISIBLE : GONE);
+        card.view.setContentDescription(channel.number + " " + channel.name + (source != null ? ", " + source : ""));
         card.placeholder.setText(channel.number);
         card.placeholder.setVisibility(VISIBLE);
         card.badge.setText(channel.number);
@@ -289,6 +305,11 @@ final class ChannelGrid extends FrameLayout {
         int hue = Color.HSVToColor(new float[]{Math.floorMod(key.hashCode(), 360), 0.42f, 0.72f});
         card.band.setColor(Theme.blend(logoFill, hue, theme.light ? 0.12f : 0.20f));
         LogoCache.into(card.logo, logos ? channel.logoUrl : null, card.hidePlaceholder);
+    }
+
+    private String sourceLabel(String sourceId) {
+        IptvSource source = IptvStore.source(getContext(), sourceId);
+        return source != null ? source.label() : "IPTV";
     }
 
     private Row rowShowing(int r) {
@@ -338,6 +359,8 @@ final class ChannelGrid extends FrameLayout {
         /** The number, large, until the logo arrives (or for good, offline or without one). */
         final TextView placeholder;
         final TextView star;
+        /** The IPTV source's name, top left, in search results. */
+        final TextView source;
         final TextView badge;
         final TextView name;
         final Runnable hidePlaceholder;
@@ -390,6 +413,15 @@ final class ChannelGrid extends FrameLayout {
             starParams.setMargins(0, px(6), px(6), 0);
             view.addView(star, starParams);
 
+            source = text(12, theme.text, MEDIUM);
+            source.setPadding(px(6), px(2), px(6), px(2));
+            source.setBackground(roundedFill(Theme.blend(theme.surface, theme.text, 0.10f)));
+            source.setMaxWidth(cardWidth - px(40)); // clear of the star
+            source.setVisibility(GONE);
+            LayoutParams sourceParams = new LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.START);
+            sourceParams.setMargins(px(6), px(6), 0, 0);
+            view.addView(source, sourceParams);
+
             LinearLayout caption = new LinearLayout(context);
             caption.setOrientation(LinearLayout.HORIZONTAL);
             caption.setGravity(Gravity.CENTER_VERTICAL);
@@ -410,6 +442,13 @@ final class ChannelGrid extends FrameLayout {
             caption.addView(name, nameParams);
             view.addView(caption, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(LABEL_HEIGHT_DP),
                     Gravity.BOTTOM));
+        }
+
+        private GradientDrawable roundedFill(int colour) {
+            GradientDrawable fill = new GradientDrawable();
+            fill.setColor(colour);
+            fill.setCornerRadius(px(Math.min(theme.cornerRadiusDp, 5)));
+            return fill;
         }
 
         private TextView text(int sizeSp, int colour, Typeface typeface) {

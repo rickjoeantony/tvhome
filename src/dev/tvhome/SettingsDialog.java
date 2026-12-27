@@ -56,6 +56,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -156,6 +157,11 @@ final class SettingsDialog {
     private static final String[] CORNER_NAMES = {"Bottom right", "Bottom left", "Top right", "Top left"};
     private static final int[] HOLD_SECONDS = {4, 8, 15, 30, 60, 0};
     private static final String[] HOLD_NAMES = {"4 s", "8 s", "15 s", "30 s", "60 s", "Until next request"};
+    private static final String[] IPTV_TYPES = {IptvSource.M3U, IptvSource.XTREAM, IptvSource.STALKER};
+    /** IPTV source page titles by type; "New " in front while one is being added. */
+    private static final String[] IPTV_TYPE_TITLES = {"M3U playlist", "Xtream Codes account", "Stalker portal"};
+    private static final String[] IPTV_PLAYER_NAMES = {"Auto", "Built-in", "VLC", "Kodi"};
+    private static final String IPTV_EASIER = "Easier from a computer: tools/iptv-config.sh";
     /** Model rows drawn at most: OpenRouter lists over 300 models, and each row is a few views. */
     private static final int MAX_MODELS = 300;
 
@@ -206,6 +212,15 @@ final class SettingsDialog {
     private VoiceInput voiceTest;
     private String voiceTestStatus;
     private String voiceSampleStatus;
+    /** IPTV pages: the saved source being edited, or a new one not saved yet (then iptvId is null). */
+    private String iptvId;
+    private IptvSource iptvDraft;
+    /** The last Refresh of the source being edited failed with this, or null. */
+    private String iptvError;
+    /** The source a Refresh from here is loading, or null. */
+    private String iptvLoading;
+    /** Extra headers page: the header being edited, null when adding one. */
+    private String iptvHeader;
 
     private static volatile SettingsDialog openSettings;
     /** Draws pattern and picture wallpapers off the main thread, one at a time. */
@@ -225,6 +240,16 @@ final class SettingsDialog {
             return;
         }
         new SettingsDialog(activity, onChanged).open();
+    }
+
+    /** Opens settings at IPTV sources: the channel browser's Manage IPTV sources. */
+    static void openIptvSources(Activity activity, Runnable onChanged) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        SettingsDialog settings = new SettingsDialog(activity, onChanged);
+        settings.open();
+        settings.showIptvSources();
     }
 
     /** Closes settings if they are showing (the Home key calls this). */
@@ -314,6 +339,8 @@ final class SettingsDialog {
         groupLabel(rows, "Home");
         link(rows, "Home layout", "Rows, tiles and clock", "", this::showLayout);
         link(rows, "Motion", "Focus zoom, glow and animation", "", this::showMotion);
+        groupLabel(rows, "TV channels");
+        link(rows, "IPTV sources", iptvSummary(), "", this::showIptvSources);
         groupLabel(rows, "Assistant");
         link(rows, "Assistant", assistantSummary(), "", this::showAssistant);
         groupLabel(rows, "System");
@@ -1959,6 +1986,453 @@ final class SettingsDialog {
         });
     }
 
+    // --- IPTV sources ----------------------------------------------------------------------------
+    // Saved by IptvStore in its own preferences, never in the settings backup: URLs, passwords and
+    // MACs are credentials. Field names are IptvConfigReceiver's, which also parses the text.
+
+    private String iptvSummary() {
+        List<IptvSource> sources = IptvStore.sources(activity);
+        if (sources.isEmpty()) {
+            return "Add M3U playlists, Xtream Codes accounts or Stalker portals";
+        }
+        int on = 0;
+        for (IptvSource source : sources) {
+            on += source.enabled ? 1 : 0;
+        }
+        return sources.size() + (sources.size() == 1 ? " source" : " sources")
+                + (on < sources.size() ? ", " + on + " on" : "");
+    }
+
+    private void showIptvSources() {
+        LinearLayout rows = page("IPTV sources", this::showIptvSources, this::showMain);
+        iptvDraft = null;
+        for (IptvSource source : IptvStore.sources(activity)) {
+            String status = source.id.equals(iptvLoading) ? "Loading…" : IptvStore.status(activity, source.id);
+            link(rows, source.label(), status.isEmpty() ? null : status,
+                    source.enabled ? IPTV_TYPE_TITLES[indexOf(IPTV_TYPES, source.type)].split(" ")[0] : "Off", () -> {
+                        iptvId = source.id;
+                        iptvError = null;
+                        focusByPage.remove(iptvTitle(source)); // another source's row
+                        showIptvSource();
+                    });
+        }
+        link(rows, "Add source", "M3U playlist, Xtream Codes account or Stalker portal", "", this::showIptvAdd);
+        rows.addView(line("Sources show in the channel browser: press Menu there, or OK on its title, to switch."
+                + " Their channels play in TV Home's own player, or in VLC or Kodi.", 14, theme.textSecondary));
+        rows.addView(line(IPTV_EASIER + " add-m3u NAME URL, add-xtream NAME SERVER USER PASS or add-stalker NAME"
+                + " PORTAL MAC.", 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void showIptvAdd() {
+        LinearLayout rows = page("Add source", this::showIptvAdd, this::showIptvSources);
+        String[] details = {"A playlist link: .m3u, .m3u8 or a panel's get.php",
+                "A server URL with a username and password", "A portal URL and a MAC address, like a MAG box"};
+        for (int i = 0; i < IPTV_TYPES.length; i++) {
+            String type = IPTV_TYPES[i];
+            link(rows, IPTV_TYPE_TITLES[i], details[i], "", () -> {
+                iptvDraft = new IptvSource();
+                iptvDraft.type = type;
+                if (IptvSource.STALKER.equals(type)) {
+                    iptvDraft.uaTemplate = "mag"; // what a portal expects unless told otherwise
+                }
+                iptvId = null;
+                iptvError = null;
+                focusByPage.remove(iptvTitle(iptvDraft));
+                showIptvSource();
+            });
+        }
+        rows.addView(line(IPTV_EASIER + " add-m3u NAME URL [--ua tivimate] [--referer URL] [--header 'Name: value']."
+                + " tools/iptv-config.sh uas lists the User-Agent templates.", 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    /** The new source, else the saved one being edited; null if it's gone. */
+    private IptvSource iptvSource() {
+        return iptvDraft != null ? iptvDraft : iptvId != null ? IptvStore.source(activity, iptvId) : null;
+    }
+
+    /** Saves a change to a saved source; a new one waits for Save and load channels. */
+    private void saveIptv(IptvSource source) {
+        if (source != iptvDraft) {
+            IptvStore.save(activity, source);
+            changed = true; // Home's Live TV and Continue rows
+        }
+    }
+
+    private String iptvTitle(IptvSource source) {
+        return (source == iptvDraft ? "New " : "") + IPTV_TYPE_TITLES[indexOf(IPTV_TYPES, source.type)];
+    }
+
+    /** One source's fields, its HTTP identity and player, then Save (new) or Refresh and Delete. */
+    private void showIptvSource() {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        boolean draft = source == iptvDraft;
+        LinearLayout rows = page(iptvTitle(source), this::showIptvSource, draft ? this::showIptvAdd : this::showIptvSources);
+        iptvLink(rows, "Name", source.name.isEmpty() ? null : source.name, "name");
+        String urlLabel = IptvSource.M3U.equals(source.type) ? "Playlist URL"
+                : IptvSource.XTREAM.equals(source.type) ? "Server URL" : "Portal URL";
+        iptvLink(rows, urlLabel, source.url.isEmpty() ? null : IptvConfigReceiver.shownUrl(source.url), "url");
+        if (IptvSource.STALKER.equals(source.type)) {
+            iptvLink(rows, "MAC address", source.mac.isEmpty() ? null : IptvConfigReceiver.maskedMac(source.mac), "mac");
+        }
+        if (!IptvSource.M3U.equals(source.type)) {
+            String optional = IptvSource.STALKER.equals(source.type) ? "Optional: " : "";
+            iptvLink(rows, "Username", source.username.isEmpty() ? optional + "Not set" : source.username, "username");
+            iptvLink(rows, "Password", source.password.isEmpty() ? optional + "Not set" : masked(source.password),
+                    "password");
+        }
+
+        groupLabel(rows, "How TV Home asks for it");
+        choiceRow(rows, "User-Agent", UserAgents.NAMES, indexOf(UserAgents.IDS, source.uaTemplate), i -> {
+            source.uaTemplate = UserAgents.IDS[i];
+            saveIptv(source);
+            redraw.run();
+        });
+        if (UserAgents.CUSTOM.equals(source.uaTemplate)) {
+            iptvLink(rows, "Custom User-Agent", source.userAgent.isEmpty() ? null : source.userAgent, "user_agent");
+        }
+        rows.addView(line("Sends " + UserAgents.forTemplate(source.uaTemplate, source.userAgent), 14,
+                theme.textSecondary));
+        iptvLink(rows, "Referer", source.referer.isEmpty() ? "None" : source.referer, "referer");
+        iptvLink(rows, "Origin", source.origin.isEmpty() ? "None" : source.origin, "origin");
+        int headers = source.extraHeaders.size();
+        link(rows, "Extra headers", headers == 0 ? "None" : String.join(", ", source.extraHeaders.keySet()),
+                String.valueOf(headers), this::showIptvHeaders);
+        if (IptvSource.STALKER.equals(source.type)) {
+            link(rows, "Advanced", "Serial number, device IDs and signature", "", this::showIptvIdentity);
+        }
+
+        groupLabel(rows, "Channels");
+        iptvLink(rows, "EPG URL", source.epgUrl.isEmpty() ? (IptvSource.M3U.equals(source.type)
+                ? "The playlist's own guide" : "The server's own guide") : IptvConfigReceiver.shownUrl(source.epgUrl),
+                "epg_url");
+        choiceRow(rows, "Player", IPTV_PLAYER_NAMES, indexOf(IptvConfigReceiver.PLAYERS, source.player), i -> {
+            source.player = IptvConfigReceiver.PLAYERS[i];
+            saveIptv(source);
+            redraw.run();
+        });
+        quietToggle(rows, "Only live channels", "Leave out films and series", source.liveOnly, on -> {
+            source.liveOnly = on;
+            saveIptv(source);
+        });
+        quietToggle(rows, "Show in the channel browser", null, source.enabled, on -> {
+            source.enabled = on;
+            saveIptv(source);
+        });
+
+        if (draft) {
+            row(rows, null, "Save and load channels", null, null, this::saveIptvDraft);
+            row(rows, null, "Cancel", null, null, this::showIptvAdd);
+            rows.addView(line(IPTV_EASIER + " add-" + source.type + ", with every field in one command.", 14,
+                    theme.textSecondary));
+        } else {
+            String status = source.id.equals(iptvLoading) ? "Loading…" : IptvStore.status(activity, source.id);
+            row(rows, null, "Refresh now", status.isEmpty() ? "Load the channel list again" : status, null, () -> {
+                refreshIptv(source.id);
+                redraw.run();
+            });
+            if (iptvError != null) {
+                rows.addView(line("Last refresh: " + iptvError, 14, theme.accentText));
+            }
+            row(rows, null, "Delete", "Remove this source and its channels", null, this::showIptvDelete);
+            rows.addView(line("Changes apply the next time the channels load. " + IPTV_EASIER + " set " + source.id
+                    + " FIELD VALUE (ls lists sources and their IDs).", 14, theme.textSecondary));
+        }
+        focus(rows, null);
+    }
+
+    /** A source field row: OK opens its text page; detail is its value, or Not set. */
+    private void iptvLink(LinearLayout rows, String label, String detail, String field) {
+        link(rows, label, detail == null ? "Not set" : detail, "", () -> showIptvField(field));
+    }
+
+    /** The text page for one field. Passwords and MACs start empty, so they never show on screen. */
+    private void showIptvField(String field) {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        boolean identity = field.equals("serial") || field.equals("device_id") || field.equals("device_id2")
+                || field.equals("signature");
+        boolean secret = field.equals("password") || field.equals("mac");
+        int text = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        int uri = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
+        String title;
+        String placeholder;
+        String initial;
+        String note;
+        int type = text;
+        switch (field) {
+            case "name":
+                title = "Source name";
+                placeholder = source.label().isEmpty() ? "For example: Tamil channels" : source.label();
+                initial = source.name;
+                note = "What the channel browser calls it. Empty uses the server's name.";
+                type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS;
+                break;
+            case "url":
+                title = IptvSource.M3U.equals(source.type) ? "Playlist URL"
+                        : IptvSource.XTREAM.equals(source.type) ? "Server URL" : "Portal URL";
+                placeholder = IptvSource.M3U.equals(source.type) ? "https://example.com/playlist.m3u"
+                        : IptvSource.XTREAM.equals(source.type) ? "http://example.com:8080" : "http://example.com/c/";
+                initial = source.url;
+                note = IptvSource.M3U.equals(source.type)
+                        ? "The playlist's full link. An Xtream panel's get.php link works too."
+                        : IptvSource.XTREAM.equals(source.type)
+                        ? "The server and port the provider gave, without player_api.php."
+                        : "The portal link as the provider gave it, often ending in /c/ or /stalker_portal/c/.";
+                type = uri;
+                break;
+            case "username":
+                title = "Username";
+                placeholder = "Your login";
+                initial = source.username;
+                note = IptvSource.STALKER.equals(source.type)
+                        ? "Only for portals that ask for a login as well as the MAC address." : "From your provider.";
+                break;
+            case "password":
+                title = "Password";
+                placeholder = source.password.isEmpty() ? "Type the password" : "Current password " + masked(source.password);
+                initial = "";
+                note = "Kept on this TV only, never in a settings backup. Leave the field empty to keep the current one.";
+                type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                break;
+            case "mac":
+                title = "MAC address";
+                placeholder = source.mac.isEmpty() ? "00:1A:79:XX:XX:XX"
+                        : "Current MAC " + IptvConfigReceiver.maskedMac(source.mac);
+                initial = "";
+                note = "Six pairs of hex digits, usually starting 00:1A:79, as your provider has it. Colons are"
+                        + " optional. Leave the field empty to keep the current one.";
+                type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                break;
+            case "user_agent":
+                title = "Custom User-Agent";
+                placeholder = "For example: TiviMate/5.3.3 (Android 14)";
+                initial = source.userAgent;
+                note = "The exact string your provider allows. Channels that set their own still send theirs.";
+                break;
+            case "referer":
+                title = "Referer";
+                placeholder = "https://example.com/";
+                initial = source.referer;
+                note = "Sent as the Referer header when the provider checks where requests come from.";
+                type = uri;
+                break;
+            case "origin":
+                title = "Origin";
+                placeholder = "https://example.com";
+                initial = source.origin;
+                note = "Sent as the Origin header, for providers that check it.";
+                type = uri;
+                break;
+            case "epg_url":
+                title = "EPG URL";
+                placeholder = "https://example.com/guide.xml.gz";
+                initial = source.epgUrl;
+                note = "An XMLTV guide (.xml or .xml.gz). Empty uses the one the playlist or server names.";
+                type = uri;
+                break;
+            case "serial":
+                title = "Serial number";
+                placeholder = "Not sent";
+                initial = source.serial;
+                note = "The MAG box's serial, from its System info.";
+                break;
+            case "device_id":
+                title = "Device ID";
+                placeholder = "Not sent";
+                initial = source.deviceId;
+                note = "Device ID 1 from the MAG box or another app the portal already knows.";
+                break;
+            case "device_id2":
+                title = "Device ID 2";
+                placeholder = "Not sent";
+                initial = source.deviceId2;
+                note = "Device ID 2, if the portal wants it.";
+                break;
+            default:
+                title = "Signature";
+                placeholder = "Not sent";
+                initial = source.signature;
+                note = "The signature the portal wants, if any.";
+                break;
+        }
+        Runnable parent = identity ? this::showIptvIdentity : this::showIptvSource;
+        LinearLayout rows = textEntry(title, placeholder, initial, type, value -> {
+            if (secret && value.isEmpty()) {
+                return; // keeps the current one
+            }
+            String error = IptvConfigReceiver.set(source, field, value);
+            if (error != null) {
+                Toast.makeText(activity, error, Toast.LENGTH_LONG).show();
+                return;
+            }
+            saveIptv(source);
+        }, () -> showIptvField(field), parent);
+        if (!secret && !initial.isEmpty() || field.equals("password") && !source.password.isEmpty()) {
+            row(rows, null, field.equals("password") ? "Remove password" : "Clear", null, null, () -> {
+                IptvConfigReceiver.set(source, field, "");
+                saveIptv(source);
+                parent.run();
+            });
+        }
+        rows.addView(line(note, 14, theme.textSecondary));
+        rows.addView(line(iptvEasier(source, field), 14, theme.textSecondary));
+    }
+
+    private String iptvEasier(IptvSource source, String field) {
+        String value = field.equals("headers") ? "'Name: value'" : "VALUE";
+        return IPTV_EASIER + (source == iptvDraft ? " add-" + source.type + " sets every field in one command."
+                : " set " + source.id + " " + field + " " + value);
+    }
+
+    private void showIptvHeaders() {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        LinearLayout rows = page("Extra headers", this::showIptvHeaders, this::showIptvSource);
+        for (Map.Entry<String, String> header : source.extraHeaders.entrySet()) {
+            String name = header.getKey();
+            link(rows, name, header.getValue(), "", () -> {
+                iptvHeader = name;
+                showIptvHeader();
+            });
+        }
+        link(rows, "Add header", "Cookie, X-Forwarded-For or any other the server wants", "", () -> {
+            iptvHeader = null;
+            showIptvHeader();
+        });
+        rows.addView(line("Sent with every playlist, guide and stream request. A channel's own headers win."
+                + " User-Agent, Referer and Origin have their own rows.", 14, theme.textSecondary));
+        rows.addView(line(iptvEasier(source, "headers"), 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    /** One header as "Name: value"; saving it under a new name replaces the old one. */
+    private void showIptvHeader() {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        String name = iptvHeader;
+        String initial = name == null ? "" : name + ": " + source.extraHeaders.get(name);
+        LinearLayout rows = textEntry("Header", "Name: value", initial,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, text -> {
+                    int colon = text.indexOf(':');
+                    if (text.isEmpty()) {
+                        return;
+                    }
+                    if (colon <= 0) {
+                        Toast.makeText(activity, "Write the header as Name: value", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    Map<String, String> headers = new LinkedHashMap<>(source.extraHeaders);
+                    if (name != null) {
+                        headers.remove(name);
+                    }
+                    headers.put(text.substring(0, colon).trim(), text.substring(colon + 1).trim());
+                    source.extraHeaders = headers;
+                    saveIptv(source);
+                }, this::showIptvHeader, this::showIptvHeaders);
+        if (name != null) {
+            row(rows, null, "Remove header", name, null, () -> {
+                Map<String, String> headers = new LinkedHashMap<>(source.extraHeaders);
+                headers.remove(name);
+                source.extraHeaders = headers;
+                saveIptv(source);
+                showIptvHeaders();
+            });
+        }
+        rows.addView(line("For example Cookie: session=abc123", 14, theme.textSecondary));
+        rows.addView(line(iptvEasier(source, "headers"), 14, theme.textSecondary));
+    }
+
+    /** Stalker's serial and device IDs, with the warning about portals that lock to the first ones. */
+    private void showIptvIdentity() {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        LinearLayout rows = page("Stalker identity", this::showIptvIdentity, this::showIptvSource);
+        rows.addView(line("Leave these empty unless the portal refuses without them. A portal remembers the first"
+                + " serial and device IDs it sees for a MAC, so made-up values can lock out the MAG box that"
+                + " MAC belongs to. Copy them from that box or from the provider.", 16, theme.text));
+        iptvLink(rows, "Serial number", source.serial.isEmpty() ? "Not sent" : source.serial, "serial");
+        iptvLink(rows, "Device ID", source.deviceId.isEmpty() ? "Not sent" : source.deviceId, "device_id");
+        iptvLink(rows, "Device ID 2", source.deviceId2.isEmpty() ? "Not sent" : source.deviceId2, "device_id2");
+        iptvLink(rows, "Signature", source.signature.isEmpty() ? "Not sent" : source.signature, "signature");
+        rows.addView(line(iptvEasier(source, "device_id"), 14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void showIptvDelete() {
+        IptvSource source = iptvSource();
+        if (source == null) {
+            showIptvSources();
+            return;
+        }
+        LinearLayout rows = page("Delete source", this::showIptvDelete, this::showIptvSource);
+        rows.addView(line("Delete " + source.label() + "? Its channels, favourites and recent channels go from"
+                + " TV Home. Add it again to get them back.", 16, theme.textSecondary));
+        View cancel = row(rows, null, "Cancel", null, null, this::showIptvSource);
+        row(rows, null, "Delete", null, null, () -> {
+            IptvStore.remove(activity, source.id);
+            changed = true;
+            iptvId = null;
+            showIptvSources();
+        });
+        focus(rows, cancel); // the safe choice
+    }
+
+    /** Saves the new source once it has what it needs, then loads its channels. */
+    private void saveIptvDraft() {
+        IptvSource source = iptvDraft;
+        String missing = IptvConfigReceiver.missing(source);
+        if (missing != null) {
+            Toast.makeText(activity, "Not saved: " + missing, Toast.LENGTH_LONG).show();
+            return;
+        }
+        IptvStore.save(activity, source); // gives it its id
+        changed = true;
+        iptvDraft = null;
+        iptvId = source.id;
+        refreshIptv(source.id);
+        showIptvSource();
+    }
+
+    private void refreshIptv(String id) {
+        iptvError = null;
+        iptvLoading = id;
+        IptvStore.refresh(activity, id, error -> {
+            if (id.equals(iptvLoading)) {
+                iptvLoading = null;
+            }
+            if (id.equals(iptvId)) {
+                iptvError = error;
+            }
+            changed = true;
+            // Only list pages: a text page would lose what is being typed.
+            IptvSource shown = iptvSource();
+            if (dialog.isShowing() && ("IPTV sources".equals(pageTitle)
+                    || shown != null && iptvTitle(shown).equals(pageTitle))) {
+                redraw.run();
+            }
+        });
+    }
+
     private boolean holdsAssistantRole() {
         if (Build.VERSION.SDK_INT >= 29) {
             RoleManager roles = activity.getSystemService(RoleManager.class);
@@ -2233,6 +2707,33 @@ final class SettingsDialog {
             case "Scheduled": return "Sleep timer, reminders and requests set for later";
             case "Test voice": return "Check the microphone, the recognizer and the reply voice";
             case "Delete skill": return "Remove a skill you added or the assistant learned";
+            case "IPTV sources": return "Playlists, Xtream Codes accounts and Stalker portals";
+            case "Add source": return "Pick the kind of IPTV service";
+            case "M3U playlist": return "A playlist link and how to fetch it";
+            case "Xtream Codes account": return "A server login and how to fetch its channels";
+            case "Stalker portal": return "A portal, its MAC address and how to fetch its channels";
+            case "New M3U playlist":
+            case "New Xtream Codes account":
+            case "New Stalker portal": return "Fill in the fields, then Save and load channels";
+            case "Source name": return "What the channel browser calls this source";
+            case "Playlist URL": return "Where the M3U playlist is";
+            case "Server URL": return "The Xtream Codes server's address";
+            case "Portal URL": return "The Stalker portal's address";
+            case "Username": return "The login your provider gave you";
+            case "Password": return "Kept on this TV only";
+            case "MAC address": return "The MAC your portal subscription is for";
+            case "Custom User-Agent": return "The exact User-Agent your provider allows";
+            case "Referer": return "Sent as the Referer header";
+            case "Origin": return "Sent as the Origin header";
+            case "EPG URL": return "An XMLTV guide for these channels";
+            case "Extra headers": return "Other headers sent with every request";
+            case "Header": return "One header, written Name: value";
+            case "Stalker identity": return "Serial and device IDs some portals ask for";
+            case "Serial number":
+            case "Device ID":
+            case "Device ID 2":
+            case "Signature": return "Copy it from the MAG box or your provider";
+            case "Delete source": return "Remove the source and its channels";
             default: return "";
         }
     }
