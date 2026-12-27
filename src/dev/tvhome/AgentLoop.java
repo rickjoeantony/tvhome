@@ -1294,6 +1294,8 @@ final class AgentLoop {
             }
             case "tune_channel": return "Tuning to " + or(arg(a, "channel", "number", "name", "query"), "a channel");
             case "list_channels": return "Looking up channels";
+            case "list_iptv_sources": return "Checking IPTV sources";
+            case "refresh_iptv": return "Reloading IPTV channels";
             case "list_apps": return "Checking installed apps";
             case "get_screen": return "Reading the screen";
             case "click": return "Selecting an item";

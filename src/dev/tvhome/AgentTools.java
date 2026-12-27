@@ -32,9 +32,11 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -43,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Pattern;
 
 /**
@@ -85,6 +88,13 @@ final class AgentTools {
             + " press), enter, delete, tab, red, green, yellow, blue";
     private static final String[] MEDIA_ACTIONS = {"play", "pause", "play_pause", "stop", "next",
             "previous", "rewind", "fast_forward"};
+    private static final String NO_IPTV = "No IPTV sources are set up. The user adds M3U playlists, Xtream Codes"
+            + " accounts or Stalker portals in TV Home Settings > IPTV sources.";
+    /** Channel names and groups come from the provider's playlist, which anyone can write. */
+    private static final String IPTV_TEXT = "an IPTV playlist";
+    private static final Pattern IPTV_SECRET = Pattern.compile(
+            "[a-zA-Z][a-zA-Z0-9+.-]*://\\S*|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}");
+    private static final int REFRESH_S = 60;
     private static final Map<String, Integer> KEYS = new HashMap<>();
     private static final Map<String, String> SETTINGS = new LinkedHashMap<>();
 
@@ -219,16 +229,33 @@ final class AgentTools {
                 "app", param("string", "App name or package."),
                 "query", param("string", "What to search for.")));
         tools.add(tool("tune_channel", "Tunes Airtel live TV to a channel by number or name (best"
-                        + " match). Live TV plays only in the Airtel TV app; this opens it.",
+                        + " match). Live TV plays only in the Airtel TV app; this opens it. A name Airtel"
+                        + " doesn't have is looked up in the user's IPTV sources and played from there. With"
+                        + " source or key it plays an IPTV channel in TV Home's player (or VLC or Kodi).",
                 required(),
                 "number", param("string", "Channel number, e.g. \"105\"."),
-                "name", param("string", "Channel name if the number is unknown, e.g. \"Star Sports 1\".")));
-        tools.add(tool("list_channels", "Lists Airtel live TV channels as \"number name [genre]\".",
+                "name", param("string", "Channel name if the number is unknown, e.g. \"Star Sports 1\"."),
+                "source", param("string", "airtel (default), an IPTV source's name or id, or all for"
+                        + " every IPTV source."),
+                "key", param("string", "An IPTV channel's key from list_channels; plays exactly that one.")));
+        tools.add(tool("list_channels", "Lists live TV channels: Airtel's as \"number name [genre]\", or with"
+                        + " source the user's IPTV channels as \"name · number · group · source · key\".",
                 required(),
                 "query", param("string", "Words to match in number, name or genre. Optional."),
                 "genre", param("string", "A genre such as News, Entertainment, Movies, Sports, Kids,"
                         + " Music, Regional, Devotional. Optional."),
+                "source", param("string", "airtel (default), an IPTV source's name or id from"
+                        + " list_iptv_sources, or all for Airtel and every IPTV source."),
+                "group", param("string", "IPTV group (category), e.g. Tamil or Sports. Optional."),
                 "limit", param("integer", "Most channels to list, 1 to 200. Default 40.")));
+        tools.add(tool("list_iptv_sources", "Lists the user's IPTV sources (M3U playlists, Xtream Codes"
+                        + " accounts, Stalker portals) with type, channel count and status. The user adds"
+                        + " and edits them in TV Home Settings > IPTV sources.",
+                required()));
+        tools.add(tool("refresh_iptv", "Loads an IPTV source's channel list again from its server and says"
+                        + " how many channels it has or why it failed. Can take a minute.",
+                required(),
+                "source", param("string", "Source name or id. Default: every enabled source.")));
         tools.add(tool("open_guide", "Opens the Airtel TV programme guide (what is on each channel).",
                 required()));
         tools.add(tool("set_volume", "Sets the TV box's media volume to a level, changes it by delta, or"
@@ -368,9 +395,15 @@ final class AgentTools {
             case "search_in_app":
                 return searchInApp(args.getString("app"), args.getString("query"));
             case "tune_channel":
-                return tuneChannel(string(args, "number"), string(args, "name"));
+                return tuneChannel(string(args, "number"), string(args, "name"), string(args, "source"),
+                        string(args, "key"));
             case "list_channels":
-                return listChannels(string(args, "query"), string(args, "genre"), args.optInt("limit", 40));
+                return listChannels(string(args, "query"), string(args, "genre"), string(args, "source"),
+                        string(args, "group"), args.optInt("limit", 40));
+            case "list_iptv_sources":
+                return listIptvSources();
+            case "refresh_iptv":
+                return refreshIptv(string(args, "source"));
             case "open_guide":
                 onMain(() -> AirtelTv.openGuide(context));
                 return settled("Opened the Airtel TV guide.", 1500);
@@ -945,10 +978,18 @@ final class AgentTools {
 
     // --- Live TV ---------------------------------------------------------------------------------
 
-    private String tuneChannel(String number, String name) throws Exception {
+    private String tuneChannel(String number, String name, String source, String key) throws Exception {
         if (!number.isEmpty() && !number.matches("\\d+")) {
             name = number; // a name passed as the number
             number = "";
+        }
+        if (!key.isEmpty()) {
+            IptvChannel iptv = IptvStore.find(context, key);
+            return iptv == null ? "Error: no IPTV channel has key " + key + ". Find it with list_channels and source."
+                    : playIptv(iptv, "", Collections.emptyList());
+        }
+        if (!source.isEmpty() && !source.equalsIgnoreCase("airtel")) {
+            return tuneIptv(source, number, name);
         }
         Channel channel;
         String others = "";
@@ -962,9 +1003,14 @@ final class AgentTools {
                 matches.add(0, named);
             }
             if (matches.isEmpty()) {
-                return ChannelStore.all(context).isEmpty()
-                        ? "Error: the channel list is unavailable, so tune by number."
-                        : "No channel matches \"" + name + "\". Try list_channels.";
+                boolean noList = ChannelStore.all(context).isEmpty();
+                List<IptvChannel> iptv = IptvStore.search(context, name);
+                if (!iptv.isEmpty()) {
+                    return playIptv(bestIptv(iptv, name), noList ? "Airtel's channel list is unavailable. "
+                            : "Not on Airtel. ", iptv);
+                }
+                return noList ? "Error: the channel list is unavailable, so tune by number."
+                        : "No channel matches \"" + name + "\" on Airtel or the IPTV sources. Try list_channels.";
             }
             channel = matches.get(0);
             StringBuilder more = new StringBuilder();
@@ -985,7 +1031,17 @@ final class AgentTools {
                 + " in Airtel TV." + others, 1500);
     }
 
-    private String listChannels(String query, String genre, int limit) {
+    private String listChannels(String query, String genre, String source, String group, int limit) {
+        if (source.isEmpty() || source.equalsIgnoreCase("airtel")) {
+            return listAirtel(query, genre, limit);
+        }
+        String iptv = listIptv(source, query, group.isEmpty() ? genre : group, limit);
+        return source.equalsIgnoreCase("all")
+                ? "Airtel: " + listAirtel(query, genre.isEmpty() ? group : genre, limit).trim() + "\nIPTV: " + iptv
+                : iptv;
+    }
+
+    private String listAirtel(String query, String genre, int limit) {
         List<Channel> all = ChannelStore.all(context);
         if (all.isEmpty()) {
             return "The channel list is unavailable (TV Home needs READ_TV_LISTINGS, or Airtel TV has not"
@@ -1031,6 +1087,287 @@ final class AgentTools {
             out.append("... ").append(list.size() - limit).append(" more: narrow with query or genre.");
         }
         return out.toString();
+    }
+
+    // --- IPTV ------------------------------------------------------------------------------------
+
+    private String tuneIptv(String source, String number, String name) throws Exception {
+        List<IptvSource> sources = new ArrayList<>();
+        String problem = iptvSources(source, sources);
+        if (problem != null) {
+            return problem;
+        }
+        if (!name.isEmpty()) {
+            List<IptvChannel> matches = inSources(IptvStore.search(context, name), sources);
+            return matches.isEmpty() ? "No IPTV channel matches \"" + name + "\" in " + names(sources)
+                    + ". Try list_channels with source." : playIptv(bestIptv(matches, name), "", matches);
+        }
+        if (number.isEmpty()) {
+            return "Error: give a channel number, name or key.";
+        }
+        for (IptvSource s : sources) {
+            for (IptvChannel channel : IptvStore.channels(context, s.id)) {
+                if (ChannelStore.normalize(channel.number).equals(ChannelStore.normalize(number))) {
+                    return playIptv(channel, "", Collections.emptyList());
+                }
+            }
+        }
+        return "No IPTV channel numbered " + number + " in " + names(sources) + ".";
+    }
+
+    /** Plays channel in TV Home's player, which hands what it can't play to VLC or Kodi. */
+    private String playIptv(IptvChannel channel, String note, List<IptvChannel> matches) throws Exception {
+        onMain(() -> IptvPlayer.play(context, channel));
+        taint(IPTV_TEXT);
+        Map<String, String> labels = iptvLabels();
+        StringBuilder text = new StringBuilder(note).append("Playing ").append(channel.name)
+                .append(channel.number.isEmpty() ? "" : ", " + channel.number + ",").append(" from ")
+                .append(labels.getOrDefault(channel.sourceId, "an IPTV source")).append('.');
+        for (int i = 0, shown = 0; i < matches.size() && shown < 4; i++) {
+            if (matches.get(i) != channel) {
+                text.append(shown++ == 0 ? " Other matches: " : "; ").append(iptvLine(matches.get(i), labels));
+            }
+        }
+        return settled(text.toString(), 1500);
+    }
+
+    /** The match named name (the HD twin unless it says SD), else the best match. */
+    private static IptvChannel bestIptv(List<IptvChannel> matches, String name) {
+        List<Channel> wrapped = new ArrayList<>(matches.size());
+        for (IptvChannel channel : matches) {
+            wrapped.add(new Channel(channel));
+        }
+        Channel named = ChannelStore.pick(wrapped, name);
+        return named != null ? named.iptv : matches.get(0);
+    }
+
+    private String listIptv(String source, String query, String group, int limit) {
+        List<IptvSource> sources = new ArrayList<>();
+        String problem = iptvSources(source, sources);
+        if (problem != null) {
+            return problem;
+        }
+        int loaded = 0;
+        for (IptvSource s : sources) {
+            loaded += IptvStore.channels(context, s.id).size();
+        }
+        if (loaded == 0) {
+            StringBuilder out = new StringBuilder("No channels loaded yet. Call refresh_iptv.");
+            for (IptvSource s : sources) {
+                String status = redact(IptvStore.status(context, s.id), s);
+                out.append('\n').append(sourceName(s)).append(status.isEmpty() ? "" : ": " + status);
+            }
+            return out.toString();
+        }
+        List<IptvChannel> list = new ArrayList<>();
+        if (!query.isEmpty()) {
+            list = inSources(IptvStore.search(context, query), sources);
+        } else {
+            for (IptvSource s : sources) {
+                list.addAll(IptvStore.channels(context, s.id));
+            }
+        }
+        if (!group.isEmpty()) {
+            Set<String> groups = new LinkedHashSet<>();
+            for (IptvSource s : sources) {
+                groups.addAll(IptvStore.groups(context, s.id));
+            }
+            Set<String> wanted = new HashSet<>();
+            for (String g : groups) {
+                if (g.equalsIgnoreCase(group)) {
+                    wanted.add(g);
+                }
+            }
+            if (wanted.isEmpty()) {
+                for (String g : groups) {
+                    if (g.toLowerCase(Locale.ROOT).contains(group.toLowerCase(Locale.ROOT))) {
+                        wanted.add(g);
+                    }
+                }
+            }
+            if (wanted.isEmpty()) {
+                List<String> some = new ArrayList<>(groups).subList(0, Math.min(40, groups.size()));
+                return "Unknown group \"" + group + "\". Groups: " + String.join(", ", some)
+                        + (groups.size() > some.size() ? ", ..." : "");
+            }
+            List<IptvChannel> inGroup = new ArrayList<>();
+            for (IptvChannel channel : list) {
+                if (wanted.contains(channel.group)) {
+                    inGroup.add(channel);
+                }
+            }
+            list = inGroup;
+        }
+        if (list.isEmpty()) {
+            return "No IPTV channels match.";
+        }
+        taint(IPTV_TEXT);
+        limit = Math.max(1, Math.min(200, limit));
+        Map<String, String> labels = iptvLabels();
+        StringBuilder out = new StringBuilder(list.size() + " IPTV channels (tune_channel with key plays one)\n");
+        for (int i = 0; i < Math.min(limit, list.size()); i++) {
+            out.append(iptvLine(list.get(i), labels)).append('\n');
+        }
+        if (list.size() > limit) {
+            out.append("... ").append(list.size() - limit).append(" more: narrow with query or group.");
+        }
+        return out.toString();
+    }
+
+    private String listIptvSources() {
+        List<IptvSource> sources = IptvStore.sources(context);
+        if (sources.isEmpty()) {
+            return NO_IPTV;
+        }
+        StringBuilder out = new StringBuilder(sources.size() + " IPTV sources\n");
+        for (IptvSource s : sources) {
+            String status = redact(IptvStore.status(context, s.id), s);
+            out.append(sourceName(s)).append(" · ").append(typeName(s.type)).append(" · ")
+                    .append(IptvStore.channels(context, s.id).size()).append(" channels")
+                    .append(s.enabled ? "" : " · turned off").append(status.isEmpty() ? "" : " · " + status)
+                    .append(" · id=").append(s.id).append('\n');
+        }
+        return out.toString().trim();
+    }
+
+    private String refreshIptv(String source) throws Exception {
+        List<IptvSource> sources = new ArrayList<>();
+        String problem = iptvSources(source.isEmpty() ? "all" : source, sources);
+        if (problem != null) {
+            return problem;
+        }
+        AtomicReferenceArray<String> errors = new AtomicReferenceArray<>(sources.size());
+        CountDownLatch done = new CountDownLatch(sources.size());
+        onMain(() -> {
+            for (int i = 0; i < sources.size(); i++) {
+                int at = i;
+                IptvStore.refresh(context, sources.get(i).id, error -> {
+                    errors.set(at, error == null ? "" : error);
+                    done.countDown();
+                });
+            }
+        });
+        done.await(REFRESH_S, TimeUnit.SECONDS);
+        StringBuilder out = new StringBuilder();
+        int failed = 0;
+        for (int i = 0; i < sources.size(); i++) {
+            IptvSource s = sources.get(i);
+            String error = errors.get(i);
+            out.append(sourceName(s)).append(": ");
+            if (error == null) {
+                out.append("still loading; check list_iptv_sources in a minute.\n");
+            } else if (error.isEmpty()) {
+                out.append(IptvStore.channels(context, s.id).size()).append(" channels.\n");
+            } else {
+                failed++;
+                out.append("failed: ").append(redact(error, s)).append('\n');
+            }
+        }
+        return (failed == sources.size() ? "Error: " : "") + out.toString().trim();
+    }
+
+    /**
+     * Fills out with the sources wanted means: every enabled one for "all", else the one with that id
+     * or name, or the one whose name contains it. Null when it did, else what to tell the model.
+     */
+    private String iptvSources(String wanted, List<IptvSource> out) {
+        List<IptvSource> all = IptvStore.sources(context);
+        if (all.isEmpty()) {
+            return NO_IPTV;
+        }
+        if (wanted.equalsIgnoreCase("all")) {
+            for (IptvSource s : all) {
+                if (s.enabled) {
+                    out.add(s);
+                }
+            }
+            return out.isEmpty() ? "Every IPTV source is turned off in TV Home Settings > IPTV sources." : null;
+        }
+        IptvSource found = null;
+        List<IptvSource> partial = new ArrayList<>();
+        for (IptvSource s : all) {
+            if (s.id.equals(wanted) || sourceName(s).equalsIgnoreCase(wanted)) {
+                found = s;
+            } else if (sourceName(s).toLowerCase(Locale.ROOT).contains(wanted.toLowerCase(Locale.ROOT))) {
+                partial.add(s);
+            }
+        }
+        if (found == null && partial.size() == 1) {
+            found = partial.get(0);
+        }
+        if (found == null) {
+            return "Error: no IPTV source \"" + wanted + "\". Sources: " + names(all) + ".";
+        }
+        if (!found.enabled) {
+            return sourceName(found) + " is turned off in TV Home Settings > IPTV sources; the user can turn it on there.";
+        }
+        out.add(found);
+        return null;
+    }
+
+    private static List<IptvChannel> inSources(List<IptvChannel> channels, List<IptvSource> sources) {
+        Set<String> ids = new HashSet<>();
+        for (IptvSource s : sources) {
+            ids.add(s.id);
+        }
+        List<IptvChannel> in = new ArrayList<>();
+        for (IptvChannel channel : channels) {
+            if (ids.contains(channel.sourceId)) {
+                in.add(channel);
+            }
+        }
+        return in;
+    }
+
+    /** Source id to the name the model sees. */
+    private Map<String, String> iptvLabels() {
+        Map<String, String> labels = new HashMap<>();
+        for (IptvSource s : IptvStore.sources(context)) {
+            labels.put(s.id, sourceName(s));
+        }
+        return labels;
+    }
+
+    /** "Sun TV HD · 101 · Tamil · Home list · key=a1/sun", leaving out an empty number or group. */
+    private static String iptvLine(IptvChannel channel, Map<String, String> labels) {
+        StringBuilder line = new StringBuilder(channel.name);
+        for (String part : new String[]{channel.number, channel.group,
+                labels.getOrDefault(channel.sourceId, channel.sourceId), "key=" + channel.key()}) {
+            if (!part.isEmpty()) {
+                line.append(" · ").append(part);
+            }
+        }
+        return line.toString();
+    }
+
+    private static String names(List<IptvSource> sources) {
+        List<String> names = new ArrayList<>();
+        for (IptvSource s : sources) {
+            names.add(sourceName(s));
+        }
+        return String.join(", ", names);
+    }
+
+    /** label() without the user:password@ a URL's host part may carry; QuickCommands' replies use it too. */
+    static String sourceName(IptvSource source) {
+        String label = source.label();
+        return source.name.isEmpty() ? label.substring(label.lastIndexOf('@') + 1) : label;
+    }
+
+    private static String typeName(String type) {
+        return IptvSource.XTREAM.equals(type) ? "Xtream Codes" : IptvSource.STALKER.equals(type) ? "Stalker portal"
+                : "M3U playlist";
+    }
+
+    /** IPTV status or error text without URLs, MAC addresses or the source's login: tool results go to the provider. */
+    private static String redact(String text, IptvSource source) {
+        String clean = IPTV_SECRET.matcher(text == null ? "" : text).replaceAll("(hidden)");
+        for (String secret : new String[]{source.username, source.password, source.mac}) {
+            if (secret != null && secret.length() >= 3) {
+                clean = clean.replace(secret, "(hidden)");
+            }
+        }
+        return clean.trim();
     }
 
     // --- Focus, waiting, playback, schedule -------------------------------------------------------
@@ -1176,6 +1513,15 @@ final class AgentTools {
             if (on != null) {
                 out.append(" On it now: ").append(on).append('.');
             }
+        } else if (front != null && front.contains("IptvPlayerActivity")) {
+            List<String> recent = IptvStore.recent(context);
+            IptvChannel channel = recent.isEmpty() ? null : IptvStore.find(context, recent.get(0));
+            out.append("TV Home's IPTV player is in front");
+            if (channel != null) {
+                taint(IPTV_TEXT);
+                out.append(", playing ").append(iptvLine(channel, iptvLabels()));
+            }
+            out.append('.');
         } else {
             String media = null;
             if (LocalAdb.available(context)) {

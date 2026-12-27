@@ -33,6 +33,16 @@ final class QuickCommands {
         default String foreground() {
             return "";
         }
+
+        /** IPTV channels whose names match query, best first; empty without IPTV sources. */
+        default List<IptvChannel> iptv(String query) {
+            return Collections.emptyList();
+        }
+
+        /** The name of the IPTV source with this id. */
+        default String iptvSource(String sourceId) {
+            return "IPTV";
+        }
     }
 
     /** The tool calls for a request and what to say when they all succeed. */
@@ -41,8 +51,8 @@ final class QuickCommands {
         private final String reply;
 
         private Match(String reply, String tool, String arg, Object value) {
-            String args = arg == null ? "{}" : "{\"" + arg + "\":"
-                    + (value instanceof String ? "\"" + value + "\"" : value) + "}";
+            String args = arg == null ? "{}" : "{\"" + arg + "\":" + (value instanceof String
+                    ? "\"" + ((String) value).replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : value) + "}";
             calls = Collections.singletonList(new LlmClient.ToolCall("call_quick" + IDS.incrementAndGet(), tool, args));
             this.reply = reply;
         }
@@ -171,6 +181,17 @@ final class QuickCommands {
                 String shown = service == null ? null : service.foreground();
                 return shown == null ? "" : shown;
             }
+
+            @Override
+            public List<IptvChannel> iptv(String query) {
+                return IptvStore.search(app, query);
+            }
+
+            @Override
+            public String iptvSource(String sourceId) {
+                IptvSource source = IptvStore.source(app, sourceId);
+                return source == null ? "IPTV" : AgentTools.sourceName(source);
+            }
         };
     }
 
@@ -234,9 +255,12 @@ final class QuickCommands {
         if (verb.isEmpty()) {
             return null; // a bare name could be anything
         }
-        Match channel = tv ? channel(target.replaceFirst("^channel ", "").replaceFirst(" channel$", ""),
-                catalog.channels()) : null;
+        String spoken = target.replaceFirst("^channel ", "").replaceFirst(" channel$", "");
+        Match channel = tv ? channel(spoken, catalog.channels()) : null;
         Match app = APP_VERBS.contains(verb) ? app(target.replaceFirst(" (?:app|application)$", ""), catalog.apps()) : null;
+        if (tv && channel == null && app == null) {
+            return iptv(spoken, catalog);
+        }
         return channel != null && app != null ? null : channel != null ? channel : app;
     }
 
@@ -315,6 +339,34 @@ final class QuickCommands {
         }
         String number = words(spoken).contains("sd") ? (sd != null ? sd : hd) : (hd != null ? hd : sd);
         return number == null ? null : tune(number, channels.get(number));
+    }
+
+    /**
+     * An IPTV channel named exactly as spoken (the HD twin unless the user said SD), when no Airtel
+     * channel name has the words in it: Airtel comes first, and among a playlist's thousands of names
+     * only an equal one is sure enough. Not without Airtel's list, which can't say Airtel lacks it.
+     */
+    private static Match iptv(String spoken, Catalog catalog) {
+        String wanted = channelKey(spoken);
+        Map<String, String> channels = catalog.channels();
+        if (wanted.isEmpty() || channels.isEmpty()) {
+            return null;
+        }
+        for (String name : channels.values()) {
+            if (channelKey(name).startsWith(wanted) || squash(name).contains(wanted)) {
+                return null;
+            }
+        }
+        boolean sd = words(spoken).contains("sd");
+        IptvChannel best = null;
+        for (IptvChannel channel : catalog.iptv(spoken)) {
+            if (channelKey(channel.name).equals(wanted) && (best == null
+                    || words(best.name).contains("hd") == sd && words(channel.name).contains("hd") != sd)) {
+                best = channel;
+            }
+        }
+        return best == null ? null : new Match("Playing " + best.name + " from " + catalog.iptvSource(best.sourceId)
+                + ".", "tune_channel", "key", best.key());
     }
 
     /** "Sun TV HD" is "sun", "KTV" is "k", "Star Sports 1" is "starsports1", as is "star sports one". */
