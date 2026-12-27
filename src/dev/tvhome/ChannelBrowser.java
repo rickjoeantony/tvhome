@@ -664,8 +664,17 @@ final class ChannelBrowser {
 
     private void tune(Channel channel) {
         if (channel.iptv != null) {
-            // The browser stays behind the player, so BACK comes back to this card.
-            IptvPlayer.play(activity, channel.iptv);
+            // Channel up and down follow this tab. The browser stays behind the player, so BACK
+            // comes back to this card.
+            List<IptvChannel> zap = new ArrayList<>();
+            if (!isSearch()) {
+                for (Channel shown : grid.channels()) {
+                    if (shown.iptv != null) {
+                        zap.add(shown.iptv);
+                    }
+                }
+            }
+            IptvHooks.play(activity, channel.iptv, zap.isEmpty() ? null : zap);
             return;
         }
         dialog.dismiss();
@@ -964,8 +973,9 @@ final class ChannelBrowser {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     if (isSearch()) {
                         search.focusInitial();
-                    } else if (!grid.focusCurrent()) {
-                        focusRefresh();
+                    } else if (!grid.focusCurrent() && !focusRefresh() && filter == null
+                            && strip.get(genre).kind == TAB_MORE) {
+                        showGroupPicker();
                     }
                 }
                 return true;

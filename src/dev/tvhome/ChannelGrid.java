@@ -127,6 +127,11 @@ final class ChannelGrid extends FrameLayout {
         }
     }
 
+    /** The channels shown, in order. */
+    List<Channel> channels() {
+        return channels;
+    }
+
     /** The focused channel, or the one focus returns to; null when empty. */
     Channel current() {
         return channels.isEmpty() ? null : channels.get(index);
