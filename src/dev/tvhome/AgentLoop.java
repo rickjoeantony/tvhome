@@ -505,6 +505,8 @@ final class AgentLoop {
         switch (provider) {
             case AgentPrefs.ANTHROPIC: return "Claude";
             case AgentPrefs.OPENAI: return "OpenAI";
+            case AgentPrefs.KILO: return "Kilo Code";
+            case AgentPrefs.OPENCODE: return "OpenCode";
             default: return "OpenRouter";
         }
     }
@@ -519,6 +521,14 @@ final class AgentLoop {
         switch (e.status) {
             case 401:
             case 403:
+                if (AgentPrefs.OPENCODE.equals(config.provider)) {
+                    return "OpenCode didn't accept the request. Free models need no key; paid models"
+                            + " need your Console key in TV Home Settings > Assistant.";
+                }
+                if (AgentPrefs.KILO.equals(config.provider) && config.apiKey.isEmpty()) {
+                    return "Kilo Code needs a key for paid models. Pick a free model, or add your key in"
+                            + " TV Home Settings > Assistant.";
+                }
                 return name + " didn't accept the API key. Check it in TV Home Settings > Assistant.";
             case 402:
                 return name + " says the account is out of credit. Add credit, or pick a free model"
@@ -527,6 +537,11 @@ final class AgentLoop {
                 return name + " doesn't know the model " + config.model
                         + ". Pick another in TV Home Settings > Assistant.";
             case 429:
+                if (AgentPrefs.OPENCODE.equals(config.provider)
+                        && (detail.contains("FreeUsageLimit") || detail.contains("Free usage limit"))) {
+                    return "OpenCode's free limit is used up for now. Wait a while, or add a Console key"
+                            + " in TV Home Settings > Assistant.";
+                }
                 return name + " is rate limiting requests. Wait a minute, or pick another model.";
             default:
                 return name + " failed" + (detail.isEmpty() ? "." : ": " + clip(detail, 160));

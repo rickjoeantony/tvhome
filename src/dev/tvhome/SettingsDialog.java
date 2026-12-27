@@ -102,8 +102,10 @@ final class SettingsDialog {
     private static final String[] APP_SORT_NAMES = {"A–Z", "Recent", "Most used"};
     private static final int[] SLEEP_MINS = {0, 15, 30, 45, 60, 90};
     private static final String[] SLEEP_NAMES = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
-    private static final String[] PROVIDERS = {AgentPrefs.ANTHROPIC, AgentPrefs.OPENAI, AgentPrefs.OPENROUTER};
-    private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter"};
+    private static final String[] PROVIDERS = {AgentPrefs.ANTHROPIC, AgentPrefs.OPENAI, AgentPrefs.OPENROUTER,
+            AgentPrefs.KILO, AgentPrefs.OPENCODE};
+    private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter",
+            "Kilo Code", "OpenCode"};
     private static final int[] MAX_STEPS = {10, 15, 25, 40};
     private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
     private static final float[] VOICE_SPEEDS = {0.8f, 1f, 1.2f, 1.4f};
@@ -596,22 +598,39 @@ final class SettingsDialog {
             redraw.run();
         });
         link(rows, "Base URL", url, defaultUrl ? "Default" : "Custom", this::showBaseUrl);
-        link(rows, "API key", !key.isEmpty() ? masked(key) : defaultUrl ? "Not set"
-                : "Not set, fine for a local server", "", this::showApiKey);
+        String keyValue = !key.isEmpty() ? masked(key)
+                : (AgentPrefs.KILO.equals(provider) || AgentPrefs.OPENCODE.equals(provider)) && defaultUrl
+                ? "Not needed"
+                : defaultUrl ? "Not set" : "Not set, fine for a local server";
+        link(rows, "API key", keyValue, "", this::showApiKey);
         link(rows, "Model", AgentPrefs.model(activity, provider), "", () -> {
             if (modelsError != null) {
                 modelsFor = null; // fetch again
             }
             showModels();
         });
-        if (AgentPrefs.OPENROUTER.equals(provider)) {
-            quietToggle(rows, "Free models only", "The model list shows only models that cost nothing",
+        if (AgentPrefs.OPENROUTER.equals(provider) || AgentPrefs.KILO.equals(provider)
+                || AgentPrefs.OPENCODE.equals(provider)) {
+            quietToggle(rows, "Free models only", AgentPrefs.KILO.equals(provider)
+                    ? "Only models that cost nothing; Kilo's free models need no key"
+                    : AgentPrefs.OPENCODE.equals(provider)
+                    ? "Only models that cost nothing; OpenCode's free models need no key"
+                    : "The model list shows only models that cost nothing",
                     AgentPrefs.freeOnly(activity), on -> AgentPrefs.setFreeOnly(activity, on));
         }
         if (AgentPrefs.ANTHROPIC.equals(provider)) {
             quietToggle(rows, "Claude auth: Bearer token",
                     "Send Authorization: Bearer, as ANTHROPIC_AUTH_TOKEN does, instead of x-api-key",
                     AgentPrefs.anthropicBearer(activity), on -> AgentPrefs.setAnthropicBearer(activity, on));
+        }
+        if (AgentPrefs.KILO.equals(provider)) {
+            rows.addView(line("Kilo's free models need no key, share a quota per internet connection and may"
+                    + " train on what you say. Paid models need a key from app.kilo.ai/profile.",
+                    14, theme.textSecondary));
+        }
+        if (AgentPrefs.OPENCODE.equals(provider)) {
+            rows.addView(line("OpenCode's free models need no key and share a free quota per internet"
+                    + " connection. Paid models need a key from opencode.ai/console.", 14, theme.textSecondary));
         }
         row(rows, null, "Test connection", "Sends one short message with this key and model", null,
                 this::testConnection);
@@ -815,6 +834,14 @@ final class SettingsDialog {
                 help = "Any OpenAI-compatible server, usually ending in /v1. Ollama on your network, for"
                         + " example: http://192.168.1.10:11434/v1";
                 break;
+            case AgentPrefs.KILO:
+                help = "Kilo Code's AI Gateway. Free models work without a key; paid models need a personal"
+                        + " access token from app.kilo.ai/profile.";
+                break;
+            case AgentPrefs.OPENCODE:
+                help = "OpenCode's OpenAI-compatible gateway. Free models need no key; paid models use"
+                        + " a key from opencode.ai/console. A local OpenAI-compatible relay works too.";
+                break;
             default:
                 help = "OpenRouter's API. Change it only for a gateway that copies it.";
         }
@@ -834,7 +861,9 @@ final class SettingsDialog {
                     }
                 }, this::showApiKey, this::showAssistant);
         if (!key.isEmpty()) {
-            row(rows, null, "Remove key", "For a local server that needs none", null, () -> {
+            String removeDetail = AgentPrefs.KILO.equals(provider) || AgentPrefs.OPENCODE.equals(provider)
+                    ? "Free models need no key" : "For a local server that needs none";
+            row(rows, null, "Remove key", removeDetail, null, () -> {
                 AgentPrefs.setApiKey(activity, provider, "");
                 testStatus = null;
                 showAssistant();
@@ -852,7 +881,8 @@ final class SettingsDialog {
         link(rows, "Type a model id", current, "", this::showModelId);
 
         LlmClient.Config config = AgentPrefs.config(activity);
-        boolean freeOnly = AgentPrefs.OPENROUTER.equals(provider) && AgentPrefs.freeOnly(activity);
+        boolean freeOnly = (AgentPrefs.OPENROUTER.equals(provider) || AgentPrefs.KILO.equals(provider)
+                || AgentPrefs.OPENCODE.equals(provider)) && AgentPrefs.freeOnly(activity);
         String key = provider + "|" + config.baseUrl + "|" + config.apiKey.hashCode() + "|" + freeOnly;
         if (!key.equals(modelsFor)) {
             loadModels(key, config, freeOnly);

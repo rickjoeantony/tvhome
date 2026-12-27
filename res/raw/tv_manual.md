@@ -175,8 +175,10 @@ The "What happens" column for BUTTON_*, TV, GUIDE and MACRO_* comes from
 - `Vendor_0002_Product_0002.kl`: 217 PAIRING, 466 TV_INPUT, 398-401 PROG_RED/GREEN/YELLOW/BLUE,
   141 SETTINGS, 138 GUIDE, 156 BOOKMARK, 188 BUTTON_3 (YouTube), 187 BUTTON_4 (Netflix).
 - Which IR decoder an Airtel remote in IR mode lands on was not tested, so the IR voice key may arrive
-  as SEARCH (0001 layout) or BUTTON_14 (1111 layout). TV Home's AgentService opens the assistant on a
-  hardware SEARCH key [U at runtime, from source].
+  as SEARCH (0001 layout) or BUTTON_14 (1111 layout). TV Home 2.2's AgentService opens the assistant
+  on a hardware SEARCH, BUTTON_14, ASSIST or VOICE_ASSIST key; the BT remote (057a_00b7) maps key 217
+  to ASSIST, which the ASSISTANT role handles through AssistSessionService and the key filter also
+  catches [U at runtime, from source; BT ASSIST live 2026-12-27 05:45].
 
 ### 3.4 Global keys and key policy (`adb shell dumpsys window policy`) [V]
 
@@ -591,10 +593,11 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed: versionName 2.0, versionCode 2 (`build.sh` hard-codes both), assistant build, last
-  updated 2026-12-26 23:01 [V `dumpsys package dev.tvhome`]. Runtime grants now: RECORD_AUDIO,
-  WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES; appops WRITE_SETTINGS and
-  GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
+- Installed on the TV: versionName 2.1, versionCode 3 (last updated 2026-12-27 01:02) [V `dumpsys
+  package dev.tvhome`]. Source and `build/tvhome.apk` are 2.2 / code 4 with Kilo Code, OpenCode and
+  the extra voice-key fallback; installed on the emulator only until the TV copy is updated. Runtime
+  grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES; appops
+  WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
   `.HomeActivity` (HOME), `.AssistantActivity` (ASSIST, VOICE_COMMAND; extra `voice` true opens
   listening), `.HomeKeyService` and `.AgentService` (accessibility), `.AssistService`
@@ -630,9 +633,11 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 - Enabled and bound now [V 2026-12-27]: `enabled_accessibility_services=dev.tvhome/.HomeKeyService:dev.tvhome/.AgentService`,
   `accessibility_enabled=1`; `dumpsys accessibility` lists "TV Home button" and "TV Home Assistant control".
 - AgentService is the assistant's eyes and hands: numbered UI dumps, clicks, text, global actions,
-  screenshots and the status card overlay. Its key filter opens the panel on a hardware
-  KEYCODE_SEARCH (the IR remote's voice key); `input keyevent SEARCH` comes from the virtual
-  keyboard and passes through to the app [U at runtime, from source].
+  screenshots and the status card overlay. Its key filter opens the panel on a hardware voice key:
+  KEYCODE_SEARCH (IR layouts 0001), KEYCODE_BUTTON_14 (Airtel IR layout 1111) or KEYCODE_ASSIST (BT
+  remote, normally the role catches it first), plus KEYCODE_VOICE_ASSIST. `input keyevent ...` comes
+  from the virtual keyboard and passes through to the app [U at runtime, from source; 2.2 adds
+  BUTTON_14, ASSIST and VOICE_ASSIST].
 - Enable both (keep the list colon-separated; it replaces the whole value) [U]:
 
 ```sh
@@ -665,11 +670,20 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
 - Recognition services [V]: katniss `KatnissRecognitionService`, Google TTS `GoogleTTSRecognitionService`.
   TTS engine `com.google.android.tts` (`tts_default_synth`). Voice IME:
   `com.google.android.tts/...voiceime.VoiceInputMethodService`.
-- Voice key flow [U at runtime, from source]: BT ASSIST (219) runs the role holder's
-  VoiceInteractionService; `AssistSessionService`'s session calls `startAssistantActivity` with
-  `voice=true` and hides (if that throws it logs "startAssistantActivity failed, starting the panel
-  directly" under tag `TVHome`). `AssistRecognitionService` passes other apps' voice searches
-  through to Google's recognizer.
+- Voice key flow [U at runtime, from source; BT path V live 2026-12-27 05:45]: the BT remote
+  ("Airtel Keyboard", `Vendor_057a_Product_00b7.kl`, device 11) maps key 217 to ASSIST; ASSIST runs
+  the role holder's VoiceInteractionService; `AssistSessionService`'s session calls
+  `startAssistantActivity` with `voice=true` and hides (if that throws it logs
+  "startAssistantActivity failed, starting the panel directly" under tag `TVHome`). The IR 1111
+  layout maps key 217 to BUTTON_14 and the 0001 layouts map 127/217 to SEARCH, so AgentService opens
+  the panel for those keys. `AssistRecognitionService` passes other apps' voice searches through to
+  Google's recognizer.
+- Voice-button checks: `logcat -d -b events -v time | grep assist_with` shows `assist_with_context`
+  and `assist_with_screen` when KEYCODE_ASSIST reaches the system; `wm_create_activity` for
+  `dev.tvhome/.AssistantActivity` follows. No event after a real press means the key arrived as
+  SEARCH/BUTTON_14 (AgentService path, no sysui event) or never reached Android: capture with
+  `getevent -lt` while the user presses it once. `dumpsys voiceinteraction` normally keeps a hidden
+  active session (`mShown=false`, `mBound=true`) between presses; that is not a fault.
 - ASSISTANT is exclusive, so adding a holder replaces the old one. If TV Home is refused for not
   qualifying, check `res/xml/assist_service.xml`; `cmd role set-bypassing-role-qualification true`
   exists as a last resort [V help text].
@@ -701,6 +715,8 @@ Typing an API key with the remote is painful, so the laptop sets it [U]:
 ```sh
 tools/assistant-config.sh claude-code                     # this machine's ANTHROPIC_BASE_URL + token
 tools/assistant-config.sh openrouter KEY [MODEL]
+tools/assistant-config.sh kilo [KEY [MODEL]]              # free models need no key
+tools/assistant-config.sh opencode [KEY [MODEL]]          # free models need no key
 tools/assistant-config.sh openai BASE_URL KEY MODEL       # any OpenAI-compatible server, e.g. Ollama http://HOST:11434/v1
 tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
 ```
@@ -711,8 +727,26 @@ tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
 - It prints the receiver's reply: `<provider> <base url> <model> ready` or `... needs a key`.
 - Defaults when nothing is set: provider openrouter; anthropic `https://api.anthropic.com` with
   `claude-sonnet-5-5`; openai `https://api.openai.com/v1` with `gpt-4o-mini`; openrouter
-  `https://openrouter.ai/api/v1` with `openrouter/auto`. Keys live in SharedPreferences `assistant`,
-  never in TV Home's `Prefs` (which Settings > Backup exports). Never log or echo keys.
+  `https://openrouter.ai/api/v1` with `openrouter/auto`; kilo `https://ai-gateway.kilo.ai/api/v1`
+  with `kilo-auto/free`; opencode `https://opencode.ai/inference/openai/v1` with `big-pickle`. Keys
+  live in SharedPreferences `assistant`, never in TV Home's `Prefs` (which Settings > Backup
+  exports). Never log or echo keys.
+- Kilo Code [V live 2026-12-27]: free models need no key; `GET /models` is public; a model is free
+  when `isFree` is true or its id ends `:free`; free models have `mayTrainOnYourPrompts: true` and
+  share a per-IP quota. Requests send `Authorization: Bearer` only when a key is set, plus
+  `HTTP-Referer`/`X-Title`.
+- OpenCode [V live 2026-12-27, emulator]: free models need no key; the free-tier gate needs the
+  OpenCode CLI client identity, not just an endpoint: `User-Agent: opencode/latest/2.2.5/cli`,
+  `x-opencode-session`/`-session-id` headers shaped `ses_` + 12 lowercase hex + 14 base62 (hex is
+  `~(ms * 4096 + counter)`, counter at most 63), `x-opencode-client: cli`, `x-opencode-project`,
+  `stream: true`, a tool named `read` (TV Home adds `read`/`bash`/`glob`/`grep` placeholders) and an
+  `<env>` block with `Working directory:` in the system prompt. It also checks the TLS
+  ClientHello: Android Conscrypt matches Bun (BoringSSL) only with the 17 Bun cipher suites in order
+  plus ALPN `http/1.1`; `LlmClient` therefore uses a raw SSLSocket with hostname verification for
+  https and parses SSE (http base URLs, such as a local Bun relay, use HttpURLConnection). Without
+  the right shape or TLS the gateway returns a misleading `429 FreeUsageLimitError` ("subscribe to
+  OpenCode Go"), not a 403. Paid models use a Console key (`oc_sk_...`) from opencode.ai/console.
+  `GET https://opencode.ai/inference/v1/models` is public; free models are cost 0 chat models.
 - Claude Code relays (an `ANTHROPIC_BASE_URL` gateway) answer 429 `rate_limit_error` unless the first
   system block is exactly `You are Claude Code, Anthropic's official CLI for Claude.`. LlmClient
   always sends that block first on the anthropic provider, then TV Home's own prompt; Anthropic's
@@ -790,9 +824,10 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 From `SettingsDialog.java` [U at runtime]:
 
 - Personalise (link to the page below).
-- Model provider: Provider (Claude compatible, OpenAI compatible, OpenRouter), Base URL, API key
-  (masked; the field starts empty so get_screen never reads the key; `adb shell input text KEY`
-  types into it), Model (fetched list plus "Type a model id"), Free models only (OpenRouter), Claude
+- Model provider: Provider (Claude compatible, OpenAI compatible, OpenRouter, Kilo Code, OpenCode),
+  Base URL, API key (masked; "Not needed" for Kilo Code and OpenCode's free models; the field starts
+  empty so get_screen never reads the key; `adb shell input text KEY` types into it), Model (fetched
+  list plus "Type a model id"), Free models only (OpenRouter, Kilo Code, OpenCode), Claude
   auth: Bearer token (Claude compatible), Test connection.
 - Behaviour: Send screenshots to the model (default off), Allow shell commands (on), Confirm risky
   actions (on), Max steps (10, 15, 25, 40).

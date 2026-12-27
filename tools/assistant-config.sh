@@ -2,6 +2,8 @@
 # Sets TV Home assistant's AI provider from this computer (no typing keys with the remote).
 #   tools/assistant-config.sh claude-code          # this machine's ANTHROPIC_BASE_URL + token
 #   tools/assistant-config.sh openrouter KEY [MODEL]
+#   tools/assistant-config.sh kilo [KEY [MODEL]]    # free models need no key
+#   tools/assistant-config.sh opencode [KEY [MODEL]] # free models need no key
 #   tools/assistant-config.sh openai BASE_URL KEY MODEL
 #   tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
 set -euo pipefail
@@ -22,11 +24,15 @@ case "${1:-}" in
             --es api_key "$(q "$key")" --es model "$(q "${ANTHROPIC_MODEL:-claude-sonnet-5-5}")" --ez bearer "$bearer" ;;
     openrouter)
         send --es provider openrouter --es api_key "$(q "$2")" ${3:+--es model "$(q "$3")"} ;;
+    kilo)
+        send --es provider kilo ${2:+--es api_key "$(q "$2")"} ${3:+--es model "$(q "$3")"} ;;
+    opencode)
+        send --es provider opencode ${2:+--es api_key "$(q "$2")"} ${3:+--es model "$(q "$3")"} ;;
     openai)
         send --es provider openai --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" ;;
     anthropic)
         send --es provider anthropic --es base_url "$(q "$2")" --es api_key "$(q "$3")" --es model "$(q "$4")" \
             --ez bearer "$([ "${5:-}" = bearer ] && echo true || echo false)" ;;
     *)
-        sed -n '2,7p' "$0"; exit 1 ;;
+        sed -n '2,8p' "$0"; exit 1 ;;
 esac

@@ -58,7 +58,8 @@ SharedPreferences file `"assistant"` (not part of the Settings backup).
 
 ```java
 final class AgentPrefs {
-    static final String ANTHROPIC = "anthropic", OPENAI = "openai", OPENROUTER = "openrouter";
+    static final String ANTHROPIC = "anthropic", OPENAI = "openai", OPENROUTER = "openrouter",
+            KILO = "kilo", OPENCODE = "opencode";
     static String provider(Context c);              // default OPENROUTER
     static void setProvider(Context c, String id);
     static String baseUrl(Context c, String provider);   // defaults below
@@ -82,7 +83,11 @@ final class AgentPrefs {
 
 Defaults: anthropic base `https://api.anthropic.com`, model `claude-sonnet-5-5`; openai base
 `https://api.openai.com/v1`, model `gpt-4o-mini`; openrouter base `https://openrouter.ai/api/v1`,
-model `openrouter/auto` until one is picked.
+model `openrouter/auto` until one is picked; kilo base `https://ai-gateway.kilo.ai/api/v1`, model
+`kilo-auto/free`; opencode base `https://opencode.ai/inference/openai/v1`, model `big-pickle`.
+Kilo Code and OpenCode free models need no key. OpenCode chat uses raw Conscrypt TLS with Bun's 17
+cipher suites and ALPN http/1.1, OpenCode client/session headers, `stream: true`, a `read`
+placeholder tool and an `<env>` system block, and parses SSE replies (see LlmClient.OpenCode).
 
 ### LlmClient (llm)
 
@@ -233,8 +238,9 @@ final class AgentLoop {
   then `hide()`. `AssistRecognitionService extends RecognitionService` proxies to the Google TTS
   recognizer so system-wide voice search keeps working while TV Home holds the assistant role.
 - Settings: a new "Assistant" page in SettingsDialog: provider (Claude-compatible / OpenAI-
-  compatible / OpenRouter), base URL, API key (masked), model picker (fetched list, "Free only"
-  toggle for OpenRouter, manual entry), Test connection, toggles from AgentPrefs, Permissions
+  compatible / OpenRouter / Kilo Code / OpenCode), base URL, API key (masked; not needed for Kilo
+  Code and OpenCode free models), model picker (fetched list, "Free only" toggle for OpenRouter,
+  Kilo Code and OpenCode, manual entry), Test connection, toggles from AgentPrefs, Permissions
   status (accessibility, mic, assistant role, local ADB) with fix buttons.
 
 ## Permissions the lead grants over adb

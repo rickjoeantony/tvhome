@@ -21,8 +21,7 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         String provider = intent.getStringExtra("provider");
         if (provider == null) {
             provider = AgentPrefs.provider(context);
-        } else if (!provider.equals(AgentPrefs.ANTHROPIC) && !provider.equals(AgentPrefs.OPENAI)
-                && !provider.equals(AgentPrefs.OPENROUTER)) {
+        } else if (!AgentPrefs.known(provider)) {
             setResultData("unknown provider " + provider);
             return;
         }

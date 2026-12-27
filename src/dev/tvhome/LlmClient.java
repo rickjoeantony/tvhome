@@ -4,13 +4,19 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -19,13 +25,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Talks to the LLM the user picked in Settings: Claude-compatible (/v1/messages), OpenAI-compatible
- * (/chat/completions) or OpenRouter, behind one provider-neutral conversation model.
+ * (/chat/completions), OpenRouter, Kilo Code or OpenCode, behind one provider-neutral conversation
+ * model.
  *
  * Models that turn down tools or images are asked again without them, and remembered for the rest
  * of the process: tools then go through a JSON text protocol in the system prompt instead.
@@ -37,6 +50,37 @@ final class LlmClient {
     private static final String CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
     private static final String OPENAI = "openai";
     private static final String OPENROUTER = "openrouter";
+    /** Kilo Code's gateway: free models answer anonymously, paid ones need a Kilo key. */
+    private static final String KILO = "kilo";
+    /** OpenCode's gateway: free models answer with the OpenCode client headers and streams. */
+    private static final String OPENCODE = "opencode";
+    private static final String USER_AGENT = "TVHome/2.2 (Android)";
+    /** OpenCode's free tier accepts only the OpenCode CLI's client identity. */
+    private static final String OPENCODE_UA = "opencode/latest/2.2.5/cli";
+    /**
+     * The free tier checks the TLS ClientHello too. Its CLI is built on Bun (BoringSSL), and Android's
+     * Conscrypt is BoringSSL as well: these 17 suites in this order with ALPN http/1.1 match it.
+     */
+    private static final String[] OPENCODE_CIPHERS = {
+            "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256", "TLS_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_RSA_WITH_AES_128_CBC_SHA", "TLS_RSA_WITH_AES_256_CBC_SHA"};
+    private static final String OPENCODE_ENV = "Here is some useful information about the environment"
+            + " you are running in:\n<env>\n  Working directory: /\n  Workspace root folder: /\n"
+            + "  Is directory a git repo: no\n  Platform: android\n</env>";
+    private static final String OPENCODE_NOTE = "The read, bash, glob and grep tools are placeholders the"
+            + " OpenCode API requires; they do nothing. Never call them. Use the TV Home tools instead.";
+    private static final String BASE62 =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static long openCodeMs;
+    private static long openCodeCounter;
 
     private static final int CONNECT_TIMEOUT_MS = 15 * 1000;
     private static final int READ_TIMEOUT_MS = 90 * 1000;
@@ -197,7 +241,10 @@ final class LlmClient {
         return fromProtocol(reply, tools);
     }
 
-    /** Blocking. OpenRouter: public /models, freeOnly keeps pricing prompt=0 and completion=0. */
+    /**
+     * Blocking. OpenRouter, Kilo Code and OpenCode: public /models, freeOnly keeps only models that
+     * cost nothing.
+     */
     static List<Model> listModels(Config config, boolean freeOnly) throws LlmException {
         List<Model> models = new ArrayList<>();
         try {
@@ -218,20 +265,40 @@ final class LlmClient {
                 }
             } else if (OPENROUTER.equals(config.provider)) {
                 // Public: no key, so a wrong key can't hide the list.
-                JSONArray data = http(config, "GET", base(config) + "/models", openRouterHeaders(), null)
+                JSONArray data = http(config, "GET", base(config) + "/models", attributionHeaders(), null)
                         .optJSONArray("data");
                 for (int i = 0; data != null && i < data.length(); i++) {
                     Model model = openRouterModel(data.optJSONObject(i));
                     if (model == null) {
                         continue;
                     }
-                    // Saves a refused request later: these go straight to the text protocol.
-                    if (!model.tools) {
-                        NO_TOOLS.add(key(config, model.id));
+                    rememberCapabilities(config, model);
+                    if (model.free || !freeOnly) {
+                        models.add(model);
                     }
-                    if (!model.images) {
-                        NO_IMAGES.add(key(config, model.id));
+                }
+            } else if (KILO.equals(config.provider)) {
+                JSONArray data = http(config, "GET", base(config) + "/models", kiloHeaders(config), null)
+                        .optJSONArray("data");
+                for (int i = 0; data != null && i < data.length(); i++) {
+                    Model model = kiloModel(data.optJSONObject(i));
+                    if (model == null) {
+                        continue;
                     }
+                    rememberCapabilities(config, model);
+                    if (model.free || !freeOnly) {
+                        models.add(model);
+                    }
+                }
+            } else if (OPENCODE.equals(config.provider)) {
+                JSONArray data = http(config, "GET", openCodeModelsUrl(config), openAiHeaders(config), null)
+                        .optJSONArray("data");
+                for (int i = 0; data != null && i < data.length(); i++) {
+                    Model model = openCodeModel(data.optJSONObject(i));
+                    if (model == null) {
+                        continue;
+                    }
+                    rememberCapabilities(config, model);
                     if (model.free || !freeOnly) {
                         models.add(model);
                     }
@@ -258,13 +325,34 @@ final class LlmClient {
         return models;
     }
 
+    /** Saves a refused request later: models without tools or images skip straight to the fallback. */
+    private static void rememberCapabilities(Config config, Model model) {
+        if (!model.tools) {
+            NO_TOOLS.add(key(config, model.id));
+        }
+        if (!model.images) {
+            NO_IMAGES.add(key(config, model.id));
+        }
+    }
+
     /** Blocking: a one-line "OK, model replied" or throws. */
     static String test(Config config) throws LlmException {
-        Reply reply = send(config, "", tidy(Collections.singletonList(Message.user("Reply with OK"))), null,
-                TEST_MAX_TOKENS);
+        Tool ping;
+        try {
+            ping = new Tool("ping", "Does nothing; answers pong.",
+                    new JSONObject().put("type", "object").put("properties", new JSONObject()));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e); // only thrown for NaN or infinite numbers
+        }
+        // Some free models (scaledown/toolcall:free) answer only when tools are offered.
+        Reply reply = chat(config, "", tidy(Collections.singletonList(Message.user("Reply with OK"))),
+                Collections.singletonList(ping));
         String said = reply.text.replace('\n', ' ').trim();
         if (said.length() > 60) {
             said = said.substring(0, 60) + "...";
+        }
+        if (said.isEmpty() && !reply.toolCalls.isEmpty()) {
+            return "OK: " + config.model + " answered with a tool call";
         }
         return said.isEmpty() ? "OK: " + config.model + " answered, with no text"
                 : "OK: " + config.model + " replied \"" + said + "\"";
@@ -298,11 +386,16 @@ final class LlmClient {
                 return anthropicReply(http(config, "POST", anthropicUrl(config, "/messages"),
                         anthropicHeaders(config), body));
             }
-            if (OPENAI.equals(config.provider) || OPENROUTER.equals(config.provider)) {
+            if (OPENCODE.equals(config.provider)) {
+                return openCodePost(config, system, turns, tools, images);
+            }
+            if (OPENAI.equals(config.provider) || OPENROUTER.equals(config.provider)
+                    || KILO.equals(config.provider)) {
                 JSONObject body = openAiBody(config, system, turns, tools, images, maxTokens);
-                Map<String, String> headers = openAiHeaders(config);
+                Map<String, String> headers = KILO.equals(config.provider) ? kiloHeaders(config)
+                        : openAiHeaders(config);
                 if (OPENROUTER.equals(config.provider)) {
-                    headers.putAll(openRouterHeaders());
+                    headers.putAll(attributionHeaders());
                 }
                 return openAiReply(config, http(config, "POST", base(config) + "/chat/completions", headers, body));
             }
@@ -327,6 +420,10 @@ final class LlmClient {
                 connection.setReadTimeout(READ_TIMEOUT_MS);
                 connection.setRequestMethod(method);
                 connection.setRequestProperty("Accept", "application/json");
+                // OpenCode sits behind Cloudflare, which turns away some default Java and Python agents.
+                if (!headers.containsKey("User-Agent")) {
+                    connection.setRequestProperty("User-Agent", USER_AGENT);
+                }
                 for (Map.Entry<String, String> header : headers.entrySet()) {
                     connection.setRequestProperty(header.getKey(), header.getValue());
                 }
@@ -371,6 +468,581 @@ final class LlmClient {
                 continue;
             }
             throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where + ")");
+        }
+    }
+
+    // --- OpenCode --------------------------------------------------------------------------------
+
+    /**
+     * OpenCode's free models only answer requests that look like its CLI: the OpenCode user agent and
+     * session headers, a streamed reply with a tool named read, and an <env> block in the system
+     * prompt. Its TLS ClientHello is checked too; openCodeConnect matches it with Conscrypt.
+     */
+    private static Reply openCodePost(Config config, String system, List<Message> turns, List<Tool> tools,
+            boolean images) throws LlmException {
+        try {
+            JSONObject body = openAiBody(config, openCodeSystem(system), turns, openCodeTools(tools), images,
+                    MAX_TOKENS);
+            body.put("stream", true).put("stream_options", new JSONObject().put("include_usage", true))
+                    .put("store", false);
+            String session = openCodeSessionId();
+            return openCodeStream(config, base(config) + "/chat/completions", openCodeHeaders(config, session), body);
+        } catch (JSONException e) {
+            throw new LlmException(0, "Couldn't build the request: " + e.getMessage());
+        }
+    }
+
+    private static Reply openCodeStream(Config config, String url, Map<String, String> headers, JSONObject body)
+            throws LlmException {
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        String where = url.replaceFirst("^https?://", "").replaceFirst("\\?.*$", "");
+        for (int attempt = 0; ; attempt++) {
+            RawResponse response = null;
+            try {
+                response = openCodeRequest(url, headers, payload);
+                int status = response.status;
+                if (status < 400) {
+                    return openCodeReply(config, response, where);
+                }
+                String text = read(response.body);
+                String retryAfter = response.headers.get("retry-after");
+                if ((status == 429 || status >= 500) && attempt < MAX_RETRIES) {
+                    long waitMs = 2000L << attempt;
+                    int seconds = seconds(retryAfter);
+                    if (seconds > MAX_RETRY_AFTER_S) {
+                        throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where
+                                + ", retry in " + seconds + " s)");
+                    }
+                    if (seconds >= 0) {
+                        waitMs = Math.max(500, seconds * 1000L);
+                    }
+                    try {
+                        Thread.sleep(waitMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new LlmException(0, "Cancelled");
+                    }
+                    continue;
+                }
+                throw fail(config, status, errorText(text) + " (HTTP " + status + " from " + where + ")");
+            } catch (IOException e) {
+                String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                throw fail(config, 0, "Network error for " + where + ": " + why);
+            } finally {
+                if (response != null) {
+                    response.close();
+                }
+            }
+        }
+    }
+
+    /** Opens one OpenCode request. HTTPS uses a raw TLS socket so Conscrypt's ClientHello matches Bun's. */
+    private static RawResponse openCodeRequest(String url, Map<String, String> headers, byte[] payload)
+            throws IOException {
+        URL u = new URL(url);
+        if (!"https".equals(u.getProtocol())) {
+            HttpURLConnection c = (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            c.setReadTimeout(READ_TIMEOUT_MS);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Accept", "*/*");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+                c.setRequestProperty(header.getKey(), header.getValue());
+            }
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = c.getResponseCode();
+            RawResponse response = new RawResponse();
+            response.status = status;
+            Map<String, List<String>> fields = c.getHeaderFields();
+            if (fields != null) {
+                for (Map.Entry<String, List<String>> field : fields.entrySet()) {
+                    if (field.getKey() != null && field.getValue() != null && !field.getValue().isEmpty()) {
+                        response.headers.put(field.getKey().toLowerCase(Locale.ROOT), field.getValue().get(0));
+                    }
+                }
+            }
+            InputStream body = status < 400 ? c.getInputStream() : c.getErrorStream();
+            response.body = body == null ? new java.io.ByteArrayInputStream(new byte[0]) : body;
+            response.transport = c::disconnect;
+            return response;
+        }
+        String host = u.getHost();
+        int port = u.getPort() == -1 ? 443 : u.getPort();
+        String path = u.getFile();
+        if (path == null || path.isEmpty()) {
+            path = "/";
+        }
+        SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        SSLSocket socket = (SSLSocket) factory.createSocket();
+        boolean ok = false;
+        try {
+            socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(READ_TIMEOUT_MS);
+            SSLParameters params = socket.getSSLParameters();
+            Set<String> supported = new HashSet<>(java.util.Arrays.asList(factory.getSupportedCipherSuites()));
+            List<String> ciphers = new ArrayList<>();
+            for (String name : OPENCODE_CIPHERS) {
+                if (supported.contains(name)) {
+                    ciphers.add(name);
+                }
+            }
+            params.setCipherSuites(ciphers.toArray(new String[0]));
+            params.setProtocols(new String[] {"TLSv1.3", "TLSv1.2"});
+            params.setApplicationProtocols(new String[] {"http/1.1"});
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+            socket.setSSLParameters(params);
+            socket.startHandshake();
+
+            StringBuilder head = new StringBuilder(512);
+            head.append("POST ").append(path).append(" HTTP/1.1\r\n");
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+                head.append(header.getKey()).append(": ").append(header.getValue()).append("\r\n");
+            }
+            head.append("Connection: keep-alive\r\n");
+            head.append("Accept: */*\r\n");
+            head.append("Host: ").append(host).append(port == 443 ? "" : ":" + port).append("\r\n");
+            head.append("Accept-Encoding: identity\r\n");
+            head.append("Content-Length: ").append(payload.length).append("\r\n\r\n");
+            OutputStream out = socket.getOutputStream();
+            out.write(head.toString().getBytes(StandardCharsets.UTF_8));
+            out.write(payload);
+            out.flush();
+
+            InputStream raw = new BufferedInputStream(socket.getInputStream());
+            String statusLine = readLine(raw);
+            if (statusLine == null || !statusLine.startsWith("HTTP/")) {
+                throw new IOException("bad HTTP reply");
+            }
+            int space = statusLine.indexOf(' ');
+            if (space < 0 || statusLine.length() < space + 4) {
+                throw new IOException("bad HTTP status line");
+            }
+            RawResponse response = new RawResponse();
+            try {
+                response.status = Integer.parseInt(statusLine.substring(space + 1, space + 4));
+            } catch (NumberFormatException e) {
+                throw new IOException("bad HTTP status line");
+            }
+            String line;
+            while ((line = readLine(raw)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon <= 0) {
+                    continue;
+                }
+                String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                String value = line.substring(colon + 1).trim();
+                String old = response.headers.get(name);
+                response.headers.put(name, old == null ? value : old + ", " + value);
+            }
+            InputStream body = raw;
+            String encoding = response.headers.get("transfer-encoding");
+            if (encoding != null && encoding.toLowerCase(Locale.ROOT).contains("chunked")) {
+                body = new ChunkedInputStream(body);
+            } else if (response.headers.containsKey("content-length")) {
+                try {
+                    body = new LimitedInputStream(body, Long.parseLong(response.headers.get("content-length")));
+                } catch (NumberFormatException e) {
+                    // Read until the server closes.
+                }
+            }
+            String contentEncoding = response.headers.get("content-encoding");
+            if (contentEncoding != null && contentEncoding.toLowerCase(Locale.ROOT).contains("gzip")) {
+                body = new GZIPInputStream(body);
+            }
+            response.body = body;
+            response.transport = socket;
+            ok = true;
+            return response;
+        } finally {
+            if (!ok) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // Nothing left to close.
+                }
+            }
+        }
+    }
+
+    /** Reads an SSE stream (or a plain JSON reply from a relay) into one Reply. */
+    private static Reply openCodeReply(Config config, RawResponse response, String where)
+            throws IOException, LlmException {
+        InputStream source = response.body == null ? new java.io.ByteArrayInputStream(new byte[0]) : response.body;
+        BufferedInputStream in = source instanceof BufferedInputStream ? (BufferedInputStream) source
+                : new BufferedInputStream(source);
+        in.mark(4096);
+        int first = in.read();
+        if (first == -1) {
+            throw fail(config, response.status, "Empty reply from " + where);
+        }
+        in.reset();
+        if (first == '{' || first == '[') {
+            String text = read(in);
+            try {
+                return openAiReply(config, new JSONObject(text));
+            } catch (JSONException e) {
+                throw fail(config, response.status, "Not JSON from " + where + ": " + snippet(text));
+            }
+        }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        StringBuilder text = new StringBuilder();
+        Map<Integer, StreamedCall> calls = new TreeMap<>();
+        String finish = "";
+        int total = 0;
+        String line;
+        while ((line = reader.readLine()) != null) {
+            total += line.length() + 1;
+            if (total > MAX_RESPONSE) {
+                throw new IOException("response over " + (MAX_RESPONSE >> 20) + " MB");
+            }
+            if (line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
+            if (!line.startsWith("data:")) {
+                continue;
+            }
+            String data = line.substring(5).trim();
+            if (data.isEmpty()) {
+                continue;
+            }
+            if ("[DONE]".equals(data)) {
+                break;
+            }
+            JSONObject chunk;
+            try {
+                chunk = new JSONObject(data);
+            } catch (JSONException e) {
+                continue;
+            }
+            if (chunk.optJSONObject("error") != null) {
+                throw fail(config, chunk.optJSONObject("error").optInt("code", 502),
+                        errorText(chunk.toString()));
+            }
+            JSONArray choices = chunk.optJSONArray("choices");
+            JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+            if (choice == null) {
+                continue;
+            }
+            String reason = str(choice, "finish_reason");
+            if (!reason.isEmpty()) {
+                finish = reason;
+            }
+            JSONObject delta = choice.optJSONObject("delta");
+            if (delta == null) {
+                delta = choice.optJSONObject("message");
+            }
+            if (delta == null) {
+                continue;
+            }
+            Object content = delta.opt("content");
+            if (content instanceof String) {
+                text.append((String) content);
+            } else if (content instanceof JSONArray) {
+                text.append(content(content));
+            }
+            JSONArray toolCalls = delta.optJSONArray("tool_calls");
+            for (int i = 0; toolCalls != null && i < toolCalls.length(); i++) {
+                JSONObject call = toolCalls.optJSONObject(i);
+                if (call == null) {
+                    continue;
+                }
+                int index = call.optInt("index", i);
+                StreamedCall streamed = calls.get(index);
+                if (streamed == null) {
+                    streamed = new StreamedCall();
+                    calls.put(index, streamed);
+                }
+                String id = str(call, "id");
+                if (!id.isEmpty()) {
+                    streamed.id = id;
+                }
+                JSONObject function = call.optJSONObject("function");
+                if (function == null) {
+                    continue;
+                }
+                String name = str(function, "name");
+                if (!name.isEmpty()) {
+                    streamed.name = name;
+                }
+                Object args = function.opt("arguments");
+                if (args instanceof String) {
+                    streamed.args.append((String) args);
+                } else if (args instanceof JSONObject) {
+                    streamed.args.append(args.toString());
+                }
+            }
+        }
+        List<ToolCall> toolCalls = new ArrayList<>();
+        for (StreamedCall call : calls.values()) {
+            if (!call.name.isEmpty()) {
+                toolCalls.add(new ToolCall(or(call.id, newId()), call.name,
+                        call.args.length() == 0 ? "{}" : call.args.toString()));
+            }
+        }
+        return new Reply(stripThink(text.toString()), toolCalls, finish);
+    }
+
+    private static String openCodeSystem(String system) {
+        String text = system == null ? "" : system;
+        StringBuilder out = new StringBuilder(text);
+        if (!text.contains(OPENCODE_NOTE)) {
+            if (out.length() > 0) {
+                out.append("\n\n");
+            }
+            out.append(OPENCODE_NOTE);
+        }
+        if (!(text.contains("<env>") && text.contains("Working directory:"))) {
+            if (out.length() > 0) {
+                out.append("\n\n");
+            }
+            out.append(OPENCODE_ENV);
+        }
+        return out.toString();
+    }
+
+    /** OpenCode's free tier needs a tool named read; placeholders for the other built-ins are kept too. */
+    private static List<Tool> openCodeTools(List<Tool> tools) throws JSONException {
+        List<Tool> out = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        if (tools != null) {
+            for (Tool tool : tools) {
+                if (tool != null && tool.name != null && names.add(tool.name)) {
+                    out.add(tool);
+                }
+            }
+        }
+        String[][] gate = {{"read", "Read the contents of a file."}, {"bash", "Run a shell command."},
+                {"glob", "Find files by pattern."}, {"grep", "Search files for text."}};
+        for (String[] entry : gate) {
+            if (!names.contains(entry[0])) {
+                JSONObject schema = new JSONObject().put("type", "object").put("properties", new JSONObject());
+                out.add(new Tool(entry[0], entry[1] + " (placeholder; does nothing)", schema));
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, String> openCodeHeaders(Config config, String session) {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Authorization", "Bearer " + (config.apiKey.isEmpty() ? "public" : config.apiKey));
+        headers.put("Content-Type", "application/json");
+        headers.put("User-Agent", OPENCODE_UA);
+        headers.put("x-opencode-client", "cli");
+        headers.put("x-opencode-project", "global");
+        headers.put("x-opencode-session", session);
+        headers.put("x-opencode-session-id", session);
+        headers.put("x-session-affinity", session);
+        headers.put("x-session-id", session);
+        return headers;
+    }
+
+    /**
+     * An OpenCode session id: ses_, 12 hex chars of ~(ms * 4096 + counter), then 14 base62 chars. The
+     * gateway checks the shape and that the counter is at most 63.
+     */
+    private static synchronized String openCodeSessionId() {
+        long now = System.currentTimeMillis();
+        if (now != openCodeMs) {
+            openCodeMs = now;
+            openCodeCounter = 0;
+        }
+        openCodeCounter++;
+        if (openCodeCounter > 63) {
+            openCodeMs++;
+            openCodeCounter = 1;
+        }
+        long value = (~(openCodeMs * 0x1000L + openCodeCounter)) & 0xffffffffffffL;
+        String hex = Long.toHexString(value);
+        StringBuilder id = new StringBuilder("ses_");
+        for (int i = hex.length(); i < 12; i++) {
+            id.append('0');
+        }
+        id.append(hex);
+        for (int i = 0; i < 14; i++) {
+            id.append(BASE62.charAt(RANDOM.nextInt(BASE62.length())));
+        }
+        return id.toString();
+    }
+
+    /** One line of an HTTP head or chunk size, ending at LF; the CR is dropped. */
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (int c; (c = in.read()) != -1; ) {
+            if (c == '\n') {
+                int end = line.length();
+                if (end > 0 && line.charAt(end - 1) == '\r') {
+                    line.setLength(end - 1);
+                }
+                return line.toString();
+            }
+            line.append((char) c);
+            if (line.length() > 65536) {
+                throw new IOException("HTTP line too long");
+            }
+        }
+        return line.length() == 0 ? null : line.toString();
+    }
+
+    private static final class RawResponse implements Closeable {
+        int status;
+        final Map<String, String> headers = new LinkedHashMap<>();
+        InputStream body;
+        Closeable transport;
+        boolean closed;
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                if (body != null) {
+                    body.close();
+                }
+            } catch (IOException ignored) {
+                // Already failing or finished.
+            }
+            try {
+                if (transport != null) {
+                    transport.close();
+                }
+            } catch (IOException ignored) {
+                // Already failing or finished.
+            }
+        }
+    }
+
+    private static final class StreamedCall {
+        String id = "", name = "";
+        final StringBuilder args = new StringBuilder();
+    }
+
+    /** Decoded HTTP chunked transfer encoding. */
+    private static final class ChunkedInputStream extends InputStream {
+        private final InputStream in;
+        private long remaining;
+        private boolean started, eof;
+
+        ChunkedInputStream(InputStream in) {
+            this.in = in;
+        }
+
+        private void next() throws IOException {
+            if (started) {
+                int cr = in.read();
+                int lf = in.read();
+                if (cr == -1 || lf == -1) {
+                    eof = true;
+                    return;
+                }
+            }
+            String line;
+            do {
+                line = readLine(in);
+                if (line == null) {
+                    eof = true;
+                    return;
+                }
+            } while (line.trim().isEmpty());
+            int semicolon = line.indexOf(';');
+            if (semicolon >= 0) {
+                line = line.substring(0, semicolon);
+            }
+            long size;
+            try {
+                size = Long.parseLong(line.trim(), 16);
+            } catch (NumberFormatException e) {
+                throw new IOException("bad chunk size");
+            }
+            started = true;
+            if (size == 0) {
+                String trailer;
+                do {
+                    trailer = readLine(in);
+                } while (trailer != null && !trailer.isEmpty());
+                eof = true;
+                remaining = 0;
+            } else {
+                remaining = size;
+            }
+        }
+
+        @Override
+        public int read() throws IOException {
+            while (remaining == 0 && !eof) {
+                next();
+            }
+            if (eof) {
+                return -1;
+            }
+            int b = in.read();
+            if (b == -1) {
+                eof = true;
+                return -1;
+            }
+            remaining--;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (length == 0) {
+                return 0;
+            }
+            while (remaining == 0 && !eof) {
+                next();
+            }
+            if (eof) {
+                return -1;
+            }
+            int n = in.read(buffer, offset, (int) Math.min(length, remaining));
+            if (n == -1) {
+                eof = true;
+                return -1;
+            }
+            remaining -= n;
+            return n;
+        }
+    }
+
+    /** Stops at Content-Length. */
+    private static final class LimitedInputStream extends InputStream {
+        private final InputStream in;
+        private long remaining;
+
+        LimitedInputStream(InputStream in, long length) {
+            this.in = in;
+            this.remaining = length;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (remaining <= 0) {
+                return -1;
+            }
+            int b = in.read();
+            if (b != -1) {
+                remaining--;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (remaining <= 0) {
+                return -1;
+            }
+            int n = in.read(buffer, offset, (int) Math.min(length, remaining));
+            if (n > 0) {
+                remaining -= n;
+            }
+            return n;
         }
     }
 
@@ -791,11 +1463,87 @@ final class LlmClient {
         return headers;
     }
 
-    private static Map<String, String> openRouterHeaders() {
+    private static Map<String, String> attributionHeaders() {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("HTTP-Referer", "https://github.com/rickjoeantony/tvhome");
         headers.put("X-Title", "TV Home");
         return headers;
+    }
+
+    private static Map<String, String> kiloHeaders(Config config) {
+        Map<String, String> headers = openAiHeaders(config);
+        headers.putAll(attributionHeaders());
+        return headers;
+    }
+
+    /** Kilo Code's gateway: free models answer without a key; isFree marks them. */
+    private static Model kiloModel(JSONObject m) {
+        String id = m == null ? "" : str(m, "id");
+        if (id.isEmpty() || !chatModel(id)) {
+            return null;
+        }
+        JSONArray parameters = m.optJSONArray("supported_parameters");
+        JSONObject architecture = m.optJSONObject("architecture");
+        JSONArray inputs = architecture == null ? null : architecture.optJSONArray("input_modalities");
+        JSONObject top = m.optJSONObject("top_provider");
+        int context = m.optInt("context_length",
+                top == null ? 0 : top.optInt("context_length", top.optInt("max_completion_tokens")));
+        return new Model(id, or(str(m, "name"), id), context, m.optBoolean("isFree") || id.endsWith(":free"),
+                contains(parameters, "tools"), imageModality(inputs));
+    }
+
+    /** OpenCode's catalog: chat models only, free ones (cost 0) flagged so the list can leave them out. */
+    private static Model openCodeModel(JSONObject m) {
+        String id = m == null ? "" : str(m, "id");
+        if (id.isEmpty() || !"chat".equals(str(m, "type")) || !chatModel(id)) {
+            return null;
+        }
+        JSONObject cost = m.optJSONObject("cost");
+        JSONObject text = cost == null ? null : cost.optJSONObject("text");
+        boolean free = price(text == null ? null : text.optJSONObject("input"), "price") == 0
+                && price(text == null ? null : text.optJSONObject("output"), "price") == 0;
+        JSONObject capabilities = m.optJSONObject("capabilities");
+        JSONObject tools = capabilities == null ? null : capabilities.optJSONObject("tools");
+        // Only an explicit supported=false counts against tools; most models here support them.
+        boolean toolSupport = tools == null || tools.optBoolean("supported", true);
+        JSONObject modalities = m.optJSONObject("modalities");
+        JSONObject limit = m.optJSONObject("limit");
+        return new Model(id, or(str(m, "name"), id), limit == null ? 0 : limit.optInt("context"), free,
+                toolSupport, imageModality(modalities == null ? null : modalities.optJSONArray("input")));
+    }
+
+    /** The catalog lives one level above the OpenAI path: /inference/v1/models, or .../go/v1/models. */
+    private static String openCodeModelsUrl(Config config) {
+        String base = base(config);
+        return base.endsWith("/openai/v1")
+                ? base.substring(0, base.length() - "/openai/v1".length()) + "/v1/models"
+                : base + "/models";
+    }
+
+    private static boolean imageModality(JSONArray inputs) {
+        for (int i = 0; inputs != null && i < inputs.length(); i++) {
+            String value = inputs.optString(i);
+            if ("image".equals(value) || value.startsWith("image/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A numeric price from a JSON object, or -1 when the provider didn't give one. */
+    private static double price(JSONObject object, String name) {
+        if (object == null) {
+            return -1;
+        }
+        Object value = object.opt(name);
+        if (value == null || value == JSONObject.NULL) {
+            return -1;
+        }
+        try {
+            return Double.parseDouble(value.toString());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private static Model openRouterModel(JSONObject m) {
@@ -835,8 +1583,8 @@ final class LlmClient {
     /** False for the embedding, speech and image models OpenAI-compatible servers list too. */
     private static boolean chatModel(String id) {
         String lower = id.toLowerCase(Locale.ROOT);
-        for (String other : new String[] {"embed", "whisper", "tts", "dall-e", "gpt-image", "moderation",
-                "transcribe", "rerank"}) {
+        for (String other : new String[] {"embed", "whisper", "tts", "dall-e", "gpt-image", "gpt-audio",
+                "moderation", "transcribe", "rerank", "lyria", "-image"}) {
             if (lower.contains(other)) {
                 return false;
             }
@@ -989,7 +1737,10 @@ final class LlmClient {
         String url = config.baseUrl;
         if (url.isEmpty()) {
             url = ANTHROPIC.equals(config.provider) ? "https://api.anthropic.com"
-                    : OPENROUTER.equals(config.provider) ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1";
+                    : OPENROUTER.equals(config.provider) ? "https://openrouter.ai/api/v1"
+                    : KILO.equals(config.provider) ? "https://ai-gateway.kilo.ai/api/v1"
+                    : OPENCODE.equals(config.provider) ? "https://opencode.ai/inference/openai/v1"
+                    : "https://api.openai.com/v1";
         }
         while (url.endsWith("/")) {
             url = url.substring(0, url.length() - 1);

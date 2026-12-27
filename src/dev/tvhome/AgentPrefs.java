@@ -11,14 +11,20 @@ import android.content.SharedPreferences;
  */
 final class AgentPrefs {
 
-    static final String ANTHROPIC = "anthropic", OPENAI = "openai", OPENROUTER = "openrouter";
+    static final String ANTHROPIC = "anthropic", OPENAI = "openai", OPENROUTER = "openrouter",
+            KILO = "kilo", OPENCODE = "opencode";
 
     private AgentPrefs() {
     }
 
+    static boolean known(String id) {
+        return ANTHROPIC.equals(id) || OPENAI.equals(id) || OPENROUTER.equals(id)
+                || KILO.equals(id) || OPENCODE.equals(id);
+    }
+
     static String provider(Context c) {
         String id = prefs(c).getString("provider", OPENROUTER);
-        return ANTHROPIC.equals(id) || OPENAI.equals(id) ? id : OPENROUTER;
+        return known(id) ? id : OPENROUTER;
     }
 
     static void setProvider(Context c, String id) {
@@ -39,6 +45,8 @@ final class AgentPrefs {
         switch (provider) {
             case ANTHROPIC: return "https://api.anthropic.com";
             case OPENAI: return "https://api.openai.com/v1";
+            case KILO: return "https://ai-gateway.kilo.ai/api/v1";
+            case OPENCODE: return "https://opencode.ai/inference/openai/v1";
             default: return "https://openrouter.ai/api/v1";
         }
     }
@@ -64,11 +72,13 @@ final class AgentPrefs {
         switch (provider) {
             case ANTHROPIC: return "claude-sonnet-5-5";
             case OPENAI: return "gpt-4o-mini";
+            case KILO: return "kilo-auto/free";
+            case OPENCODE: return "big-pickle";
             default: return "openrouter/auto";
         }
     }
 
-    /** OpenRouter's model list shows only models that cost nothing. */
+    /** OpenRouter's, Kilo Code's and OpenCode's model lists show only models that cost nothing. */
     static boolean freeOnly(Context c) {
         return prefs(c).getBoolean("free_only", true);
     }
@@ -339,10 +349,15 @@ final class AgentPrefs {
         return options[0];
     }
 
-    /** A key is set, or the base URL points at a custom server, which may need none (Ollama, LM Studio). */
+    /**
+     * A key is set, the base URL points at a custom server, which may need none (Ollama, LM Studio),
+     * or the provider is Kilo Code or OpenCode, whose free models answer without a key.
+     */
     static boolean configured(Context c) {
         String provider = provider(c);
-        return !apiKey(c, provider).trim().isEmpty() || !baseUrl(c, provider).equals(defaultBaseUrl(provider));
+        return KILO.equals(provider) || OPENCODE.equals(provider)
+                || !apiKey(c, provider).trim().isEmpty()
+                || !baseUrl(c, provider).equals(defaultBaseUrl(provider));
     }
 
     /** The current provider's endpoint, key and model. */

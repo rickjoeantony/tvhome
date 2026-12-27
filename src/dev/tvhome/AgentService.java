@@ -32,8 +32,9 @@ import java.util.function.Predicate;
  * The assistant's eyes and hands on other apps' screens: AgentTools reads the active window as a
  * numbered list of nodes, acts on them by number, sends system keys and takes screenshots here.
  * It is separate from HomeKeyService so screen access can be turned off without losing the Home
- * button. It also opens the assistant from the IR remote's voice key, which arrives as
- * KEYCODE_SEARCH and never reaches the assistant role (only the BT remote's ASSIST does).
+ * button. It also opens the assistant from the remote's voice key: SEARCH from the IR layouts,
+ * BUTTON_14 from the Airtel IR layout, and ASSIST from the BT remote (the role normally catches
+ * ASSIST first; this catches it if it reaches the key filter).
  *
  * Enable over adb, keeping HomeKeyService:
  *   settings put secure enabled_accessibility_services dev.tvhome/.HomeKeyService:dev.tvhome/.AgentService
@@ -106,9 +107,11 @@ public class AgentService extends AccessibilityService {
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
-        // press_key's `input keyevent SEARCH` comes from the virtual keyboard and goes to the app.
-        if (event.getKeyCode() != KeyEvent.KEYCODE_SEARCH
-                || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+        int code = event.getKeyCode();
+        boolean voiceKey = code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_BUTTON_14
+                || code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_ASSIST;
+        // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app.
+        if (!voiceKey || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
             return false;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
