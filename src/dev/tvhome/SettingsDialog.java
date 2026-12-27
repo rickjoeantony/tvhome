@@ -106,6 +106,9 @@ final class SettingsDialog {
             AgentPrefs.KILO, AgentPrefs.OPENCODE};
     private static final String[] PROVIDER_NAMES = {"Claude compatible", "OpenAI compatible", "OpenRouter",
             "Kilo Code", "OpenCode"};
+    private static final String[] RECOGNIZERS = {AgentPrefs.RECOGNIZER_GOOGLE,
+            AgentPrefs.RECOGNIZER_GROQ, AgentPrefs.RECOGNIZER_DEEPGRAM};
+    private static final String[] RECOGNIZER_NAMES = {"Google", "Groq Whisper", "Deepgram Nova-3"};
     private static final int[] MAX_STEPS = {10, 15, 25, 40};
     private static final String[] MAX_STEP_NAMES = {"10", "15", "25", "40"};
     private static final float[] VOICE_SPEEDS = {0.8f, 1f, 1.2f, 1.4f};
@@ -623,6 +626,25 @@ final class SettingsDialog {
         link(rows, "Secondary key", "Another remote key that opens the assistant",
                 keyName(AgentPrefs.secondaryKey(activity), false), () -> showKeyCapture(false));
 
+        groupLabel(rows, "Voice input");
+        choiceRow(rows, "Speech recognizer", RECOGNIZER_NAMES,
+                indexOf(RECOGNIZERS, AgentPrefs.recognizer(activity)), i -> {
+                    AgentPrefs.setRecognizer(activity, RECOGNIZERS[i]);
+                    redraw.run();
+                });
+        String recognizer = AgentPrefs.recognizer(activity);
+        if (!AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer)) {
+            String speechKey = AgentPrefs.speechApiKey(activity, recognizer);
+            link(rows, "Speech API key", "Kept on this TV only, never in backups",
+                    speechKey.isEmpty() ? "Not set" : masked(speechKey), this::showSpeechKey);
+            rows.addView(line(AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)
+                    ? "Groq's free tier runs Whisper large-v3-turbo in the cloud: about 8 audio hours a day."
+                            + " Get a key at console.groq.com/keys."
+                    : "Deepgram Nova-3 runs in the cloud and comes with $200 free credit."
+                            + " Get a key at console.deepgram.com.",
+                    14, theme.textSecondary));
+        }
+
         groupLabel(rows, "Model provider");
         choiceRow(rows, "Provider", PROVIDER_NAMES, indexOf(PROVIDERS, provider), i -> {
             AgentPrefs.setProvider(activity, PROVIDERS[i]);
@@ -1073,6 +1095,28 @@ final class SettingsDialog {
                 help = "OpenRouter's API. Change it only for a gateway that copies it.";
         }
         rows.addView(line(help, 14, theme.textSecondary));
+    }
+
+    private void showSpeechKey() {
+        String recognizer = AgentPrefs.recognizer(activity);
+        String key = AgentPrefs.speechApiKey(activity, recognizer);
+        LinearLayout rows = textEntry("Speech API key",
+                key.isEmpty() ? "Type or paste the key" : "Current key " + masked(key), "",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, text -> {
+                    if (!text.isEmpty()) {
+                        AgentPrefs.setSpeechApiKey(activity, recognizer, text);
+                    }
+                }, this::showSpeechKey, this::showAssistant);
+        if (!key.isEmpty()) {
+            row(rows, null, "Remove key", "Use another key or switch back to Google", null, () -> {
+                AgentPrefs.setSpeechApiKey(activity, recognizer, "");
+                showAssistant();
+            });
+        }
+        rows.addView(line("Kept on this TV only, never in a settings backup. Leave the field empty to keep"
+                + " the current key. From a computer: tools/assistant-config.sh speech " + recognizer + " KEY",
+                14, theme.textSecondary));
     }
 
     private void showApiKey() {
@@ -1530,6 +1574,7 @@ final class SettingsDialog {
             case "Assistant": return "The AI that the voice button talks to";
             case "Primary key": return "Press a key to open the assistant";
             case "Secondary key": return "Press an extra key to open the assistant";
+            case "Speech API key": return "Key for the cloud speech recognizer";
             case "Base URL": return "Where the assistant sends its requests";
             case "API key": return "Your provider's key, kept on this TV only";
             case "Model": return "The model the assistant thinks with";

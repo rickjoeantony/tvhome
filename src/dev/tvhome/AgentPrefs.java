@@ -122,6 +122,35 @@ final class AgentPrefs {
         return secondary != 0 && keyCode == secondary;
     }
 
+    // --- Speech recognizer -----------------------------------------------------------------------
+
+    static final String RECOGNIZER_GOOGLE = "google", RECOGNIZER_GROQ = "groq",
+            RECOGNIZER_DEEPGRAM = "deepgram";
+
+    /** google (built in), groq (Whisper cloud) or deepgram (Nova-3 cloud). */
+    static String recognizer(Context c) {
+        return oneOf(prefs(c).getString("speech_recognizer", RECOGNIZER_GOOGLE),
+                RECOGNIZER_GOOGLE, RECOGNIZER_GROQ, RECOGNIZER_DEEPGRAM);
+    }
+
+    static void setRecognizer(Context c, String recognizer) {
+        prefs(c).edit().putString("speech_recognizer", recognizer).apply();
+    }
+
+    static String recognizerName(String recognizer) {
+        return RECOGNIZER_GROQ.equals(recognizer) ? "Groq"
+                : RECOGNIZER_DEEPGRAM.equals(recognizer) ? "Deepgram" : "Google";
+    }
+
+    /** API key for a cloud speech recognizer, kept per provider and never backed up. */
+    static String speechApiKey(Context c, String recognizer) {
+        return prefs(c).getString("speech_" + recognizer + "_key", "");
+    }
+
+    static void setSpeechApiKey(Context c, String recognizer, String key) {
+        prefs(c).edit().putString("speech_" + recognizer + "_key", key == null ? "" : key.trim()).apply();
+    }
+
     /** Claude-compatible proxies that want Authorization: Bearer instead of x-api-key. */
     static boolean anthropicBearer(Context c) {
         return prefs(c).getBoolean("anthropic_bearer", false);

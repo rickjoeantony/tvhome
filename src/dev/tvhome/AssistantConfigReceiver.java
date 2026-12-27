@@ -47,6 +47,17 @@ public final class AssistantConfigReceiver extends BroadcastReceiver {
         if (intent.hasExtra("secondary_key")) {
             AgentPrefs.setSecondaryKey(context, intent.getIntExtra("secondary_key", 0));
         }
+        if (intent.hasExtra("recognizer")) {
+            String recognizer = intent.getStringExtra("recognizer");
+            if (AgentPrefs.RECOGNIZER_GOOGLE.equals(recognizer) || AgentPrefs.RECOGNIZER_GROQ.equals(recognizer)
+                    || AgentPrefs.RECOGNIZER_DEEPGRAM.equals(recognizer)) {
+                AgentPrefs.setRecognizer(context, recognizer);
+            }
+        }
+        if (intent.hasExtra("speech_key")) {
+            AgentPrefs.setSpeechApiKey(context, AgentPrefs.recognizer(context),
+                    intent.getStringExtra("speech_key"));
+        }
         String request = intent.getStringExtra("request");
         if (request != null) {
             // Runs like a spoken request: progress and the reply on the overlay card.

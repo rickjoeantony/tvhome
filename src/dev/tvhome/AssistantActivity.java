@@ -310,8 +310,9 @@ public class AssistantActivity extends Activity {
         confirmOnly = false;
         confirmRow.setVisibility(View.GONE);
         cancelListening();
-        if (!voiceInput.available()) {
-            idle("Voice input isn't available on this TV. Type your request instead");
+        String problem = voiceInput.problem();
+        if (problem != null) {
+            idle(problem);
             takeFocus(field);
             return;
         }
@@ -398,6 +399,18 @@ public class AssistantActivity extends Activity {
                 showPrompt();
             }
             idle(speechError(error));
+        }
+
+        @Override
+        public void onErrorText(String message) {
+            if (!listening) {
+                return;
+            }
+            listening = false;
+            if (!heard) {
+                showPrompt();
+            }
+            idle(message);
         }
     });
 

@@ -75,6 +75,12 @@ final class AgentPrefs {
     static boolean isAssistantKey(Context c, int keyCode);
     static void setPrimaryKey(Context c, int keyCode);
     static void setSecondaryKey(Context c, int keyCode);
+    static final String RECOGNIZER_GOOGLE = "google", RECOGNIZER_GROQ = "groq",
+            RECOGNIZER_DEEPGRAM = "deepgram";
+    static String recognizer(Context c);
+    static void setRecognizer(Context c, String recognizer);
+    static String speechApiKey(Context c, String recognizer);
+    static void setSpeechApiKey(Context c, String recognizer, String key);
     static boolean anthropicBearer(Context c);      // send Authorization: Bearer instead of x-api-key
     static void setAnthropicBearer(Context c, boolean on);
     static boolean speakReplies(Context c);         // TextToSpeech, default true
