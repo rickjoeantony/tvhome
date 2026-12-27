@@ -453,6 +453,10 @@ public class HomeActivity extends Activity {
             }
         }
         if (idleOverlay != null && idleOverlay.getVisibility() == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                    || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(event); // volume works without waking the clock
+            }
             if (pressed) {
                 hideIdleClock();
                 idleSwallowKey = keyCode;
@@ -1460,6 +1464,7 @@ public class HomeActivity extends Activity {
         chipRow.setClipToPadding(false); // the first chip's ring reaches into the side margin
         RowScrollView scroller = new RowScrollView(this, side);
         scroller.setSmoothScrollingEnabled(motion);
+        scroller.forceHasOverlappingRendering(false); // so its fade-in needs no offscreen layer
         scroller.addView(chipRow);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
         params.leftMargin = -side;
