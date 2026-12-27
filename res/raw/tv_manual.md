@@ -593,8 +593,9 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.3, versionCode 5 (Kilo Code, OpenCode, extra voice-key
-  fallback and Assistant key bindings; 2.2 was code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+- Installed on the TV: versionName 2.4, versionCode 6 (Kilo Code, OpenCode, extra voice-key
+  fallback, Assistant key bindings and TTS prewarm; 2.3 was code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -815,6 +816,9 @@ From `VoiceInput.java` [U at runtime except where tagged]:
   `com.google.android.tts/...GoogleTTSRecognitionService`, through `EXTRA_AUDIO_SOURCE` with
   `EXTRA_AUDIO_SOURCE_ENCODING`, `..._SAMPLING_RATE` and `..._CHANNEL_COUNT`. Nothing is lost while
   the model loads.
+- Reply speech starts with the reply text: `AgentLoop.prepareSpeech()` initializes TextToSpeech as
+  soon as the panel opens, listening starts or a run starts, and Relay.end() draws the text before
+  calling speak(). This removes the one-to-two second voice lag after the text appears (2.4).
 - While listening it takes audio focus (`AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`, usage ASSISTANT) so
   players pause, and mutes STREAM_MUSIC 350 ms after the mic starts (after the 260 ms chime) for
   apps that ignore focus (CloudStream keeps playing). Both are released when the audio ends.

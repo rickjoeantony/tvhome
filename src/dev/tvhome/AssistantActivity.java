@@ -212,6 +212,7 @@ public class AssistantActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        AgentLoop.get(this).prepareSpeech(); // voice replies start with the text
         AgentOverlay overlay = Relay.overlay();
         if (overlay != null) {
             overlay.hide(); // it would sit on top of this panel
@@ -304,6 +305,7 @@ public class AssistantActivity extends Activity {
         AgentLoop loop = AgentLoop.get(this);
         loop.cancel(); // a run still going would press keys on this panel
         loop.stopSpeaking();
+        loop.prepareSpeech(); // TTS is ready before the reply arrives
         hideKeyboard();
         confirmOnly = false;
         confirmRow.setVisibility(View.GONE);
@@ -1292,9 +1294,6 @@ public class AssistantActivity extends Activity {
         }
 
         private void end(String text, boolean error) {
-            if (AgentPrefs.speakReplies(app)) {
-                AgentLoop.get(app).speak(text);
-            }
             AssistantActivity panel = panel();
             AgentOverlay overlay = panel == null ? card() : null;
             long hold = AgentPrefs.replyHoldSeconds(app) * 1000L;
@@ -1306,6 +1305,9 @@ public class AssistantActivity extends Activity {
                 overlay.reply(text, hold);
             } else {
                 Toast.makeText(app, text, Toast.LENGTH_LONG).show();
+            }
+            if (AgentPrefs.speakReplies(app)) {
+                AgentLoop.get(app).speak(text);
             }
         }
 

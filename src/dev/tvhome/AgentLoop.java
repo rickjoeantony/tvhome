@@ -119,6 +119,7 @@ final class AgentLoop {
     /** Starts request on a background thread, cancelling any run still going. Main thread only. */
     void run(String request, Listener listener) {
         cancel();
+        prepareSpeech(); // warm the TTS engine while the model works so the reply speaks at once
         if (tools == null) {
             tools = new AgentTools(app);
             tools.setConfirm(this::confirm);
@@ -620,6 +621,22 @@ final class AgentLoop {
         if (text == null || text.trim().isEmpty()) {
             return;
         }
+        prepareSpeech();
+        if (ttsReady) {
+            say(text);
+        } else {
+            ttsPending = text;
+        }
+    }
+
+    /**
+     * Starts the TTS engine early, while the panel listens or the model works, so the first word
+     * plays with the reply text instead of a second or two after it. Main thread only.
+     */
+    void prepareSpeech() {
+        if (!AgentPrefs.speakReplies(app)) {
+            return;
+        }
         main.removeCallbacks(ttsShutdown);
         main.postDelayed(ttsShutdown, TTS_IDLE_MS);
         if (tts == null) {
@@ -634,11 +651,6 @@ final class AgentLoop {
                 }
                 ttsPending = null;
             });
-        }
-        if (ttsReady) {
-            say(text);
-        } else {
-            ttsPending = text;
         }
     }
 
