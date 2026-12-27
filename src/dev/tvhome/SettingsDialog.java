@@ -975,6 +975,9 @@ final class SettingsDialog {
         groupLabel(rows, "Reply voice");
         quietToggle(rows, "Speak replies", "Read answers aloud with the TV's voice",
                 AgentPrefs.speakReplies(activity), on -> AgentPrefs.setSpeakReplies(activity, on));
+        quietToggle(rows, "Speak progress updates",
+                "Say “Sure, let me do it” and short updates during long waits or retries",
+                AgentPrefs.speakProgress(activity), on -> AgentPrefs.setSpeakProgress(activity, on));
         choiceRow(rows, "Speed", VOICE_SPEED_NAMES, nearest(VOICE_SPEEDS, AgentPrefs.voiceSpeed(activity)), i -> {
             AgentPrefs.setVoiceSpeed(activity, VOICE_SPEEDS[i]);
             redraw.run();

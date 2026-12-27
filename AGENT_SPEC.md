@@ -87,6 +87,8 @@ final class AgentPrefs {
     static void setAssistantBubble(Context c, boolean on);
     static String ttsVoice(Context c);               // "" = engine default
     static void setTtsVoice(Context c, String name);
+    static boolean speakProgress(Context c);         // short spoken updates, default true
+    static void setSpeakProgress(Context c, boolean on);
     static boolean anthropicBearer(Context c);      // send Authorization: Bearer instead of x-api-key
     static void setAnthropicBearer(Context c, boolean on);
     static boolean speakReplies(Context c);         // TextToSpeech, default true

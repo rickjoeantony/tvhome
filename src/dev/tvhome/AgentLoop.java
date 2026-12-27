@@ -97,6 +97,33 @@ final class AgentLoop {
     private String ttsPending;
     private final Runnable ttsShutdown = this::shutdownTtsWhenIdle;
 
+    /** Short spoken progress while a model run works; main thread only. */
+    private static final long PROGRESS_FIRST_MS = 6000;
+    private static final long PROGRESS_EVERY_MS = 12000;
+    private static final String[] START_PHRASES = {"Sure, let me do it.", "Okay, on it.",
+            "Got it, let me check.", "Sure, one moment.", "Alright, let me try that."};
+    private static final String[] UPDATE_PHRASES = {"One moment, still working on it.",
+            "Let me try this.", "Almost there, thanks for waiting.",
+            "Still on it, sorry for the delay.", "Hmm, let me try another way."};
+    private static final String[] RETRY_PHRASES = {"That didn't work, let me try another way.",
+            "Hmm, let me try something else.", "Not quite, let me try this instead."};
+    private final java.util.Random random = new java.util.Random();
+    private int progressRun = -1;
+    private long lastProgressAt;
+    private final Runnable progressTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (progressRun != generation || !AgentPrefs.speakProgress(app)
+                    || !AgentPrefs.speakReplies(app)) {
+                return;
+            }
+            if (confirmation == null) {
+                speakProgress(UPDATE_PHRASES);
+            }
+            main.postDelayed(this, PROGRESS_EVERY_MS);
+        }
+    };
+
     private static final class Confirmation {
         final String question;
         final CountDownLatch answered = new CountDownLatch(1);
@@ -131,6 +158,7 @@ final class AgentLoop {
         int run = generation;
         worker = new Thread(() -> {
             if (!instant(run, request, listener)) {
+                startProgress(run);
                 loop(run, request, listener);
             }
         }, "assistant");
@@ -190,6 +218,7 @@ final class AgentLoop {
     /** Stops the current run; it reports nothing more. Main thread only. */
     void cancel() {
         generation++;
+        stopProgress();
         if (worker != null) {
             worker.interrupt(); // ends a confirm or wait; an HTTP call finishes and is dropped
             worker = null;
@@ -227,7 +256,7 @@ final class AgentLoop {
     private void loop(int run, String request, Listener listener) {
         LlmClient.Config config = AgentPrefs.config(app);
         if (!AgentPrefs.configured(app)) {
-            post(run, () -> listener.onError("Add your " + name(config.provider)
+            postDone(run, () -> listener.onError("Add your " + name(config.provider)
                     + " API key in TV Home Settings > Assistant."));
             return;
         }
@@ -257,7 +286,7 @@ final class AgentLoop {
                     String text = reply.text == null || reply.text.trim().isEmpty() ? "Done." : reply.text.trim();
                     messages.add(LlmClient.Message.assistant(text, null));
                     commit(run, messages);
-                    post(run, () -> listener.onReply(text));
+                    postDone(run, () -> listener.onReply(text));
                     return;
                 }
                 messages.add(LlmClient.Message.assistant(reply.text, calls));
@@ -269,18 +298,25 @@ final class AgentLoop {
                     LlmClient.Message result = runTool(call);
                     messages.add(result);
                     String resultText = result.text;
+                    if (resultText != null && resultText.startsWith("Error")) {
+                        main.post(() -> {
+                            if (run == generation && confirmation == null) {
+                                speakProgress(RETRY_PHRASES);
+                            }
+                        });
+                    }
                     post(run, () -> listener.onStep(call.name, call.argsJson, resultText));
                 }
                 commit(run, messages);
             }
-            post(run, () -> listener.onError("I stopped after " + maxSteps
+            postDone(run, () -> listener.onError("I stopped after " + maxSteps
                     + " steps without finishing. Try a more specific request."));
         } catch (LlmClient.LlmException e) {
-            post(run, () -> listener.onError(explain(e, config)));
+            postDone(run, () -> listener.onError(explain(e, config)));
         } catch (RuntimeException e) {
             // A bug in a tool or a reply parser must not take the launcher's process down with it.
             Log.w(TAG, "Assistant run failed", e);
-            post(run, () -> listener.onError("Something went wrong: " + clip(String.valueOf(e.getMessage()), 120)));
+            postDone(run, () -> listener.onError("Something went wrong: " + clip(String.valueOf(e.getMessage()), 120)));
         }
     }
 
@@ -309,6 +345,16 @@ final class AgentLoop {
     private void post(int run, Runnable callback) {
         main.post(() -> {
             if (run == generation) {
+                callback.run();
+            }
+        });
+    }
+
+    /** A final reply or error: stops progress chatter before handing it to the UI. */
+    private void postDone(int run, Runnable callback) {
+        main.post(() -> {
+            if (run == generation) {
+                stopProgress();
                 callback.run();
             }
         });
@@ -725,6 +771,41 @@ final class AgentLoop {
         if (tts != null && ttsReady) {
             tts.stop();
         }
+    }
+
+    /** Starts spoken progress for a model run; main thread only. */
+    private void startProgress(int run) {
+        main.post(() -> {
+            if (run != generation || !AgentPrefs.speakProgress(app) || !AgentPrefs.speakReplies(app)) {
+                return;
+            }
+            progressRun = run;
+            lastProgressAt = 0;
+            speakProgress(START_PHRASES);
+            main.removeCallbacks(progressTicker);
+            main.postDelayed(progressTicker, PROGRESS_FIRST_MS);
+        });
+    }
+
+    private void stopProgress() {
+        progressRun = -1;
+        main.removeCallbacks(progressTicker);
+    }
+
+    /** Speaks one short progress phrase without cutting a phrase already playing or a confirm. */
+    private void speakProgress(String[] phrases) {
+        if (!AgentPrefs.speakProgress(app) || !AgentPrefs.speakReplies(app)) {
+            return;
+        }
+        if (tts == null || !ttsReady || tts.isSpeaking() || confirmation != null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastProgressAt < 2500) {
+            return;
+        }
+        lastProgressAt = now;
+        say(phrases[random.nextInt(phrases.length)]);
     }
 
     private void shutdownTtsWhenIdle() {

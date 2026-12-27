@@ -593,12 +593,13 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.13, versionCode 15 (Kilo Code, OpenCode, extra voice-key
+- Installed on the TV: versionName 2.14, versionCode 16 (Kilo Code, OpenCode, extra voice-key
   fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
   selectable speech recognizer with Groq/Gemini speech models, always-on bubble, reading-time reply
-  hold, reply voice picker and Gemini thought-signature round-trip; 2.12 was code 14, 2.11 code 13,
-  2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
-  code 5, 2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
+  hold, reply voice picker, Gemini thought-signature round-trip and spoken progress updates; 2.13
+  was code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6
+  code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3)
+  [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -913,6 +914,17 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
   after TV Home's rules).
 - Listening: Speech language (TV language, English India/US/UK, Tamil, Hindi, Telugu, Malayalam,
   Kannada), Listen when the panel opens (on), Chime when listening starts (on).
+- Spoken progress updates (2.14, default on): `AgentPrefs.speakProgress`, toggled under Reply
+  voice > Speak progress updates. For model runs (not instant commands), AgentLoop speaks a random
+  start phrase at once ("Sure, let me do it.", "Okay, on it.", "Got it, let me check.", "Sure, one
+  moment.", "Alright, let me try that."), then every 12 s after the first 6 s a wait phrase ("One
+  moment, still working on it.", "Let me try this.", "Almost there, thanks for waiting.", "Still on
+  it, sorry for the delay.", "Hmm, let me try another way."), and a retry phrase after a tool result
+  starting `Error` ("That didn't work, let me try another way.", "Hmm, let me try something else.",
+  "Not quite, let me try this instead."). Phrases are skipped while TTS is speaking, while a
+  confirmation is waiting, or when replies/progress are off; the final reply flushes any progress
+  phrase. Verified on the emulator: TTS dispatch requests at 0 s, 6 s and every 12 s during a long
+  tool run.
 - Reply voice: Speak replies (on), Speed (0.8x, Normal, 1.2x, 1.4x), Pitch, Voice (picker page
   listing the TV engine's voices for the speech language, all locales of that language, sorted
   selected-locale first then quality and Cloud before On-device; rows show name, locale, internet or

@@ -215,6 +215,15 @@ final class AgentPrefs {
         putBoolean(c, "speak_replies", on);
     }
 
+    /** Say short progress phrases ("Sure, let me do it") while a model run works. */
+    static boolean speakProgress(Context c) {
+        return prefs(c).getBoolean("speak_progress", true);
+    }
+
+    static void setSpeakProgress(Context c, boolean on) {
+        putBoolean(c, "speak_progress", on);
+    }
+
     /** Ask on the TV before a shell command that could delete or change something. */
     static boolean confirmRisky(Context c) {
         return prefs(c).getBoolean("confirm_risky", true);
