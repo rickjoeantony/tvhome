@@ -1,64 +1,399 @@
 package dev.tvhome;
 
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
  * The user's IPTV sources and their channels: saved sources, channel lists loaded in the
  * background and cached on disk, favourites and recently watched IPTV channels, and turning a
  * channel into a playable IptvStream. Every method is safe on the main thread except resolve().
+ *
+ * Sources live in the "iptv" preferences file, never in Prefs, which Settings exports. Each
+ * source's channels are cached in files/iptv/&lt;id&gt;.jsonl (a meta line, then one channel per
+ * line), read off the main thread on first use; until then channels() is empty and listeners
+ * hear when the list arrives. Refreshes run one at a time on a background thread.
  */
 final class IptvStore {
+
+    /** The group groups() lists, and inGroup() accepts, for channels without a group. */
+    static final String NO_GROUP = "Other";
+
+    private static final String PREFS = "iptv";
+    private static final long STALE_MS = 12 * 60 * 60 * 1000L;
+    /** A stale list found while the launcher runs for days is refreshed at most this often. */
+    private static final long AUTO_RETRY_MS = 60 * 60 * 1000L;
+    private static final int RECENT_MAX = 30;
+    private static final int SEARCH_MAX = 200;
+    private static final int TIMEOUT_MS = 60000;
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** Downloads, one at a time, so two big playlists never fight for memory. */
+    private static final ExecutorService NETWORK = Executors.newSingleThreadExecutor(r -> thread(r, "iptv-refresh"));
+    /** Cache reads, so a slow refresh never delays what is already on disk. */
+    private static final ExecutorService DISK = Executors.newSingleThreadExecutor(r -> thread(r, "iptv-cache"));
+    private static final List<Runnable> LISTENERS = new CopyOnWriteArrayList<>();
+    private static final Map<String, Lineup> LINEUPS = new HashMap<>();
+    /** Refreshes waiting to start, with everyone to tell when they finish. */
+    private static final Map<String, List<Consumer<String>>> QUEUED = new HashMap<>();
+
+    private static List<IptvSource> sources;
+    private static Set<String> favourites;
+    private static boolean started;
 
     private IptvStore() {
     }
 
+    /** One source's channels as loaded, with the lookups built once off the main thread. */
+    private static final class Snapshot {
+        static final Snapshot EMPTY = new Snapshot(Collections.emptyList(), 0, Collections.emptyList(), "");
+
+        final List<IptvChannel> channels;
+        final List<String> groups;
+        final Map<String, IptvChannel> byId;
+        /** Each name folded by fold(), with a leading space so " word" finds word starts. */
+        final String[] names;
+        final long updated;
+        final List<String> epg;
+        final String note;
+
+        Snapshot(List<IptvChannel> channels, long updated, List<String> epg, String note) {
+            this.channels = Collections.unmodifiableList(channels);
+            this.updated = updated;
+            this.epg = epg;
+            this.note = note == null ? "" : note;
+            Set<String> g = new LinkedHashSet<>();
+            boolean ungrouped = false;
+            byId = new HashMap<>(channels.size() * 2);
+            names = new String[channels.size()];
+            for (int i = 0; i < channels.size(); i++) {
+                IptvChannel ch = channels.get(i);
+                if (ch.group.isEmpty()) {
+                    ungrouped = true;
+                } else {
+                    g.add(ch.group);
+                }
+                byId.putIfAbsent(ch.id, ch);
+                names[i] = " " + fold(ch.name);
+            }
+            if (ungrouped) {
+                g.add(NO_GROUP);
+            }
+            groups = Collections.unmodifiableList(new ArrayList<>(g));
+        }
+    }
+
+    private static final class Lineup {
+        /** Null until the disk cache has been read. */
+        volatile Snapshot snap;
+        volatile boolean loading;
+        volatile String error;
+        volatile long autoRefreshAt;
+        boolean cacheQueued;
+    }
+
+    // --- Listeners -------------------------------------------------------------------------------
+
+    /** Runs on the main thread whenever channel lists, statuses, sources or favourites change. */
+    static void addListener(Runnable listener) {
+        LISTENERS.add(listener);
+    }
+
+    static void removeListener(Runnable listener) {
+        LISTENERS.remove(listener);
+    }
+
+    private static void changed() {
+        MAIN.post(() -> {
+            for (Runnable r : LISTENERS) {
+                r.run();
+            }
+        });
+    }
+
+    /**
+     * Reads every enabled source's cached channels in the background, then refreshes those older
+     * than 12 hours. Home calls it at start; the other methods call it too, so it runs once.
+     */
+    static void preload(Context c) {
+        Context app = c.getApplicationContext();
+        synchronized (IptvStore.class) {
+            if (started) {
+                return;
+            }
+            started = true;
+        }
+        SharedPreferences p = prefs(app);
+        String id = p.getString("install_id", null);
+        if (id == null) {
+            id = randomId(7);
+            p.edit().putString("install_id", id).apply();
+        }
+        UserAgents.installId = id;
+        DISK.execute(() -> {
+            boolean any = false;
+            for (IptvSource s : loadSources(app)) {
+                if (s.enabled) {
+                    Snapshot snap = readCache(app, s.id, lineup(s.id));
+                    any |= !snap.channels.isEmpty();
+                    refreshIfStale(app, s.id, lineup(s.id), snap);
+                }
+            }
+            if (any) {
+                changed();
+            }
+        });
+    }
+
     // --- Sources ---------------------------------------------------------------------------------
 
+    /** Copies: edit one and pass it to save(). */
     static List<IptvSource> sources(Context c) {
-        return new ArrayList<>();
+        List<IptvSource> out = new ArrayList<>();
+        for (IptvSource s : loadSources(c.getApplicationContext())) {
+            out.add(s.copy());
+        }
+        return out;
     }
 
     static IptvSource source(Context c, String id) {
-        return null;
+        IptvSource s = stored(c.getApplicationContext(), id);
+        return s == null ? null : s.copy();
     }
 
-    /** Adds the source, or replaces the one with the same id; a new source gets an id here. */
+    /**
+     * Adds the source, or replaces the one with the same id; a new source gets an id here (set on
+     * the object passed in too). A new source, or one whose address, login or headers changed, is
+     * refreshed right away; a refresh() call just after joins that one.
+     */
     static void save(Context c, IptvSource source) {
+        Context app = c.getApplicationContext();
+        boolean refetch;
+        String id;
+        synchronized (IptvStore.class) {
+            List<IptvSource> list = new ArrayList<>(loadSources(app));
+            if (source.id == null || source.id.isEmpty()) {
+                String fresh;
+                do {
+                    fresh = "s" + randomId(6);
+                } while (indexOf(list, fresh) >= 0);
+                source.id = fresh;
+            }
+            IptvSource saved = source.copy();
+            id = saved.id;
+            int at = indexOf(list, id);
+            IptvSource old = at >= 0 ? list.get(at) : null;
+            refetch = saved.enabled && (old == null || !old.enabled || !fetchKey(old).equals(fetchKey(saved)));
+            if (at >= 0) {
+                list.set(at, saved);
+            } else {
+                list.add(saved);
+            }
+            sources = list;
+            writeSources(app, list);
+        }
+        if (refetch) {
+            refresh(app, id, null);
+        }
+        changed();
     }
 
     static void remove(Context c, String id) {
+        Context app = c.getApplicationContext();
+        synchronized (IptvStore.class) {
+            List<IptvSource> list = new ArrayList<>(loadSources(app));
+            int at = indexOf(list, id);
+            if (at < 0) {
+                return;
+            }
+            list.remove(at);
+            sources = list;
+            writeSources(app, list);
+            LINEUPS.remove(id);
+            Set<String> favs = new LinkedHashSet<>(favs(app));
+            favs.removeIf(k -> k.startsWith(id + "/"));
+            favourites = favs;
+            writeList(app, "favourites", new ArrayList<>(favs));
+            List<String> recent = readList(app, "recent");
+            recent.removeIf(k -> k.startsWith(id + "/"));
+            writeList(app, "recent", recent);
+        }
+        prefs(app).edit().remove("stalker." + id).apply();
+        StalkerClient.forget(id);
+        // After any refresh already running: it finds the source gone and writes nothing more.
+        NETWORK.execute(() -> cacheFile(app, id).delete());
+        changed();
     }
 
     // --- Channels --------------------------------------------------------------------------------
 
     /** The source's channels from memory or the disk cache; empty until a refresh has loaded them. */
     static List<IptvChannel> channels(Context c, String sourceId) {
-        return Collections.emptyList();
+        return snapshot(c, sourceId).channels;
     }
 
-    /** Groups in playlist order. */
+    /** Groups in playlist order; NO_GROUP last when some channels have none. */
     static List<String> groups(Context c, String sourceId) {
-        return Collections.emptyList();
+        return snapshot(c, sourceId).groups;
     }
 
     static List<IptvChannel> inGroup(Context c, String sourceId, String group) {
-        return Collections.emptyList();
+        List<IptvChannel> out = new ArrayList<>();
+        boolean none = NO_GROUP.equals(group);
+        for (IptvChannel ch : snapshot(c, sourceId).channels) {
+            if (ch.group.equals(group) || none && ch.group.isEmpty()) {
+                out.add(ch);
+            }
+        }
+        return out;
     }
 
-    /** Channels of every enabled source whose name matches query, best first. */
+    /**
+     * Channels of every enabled source whose name matches query, best first: the channel number,
+     * the whole name, the name's start, a word start, every word as a word start, then anywhere.
+     * Case, accents' forms and ᴴᴰ-style letters don't matter (NFKC).
+     */
     static List<IptvChannel> search(Context c, String query) {
-        return Collections.emptyList();
+        String q = fold(query == null ? "" : query);
+        if (q.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String spaced = " " + q;
+        String[] words = spaced.substring(1).split(" ");
+        for (int i = 0; i < words.length; i++) {
+            words[i] = " " + words[i];
+        }
+        boolean digits = q.matches("\\d+");
+        List<List<IptvChannel>> ranks = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            ranks.add(new ArrayList<>());
+        }
+        for (IptvSource s : loadSources(c.getApplicationContext())) {
+            if (!s.enabled) {
+                continue;
+            }
+            Snapshot snap = snapshot(c, s.id);
+            for (int i = 0; i < snap.names.length; i++) {
+                int rank = rank(snap.names[i], snap.channels.get(i).number, q, spaced, words, digits);
+                if (rank >= 0) {
+                    ranks.get(rank).add(snap.channels.get(i));
+                }
+            }
+        }
+        List<IptvChannel> out = new ArrayList<>();
+        for (List<IptvChannel> rank : ranks) {
+            for (IptvChannel ch : rank) {
+                if (out.size() >= SEARCH_MAX) {
+                    return out;
+                }
+                out.add(ch);
+            }
+        }
+        return out;
     }
 
-    /** The channel with this IptvChannel.key(), or null. */
+    private static int rank(String name, String number, String q, String spaced, String[] words, boolean digits) {
+        if (digits && number.equals(q)) {
+            return 0;
+        }
+        if (name.length() == spaced.length() && name.equals(spaced)) {
+            return 1;
+        }
+        if (name.startsWith(spaced)) {
+            return 2;
+        }
+        if (name.contains(spaced)) {
+            return 3;
+        }
+        boolean all = words.length > 1;
+        for (int i = 0; all && i < words.length; i++) {
+            all = name.contains(words[i]);
+        }
+        if (all) {
+            return 4;
+        }
+        if (digits && number.startsWith(q)) {
+            return 5;
+        }
+        return name.indexOf(q) > 0 ? 6 : -1;
+    }
+
+    /** NFKC, lower case, and anything but letters, digits and combining marks as single spaces. */
+    static String fold(String s) {
+        String t = Normalizer.normalize(s, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(t.length());
+        boolean space = true;
+        for (int i = 0; i < t.length(); i++) {
+            char ch = t.charAt(i);
+            int type = Character.getType(ch);
+            // Tamil and Devanagari vowel signs are marks, not letters; they belong to the word.
+            if (Character.isLetterOrDigit(ch) || type == Character.NON_SPACING_MARK
+                    || type == Character.COMBINING_SPACING_MARK || type == Character.ENCLOSING_MARK
+                    || Character.isSurrogate(ch)) {
+                sb.append(ch);
+                space = false;
+            } else if (!space) {
+                sb.append(' ');
+                space = true;
+            }
+        }
+        int end = sb.length();
+        return end > 0 && sb.charAt(end - 1) == ' ' ? sb.substring(0, end - 1) : sb.toString();
+    }
+
+    /** The channel with this IptvChannel.key(), or null (also while its source's list loads). */
     static IptvChannel find(Context c, String key) {
-        return null;
+        int slash = key == null ? -1 : key.indexOf('/');
+        if (slash <= 0) {
+            return null;
+        }
+        return snapshot(c, key.substring(0, slash)).byId.get(key.substring(slash + 1));
+    }
+
+    /** Guide URLs: the source's own, else what the playlist or the Xtream panel names. */
+    static List<String> epgUrls(Context c, String sourceId) {
+        IptvSource s = stored(c.getApplicationContext(), sourceId);
+        if (s != null && !s.epgUrl.trim().isEmpty()) {
+            return Collections.singletonList(s.epgUrl.trim());
+        }
+        return snapshot(c, sourceId).epg;
     }
 
     /**
@@ -66,40 +401,544 @@ final class IptvStore {
      * on success or a short error for the user ("Portal rejected the MAC address").
      */
     static void refresh(Context c, String sourceId, Consumer<String> done) {
-        if (done != null) {
-            done.accept("Not built yet");
+        Context app = c.getApplicationContext();
+        preload(app);
+        synchronized (IptvStore.class) {
+            List<Consumer<String>> waiting = QUEUED.get(sourceId);
+            if (waiting != null) {
+                if (done != null) {
+                    waiting.add(done);
+                }
+                return;
+            }
+            waiting = new ArrayList<>();
+            if (done != null) {
+                waiting.add(done);
+            }
+            QUEUED.put(sourceId, waiting);
+            lineup(sourceId).loading = true;
         }
+        changed();
+        NETWORK.execute(() -> {
+            List<Consumer<String>> callbacks;
+            synchronized (IptvStore.class) {
+                callbacks = QUEUED.remove(sourceId);
+            }
+            String error = load(app, sourceId);
+            synchronized (IptvStore.class) {
+                lineup(sourceId).loading = QUEUED.containsKey(sourceId);
+            }
+            MAIN.post(() -> {
+                for (Consumer<String> cb : callbacks) {
+                    cb.accept(error);
+                }
+                for (Runnable r : LISTENERS) {
+                    r.run();
+                }
+            });
+        });
     }
 
     /** One line for Settings: "649 channels, updated 5 min ago", "Loading..." or the last error. */
     static String status(Context c, String sourceId) {
-        return "";
+        Lineup l = lineup(sourceId);
+        Snapshot s = snapshot(c, sourceId);
+        String count = count(s.channels.size());
+        if (l.loading) {
+            return s.channels.isEmpty() ? "Loading..." : "Updating " + count + "...";
+        }
+        if (l.snap == null) {
+            return "Loading...";
+        }
+        String error = l.error;
+        if (error != null) {
+            return s.channels.isEmpty() ? error : error + " (showing " + count + " saved earlier)";
+        }
+        if (s.updated == 0) {
+            return "Not loaded yet";
+        }
+        String line = count + ", updated " + ago(s.updated);
+        return s.note.isEmpty() ? line : line + ", " + s.note;
     }
 
     /** Worker thread only: the URL and headers to play now (a Stalker portal makes a fresh link). */
     static IptvStream resolve(Context c, IptvChannel channel) throws IOException {
-        throw new IOException("Not built yet");
+        Context app = c.getApplicationContext();
+        IptvSource s = stored(app, channel.sourceId);
+        if (s == null) {
+            throw new IOException("This channel's source was removed");
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        IptvHttp.putHeader(headers, "User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
+        Map<String, String> props = new LinkedHashMap<>(channel.props);
+        String url = channel.url;
+        if (IptvSource.STALKER.equals(s.type)) {
+            StalkerClient st = stalker(app, s);
+            try {
+                url = st.link(channel);
+            } catch (IOException e) {
+                throw new IOException(message(e, s));
+            } finally {
+                saveSession(app, s, st);
+            }
+            IptvHttp.putHeaders(headers, st.streamHeaders());
+            props.remove(StalkerClient.NEEDS_LINK);
+        } else {
+            IptvHttp.putHeaders(headers, UserAgents.sourceHeaders(s, true));
+        }
+        IptvHttp.putHeaders(headers, channel.headers);
+        return new IptvStream(channel, url, headers, props);
     }
 
     // --- Favourites and recent -------------------------------------------------------------------
 
-    static List<String> favourites(Context c) {
-        return Collections.emptyList();
+    static synchronized List<String> favourites(Context c) {
+        return new ArrayList<>(favs(c.getApplicationContext()));
     }
 
-    static boolean isFavourite(Context c, String key) {
-        return false;
+    static synchronized boolean isFavourite(Context c, String key) {
+        return favs(c.getApplicationContext()).contains(key);
     }
 
     static void toggleFavourite(Context c, String key) {
+        Context app = c.getApplicationContext();
+        synchronized (IptvStore.class) {
+            Set<String> favs = new LinkedHashSet<>(favs(app));
+            if (!favs.remove(key)) {
+                favs.add(key);
+            }
+            favourites = favs;
+            writeList(app, "favourites", new ArrayList<>(favs));
+        }
+        changed();
     }
 
     /** The player calls this when a channel starts playing. */
     static void noteWatched(Context c, String key) {
+        Context app = c.getApplicationContext();
+        synchronized (IptvStore.class) {
+            List<String> recent = readList(app, "recent");
+            recent.remove(key);
+            recent.add(0, key);
+            while (recent.size() > RECENT_MAX) {
+                recent.remove(recent.size() - 1);
+            }
+            writeList(app, "recent", recent);
+        }
     }
 
     /** Recently watched channel keys, newest first. */
-    static List<String> recent(Context c) {
-        return Collections.emptyList();
+    static synchronized List<String> recent(Context c) {
+        return readList(c.getApplicationContext(), "recent");
+    }
+
+    // --- Loading ---------------------------------------------------------------------------------
+
+    private static Snapshot snapshot(Context c, String sourceId) {
+        if (sourceId == null) {
+            return Snapshot.EMPTY;
+        }
+        Context app = c.getApplicationContext();
+        preload(app);
+        Lineup l = lineup(sourceId);
+        Snapshot s = l.snap;
+        if (s == null) {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                return readCache(app, sourceId, l);
+            }
+            synchronized (IptvStore.class) {
+                if (l.cacheQueued) {
+                    return Snapshot.EMPTY;
+                }
+                l.cacheQueued = true;
+            }
+            DISK.execute(() -> {
+                if (!readCache(app, sourceId, l).channels.isEmpty()) {
+                    changed();
+                }
+            });
+            return Snapshot.EMPTY;
+        }
+        refreshIfStale(app, sourceId, l, s);
+        return s;
+    }
+
+    /** A launcher runs for days: a list past 12 hours old refreshes itself, at most hourly. */
+    private static void refreshIfStale(Context app, String sourceId, Lineup l, Snapshot s) {
+        long now = System.currentTimeMillis();
+        if (Math.abs(now - s.updated) < STALE_MS || l.loading || now - l.autoRefreshAt < AUTO_RETRY_MS) {
+            return;
+        }
+        IptvSource source = stored(app, sourceId);
+        if (source != null && source.enabled) {
+            l.autoRefreshAt = now;
+            refresh(app, sourceId, null);
+        }
+    }
+
+    private static Snapshot readCache(Context app, String sourceId, Lineup l) {
+        synchronized (l) {
+            if (l.snap == null) {
+                l.snap = readFile(cacheFile(app, sourceId), sourceId);
+            }
+            return l.snap;
+        }
+    }
+
+    /** Fetches and caches one source; null on success, else the error to show. */
+    private static String load(Context app, String sourceId) {
+        IptvSource s = stored(app, sourceId);
+        if (s == null) {
+            return "This source was removed";
+        }
+        Lineup l = lineup(sourceId);
+        try {
+            Snapshot fresh = fetch(app, s);
+            Snapshot old = readCache(app, sourceId, l);
+            if (fresh.channels.isEmpty() && !old.channels.isEmpty()) {
+                throw new IOException("The source sent no channels this time");
+            }
+            if (stored(app, sourceId) == null) {
+                return "This source was removed";
+            }
+            writeCache(app, sourceId, fresh);
+            synchronized (l) {
+                l.snap = fresh;
+            }
+            l.error = null;
+            return null;
+        } catch (IOException | RuntimeException e) {
+            String msg = e instanceof IOException ? message(e, s)
+                    : "Could not read this source (" + e.getClass().getSimpleName() + ")";
+            l.error = msg;
+            readCache(app, sourceId, l);
+            return msg;
+        } catch (OutOfMemoryError e) {
+            l.error = "This playlist is too big for the TV's memory";
+            return l.error;
+        }
+    }
+
+    private static Snapshot fetch(Context app, IptvSource s) throws IOException {
+        long now = System.currentTimeMillis();
+        switch (s.type) {
+            case IptvSource.XTREAM:
+                return xtream(s, now);
+            case IptvSource.STALKER:
+                StalkerClient st = stalker(app, s);
+                try {
+                    List<IptvChannel> list = st.channels(s.id, s.adult);
+                    String expiry = st.expiry();
+                    return new Snapshot(list, now, Collections.emptyList(), expiry.isEmpty() ? "" : "expires " + expiry);
+                } finally {
+                    saveSession(app, s, st);
+                }
+            default:
+                boolean getPhp = XtreamClient.isGetPhp(s.url);
+                if (getPhp && s.liveOnly) {
+                    // player_api gives proper categories and HLS links and skips the VOD rows; when
+                    // a panel turned it off, get.php still works as a plain playlist.
+                    try {
+                        return xtream(s, now);
+                    } catch (XtreamClient.AccountError e) {
+                        throw e;
+                    } catch (IOException e) {
+                        // Fall through to the playlist.
+                    }
+                }
+                return m3u(s, getPhp, now);
+        }
+    }
+
+    private static Snapshot xtream(IptvSource s, long now) throws IOException {
+        XtreamClient x = XtreamClient.forSource(s);
+        x.login();
+        return new Snapshot(x.live(s.id), now, Collections.singletonList(x.xmltvUrl()), x.note());
+    }
+
+    private static Snapshot m3u(IptvSource s, boolean xtreamIds, long now) throws IOException {
+        String url = s.url.trim();
+        if (!url.contains("://")) {
+            url = "http://" + url;
+        }
+        try (IptvHttp.Response r = IptvHttp.open(url, UserAgents.sourceHeaders(s, false), TIMEOUT_MS)) {
+            if (r.code >= 400) {
+                throw new IOException(r.code == 401 || r.code == 403 || r.code == 404
+                        ? "Server refused the playlist (HTTP " + r.code + "): check the address, login or User-Agent"
+                        : IptvHttp.statusText(r.code));
+            }
+            M3uParser parser = new M3uParser(s.id, r.url, s.liveOnly);
+            parser.xtreamIds = xtreamIds;
+            M3uParser.Result result = parser.parse(r.reader());
+            if (result.channels.isEmpty() && result.skipped > 0 && s.liveOnly) {
+                throw new IOException("This playlist has only movies and series, no live channels");
+            }
+            return new Snapshot(result.channels, now, result.epgUrls, "");
+        }
+    }
+
+    private static StalkerClient stalker(Context app, IptvSource s) throws IOException {
+        String endpoint = null;
+        String token = null;
+        try {
+            JSONObject saved = new JSONObject(prefs(app).getString("stalker." + s.id, "{}"));
+            if (IptvChannel.str(saved, "key").equals(StalkerClient.hex("SHA-256", StalkerClient.fingerprint(s)))) {
+                endpoint = IptvChannel.str(saved, "endpoint");
+                token = IptvChannel.str(saved, "token");
+            }
+        } catch (JSONException ignored) {
+            // Start a new session.
+        }
+        return StalkerClient.forSource(s, endpoint, token);
+    }
+
+    /** Keeps the portal's endpoint and token, so the next start skips discovery. */
+    private static void saveSession(Context app, IptvSource s, StalkerClient st) {
+        if (st.endpoint() == null) {
+            return;
+        }
+        try {
+            String value = new JSONObject().put("key", StalkerClient.hex("SHA-256", st.fingerprint))
+                    .put("endpoint", st.endpoint()).put("token", st.token() == null ? "" : st.token()).toString();
+            SharedPreferences p = prefs(app);
+            if (!value.equals(p.getString("stalker." + s.id, null))) {
+                p.edit().putString("stalker." + s.id, value).apply();
+            }
+        } catch (JSONException ignored) {
+            // Not saved; the next start discovers again.
+        }
+    }
+
+    /** A short reason without URLs or passwords, which exception messages can carry. */
+    private static String message(Throwable e, IptvSource s) {
+        if (e instanceof UnknownHostException) {
+            return "Can't find the server (no internet, or a wrong address)";
+        }
+        if (e instanceof SocketTimeoutException) {
+            return "The server did not answer in time";
+        }
+        if (e instanceof ConnectException || e instanceof NoRouteToHostException) {
+            return "Can't connect to the server";
+        }
+        if (e instanceof javax.net.ssl.SSLException) {
+            return "Secure connection to the server failed";
+        }
+        if (e instanceof FileNotFoundException) {
+            return "Not found on the server";
+        }
+        if (e instanceof java.util.zip.ZipException) {
+            return "The download is damaged (bad gzip or zip data)";
+        }
+        String m = e.getMessage();
+        if (m == null || m.isEmpty() || m.contains("://") || !s.password.isEmpty() && m.contains(s.password)) {
+            return "Network error (" + e.getClass().getSimpleName() + ")";
+        }
+        return m;
+    }
+
+    // --- Disk ------------------------------------------------------------------------------------
+
+    private static File cacheFile(Context app, String sourceId) {
+        return new File(new File(app.getFilesDir(), "iptv"), sourceId + ".jsonl");
+    }
+
+    /** Written to a temporary file, then renamed over the old one. */
+    private static void writeCache(Context app, String sourceId, Snapshot s) {
+        File file = cacheFile(app, sourceId);
+        File dir = file.getParentFile();
+        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
+            return;
+        }
+        File tmp = new File(dir, sourceId + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            Writer w = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8), 65536);
+            w.write(new JSONObject().put("v", 1).put("updated", s.updated).put("epg", new JSONArray(s.epg))
+                    .put("note", s.note).toString());
+            w.write('\n');
+            for (IptvChannel ch : s.channels) {
+                JSONObject o = ch.toJson();
+                o.remove("source");
+                w.write(o.toString());
+                w.write('\n');
+            }
+            w.flush();
+            out.getFD().sync();
+        } catch (IOException | JSONException e) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(file)) {
+            file.delete();
+            tmp.renameTo(file);
+        }
+    }
+
+    private static Snapshot readFile(File file, String sourceId) {
+        if (!file.isFile()) {
+            return Snapshot.EMPTY;
+        }
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(file),
+                StandardCharsets.UTF_8), 65536)) {
+            String line = r.readLine();
+            JSONObject meta = line == null ? null : new JSONObject(line);
+            if (meta == null || meta.optInt("v") != 1) {
+                return Snapshot.EMPTY;
+            }
+            Map<Object, Object> pool = new HashMap<>();
+            List<IptvChannel> list = new ArrayList<>();
+            while ((line = r.readLine()) != null) {
+                if (!line.isEmpty()) {
+                    try {
+                        list.add(IptvChannel.fromJson(new JSONObject(line), sourceId, pool));
+                    } catch (JSONException ignored) {
+                        // A damaged line; keep the rest.
+                    }
+                }
+            }
+            List<String> epg = new ArrayList<>();
+            JSONArray a = meta.optJSONArray("epg");
+            for (int i = 0; a != null && i < a.length(); i++) {
+                epg.add(a.optString(i));
+            }
+            return new Snapshot(list, meta.optLong("updated"), epg, IptvChannel.str(meta, "note"));
+        } catch (IOException | JSONException e) {
+            return Snapshot.EMPTY;
+        } catch (OutOfMemoryError e) {
+            return Snapshot.EMPTY;
+        }
+    }
+
+    // --- Preferences -----------------------------------------------------------------------------
+
+    private static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static synchronized List<IptvSource> loadSources(Context app) {
+        if (sources == null) {
+            List<IptvSource> list = new ArrayList<>();
+            try {
+                JSONArray a = new JSONArray(prefs(app).getString("sources", "[]"));
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject o = a.optJSONObject(i);
+                    if (o != null) {
+                        list.add(IptvSource.fromJson(o));
+                    }
+                }
+            } catch (JSONException ignored) {
+                // No sources rather than a crash.
+            }
+            sources = list;
+        }
+        return sources;
+    }
+
+    private static IptvSource stored(Context app, String id) {
+        for (IptvSource s : loadSources(app)) {
+            if (s.id.equals(id)) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private static void writeSources(Context app, List<IptvSource> list) {
+        JSONArray a = new JSONArray();
+        for (IptvSource s : list) {
+            a.put(s.toJson());
+        }
+        prefs(app).edit().putString("sources", a.toString()).apply();
+    }
+
+    private static int indexOf(List<IptvSource> list, String id) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id.equals(id)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** What a refresh depends on: everything but the name, guide, player and enabled switch. */
+    private static String fetchKey(IptvSource s) {
+        JSONObject o = s.toJson();
+        o.remove("name");
+        o.remove("epgUrl");
+        o.remove("player");
+        o.remove("enabled");
+        return o.toString();
+    }
+
+    private static Set<String> favs(Context app) {
+        if (favourites == null) {
+            favourites = new LinkedHashSet<>(readList(app, "favourites"));
+        }
+        return favourites;
+    }
+
+    private static List<String> readList(Context app, String key) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(prefs(app).getString(key, "[]"));
+            for (int i = 0; i < a.length(); i++) {
+                out.add(a.optString(i));
+            }
+        } catch (JSONException ignored) {
+            // Start over.
+        }
+        return out;
+    }
+
+    private static void writeList(Context app, String key, List<String> values) {
+        prefs(app).edit().putString(key, new JSONArray(values).toString()).apply();
+    }
+
+    // --- Small helpers ---------------------------------------------------------------------------
+
+    private static synchronized Lineup lineup(String sourceId) {
+        Lineup l = LINEUPS.get(sourceId);
+        if (l == null) {
+            l = new Lineup();
+            LINEUPS.put(sourceId, l);
+        }
+        return l;
+    }
+
+    private static Thread thread(Runnable r, String name) {
+        Thread t = new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            r.run();
+        }, name);
+        t.setDaemon(true);
+        return t;
+    }
+
+    private static String randomId(int length) {
+        SecureRandom random = new SecureRandom();
+        String digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append(digits.charAt(random.nextInt(digits.length())));
+        }
+        return sb.toString();
+    }
+
+    private static String count(int n) {
+        return n == 1 ? "1 channel" : String.format(Locale.US, "%,d channels", n);
+    }
+
+    private static String ago(long time) {
+        long minutes = (System.currentTimeMillis() - time) / 60000;
+        if (minutes < 1) {
+            return "just now";
+        }
+        if (minutes < 60) {
+            return minutes + " min ago";
+        }
+        if (minutes < 24 * 60) {
+            return minutes / 60 + " h ago";
+        }
+        long days = minutes / (24 * 60);
+        return days == 1 ? "1 day ago" : days + " days ago";
     }
 }
