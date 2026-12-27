@@ -102,6 +102,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         thread.setDaemon(true);
         return thread;
     });
+    private final Runnable finishLater = this::finish;
     private final Runnable zapTune = this::zapNow;
     private final Runnable endNumber = this::endNumber;
     private final Runnable hideBanner = () -> fadeOut(this.banner);
@@ -275,6 +276,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     /** Tunes the intent's channel, with the zap list the caller gave or the channel's group. */
     private void open(Intent intent) {
+        handler.removeCallbacks(finishLater);
         String key = intent.getStringExtra(EXTRA_KEY);
         List<IptvChannel> given = key == null ? null : IptvPlayer.takeZapList(key);
         IptvChannel channel = key == null ? null : IptvStore.find(this, key);
@@ -283,7 +285,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         if (channel == null) {
             showCard("Channel not found", "It may have left its playlist. Refresh the source in Settings.");
-            handler.postDelayed(this::finish, NOT_FOUND_MS);
+            handler.postDelayed(finishLater, NOT_FOUND_MS);
             return;
         }
         zap = given != null && indexOf(given, channel) >= 0 ? given : groupList(channel);
@@ -467,7 +469,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private void launch(String player, IptvStream ready) {
         String name = ExternalPlayers.name(player);
         if (!ExternalPlayers.open(this, player, ready)) {
-            fail("Couldn't open " + name, name + " is not installed or wouldn't start.", false);
+            fail("Couldn't open " + name, name + " is not installed or wouldn't start.", true);
             return;
         }
         noteWatched();
