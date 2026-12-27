@@ -205,8 +205,7 @@ final class SettingsDialog {
         window.setBackgroundDrawable(Wallpaper.background(activity, theme));
         window.setWindowAnimations(0); // the page fades in itself, unless motion is reduced
         dialog.setOnKeyListener((d, keyCode, event) -> {
-            if (captureTarget != 0) {
-                captureKey(keyCode, event);
+            if (captureTarget != 0 && captureKey(keyCode, event)) {
                 return true;
             }
             if (captureSwallowKey != 0) {
@@ -702,11 +701,11 @@ final class SettingsDialog {
     private void showKeyCapture(boolean primary) {
         captureTarget = primary ? 1 : 2;
         LinearLayout rows = page(primary ? "Primary key" : "Secondary key",
-                () -> showKeyCapture(primary), this::showAssistant);
+                () -> showKeyCapture(primary), this::cancelCapture);
         groupLabel(rows, "Press a key");
         String instruction = captureMessage != null ? captureMessage
                 : "Press the remote key you want for the " + (primary ? "primary" : "secondary")
-                + " assistant button. BACK cancels.";
+                + " assistant button. D-pad moves, BACK cancels.";
         TextView hint = line(instruction, 16, theme.text);
         hint.setPadding(px(8), px(6), px(8), px(12));
         rows.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
@@ -730,28 +729,81 @@ final class SettingsDialog {
                 showAssistant();
             });
         }
-        rows.addView(line("Reserved buttons stay as they are: D-pad, OK, BACK, Home, volume, power,"
-                + " Settings and Options.", 13, theme.textSecondary));
+        link(rows, "Cancel", "Keep the current key", "", this::cancelCapture);
+        rows.addView(line("Reserved buttons stay as they are: volume, power, Home, Menu and Settings."
+                + " Hotkeys such as Netflix, YouTube and Hotstar can be bound.", 13, theme.textSecondary));
         focus(rows, null);
     }
 
-    /** Handles a key press on the capture page; BACK cancels, reserved keys stay unbound. */
-    private void captureKey(int keyCode, KeyEvent event) {
+    private void cancelCapture() {
+        captureTarget = 0;
+        captureSwallowKey = 0;
+        captureMessage = null;
+        showAssistant();
+    }
+
+    /**
+     * Handles a key press on the capture page from the dialog itself. D-pad, OK, ENTER and BACK
+     * return false so focus still moves between the rows and BACK goes up.
+     */
+    private boolean captureKey(int keyCode, KeyEvent event) {
+        if (navigationKey(keyCode)) {
+            return false;
+        }
         if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() > 0) {
-            return;
+            return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            captureSwallowKey = keyCode;
-            captureTarget = 0;
-            captureMessage = null;
-            showAssistant();
-            return;
+        if (reservedKey(keyCode)) {
+            captureMessage = "That button stays reserved. Press another key, or BACK to cancel.";
+            showKeyCapture(captureTarget == 1);
+            return true;
         }
+        acceptCapturedKey(keyCode);
+        return true;
+    }
+
+    /** D-pad, OK, ENTER and BACK stay usable on the key capture page. */
+    static boolean navigationKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * A hardware key passed by AgentService's key filter while capturing. This catches global
+     * hotkeys such as Netflix, YouTube, Guide and Live TV before the system launches their app.
+     */
+    static void captureHardwareKey(int keyCode) {
+        SettingsDialog panel = openSettings;
+        if (panel != null && panel.captureTarget != 0 && !navigationKey(keyCode)) {
+            panel.activity.runOnUiThread(() -> {
+                if (panel.captureTarget != 0) {
+                    panel.captureHardware(keyCode);
+                }
+            });
+        }
+    }
+
+    private void captureHardware(int keyCode) {
         if (reservedKey(keyCode)) {
             captureMessage = "That button stays reserved. Press another key, or BACK to cancel.";
             showKeyCapture(captureTarget == 1);
             return;
         }
+        acceptCapturedKey(keyCode);
+        captureSwallowKey = 0; // AgentService swallows this key's UP itself
+    }
+
+    private void acceptCapturedKey(int keyCode) {
         int target = captureTarget;
         captureTarget = 0;
         captureSwallowKey = keyCode;
@@ -811,6 +863,16 @@ final class SettingsDialog {
             case "GUIDE": return "Guide";
             case "INFO": return "Info";
             case "CAPTIONS": return "Captions";
+            case "BUTTON_1": return "Hotstar";
+            case "BUTTON_2": return "Airtel Settings";
+            case "BUTTON_3": return "Netflix";
+            case "BUTTON_4": return "YouTube";
+            case "BUTTON_8": return "Notifications";
+            case "BUTTON_9": return "Prime Video";
+            case "BUTTON_10": return "Catch-up";
+            case "BUTTON_11": return "News";
+            case "BUTTON_12": return "Sports";
+            case "BUTTON_13": return "Specials";
             default:
                 break;
         }

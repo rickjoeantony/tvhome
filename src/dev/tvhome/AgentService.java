@@ -107,10 +107,19 @@ public class AgentService extends AccessibilityService {
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
-        if (SettingsDialog.capturingKey()) {
-            return false; // the key binding page in Settings reads this key
-        }
         int code = event.getKeyCode();
+        if (SettingsDialog.capturingKey()) {
+            // D-pad, OK, ENTER and BACK stay with Settings; other hardware keys are saved here so
+            // global hotkeys (Netflix, YouTube, Guide, Live TV) are bound instead of launching.
+            if (SettingsDialog.navigationKey(code)
+                    || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+                return false;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                SettingsDialog.captureHardwareKey(code);
+            }
+            return true;
+        }
         boolean voiceKey = AgentPrefs.isAssistantKey(this, code);
         // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app.
         if (!voiceKey || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {

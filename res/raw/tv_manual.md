@@ -593,9 +593,9 @@ Building, testing and pitfalls are in the developer notes on the laptop. Source:
 
 ### 8.1 Installed build and components
 
-- Installed on the TV: versionName 2.4, versionCode 6 (Kilo Code, OpenCode, extra voice-key
-  fallback, Assistant key bindings and TTS prewarm; 2.3 was code 5, 2.2 code 4, 2.1 code 3)
-  [V `dumpsys package dev.tvhome`].
+- Installed on the TV: versionName 2.5, versionCode 7 (Kilo Code, OpenCode, extra voice-key
+  fallback, Assistant key bindings, hotkey capture and TTS prewarm; 2.4 was code 6, 2.3 code 5,
+  2.2 code 4, 2.1 code 3) [V `dumpsys package dev.tvhome`].
   Runtime grants now: RECORD_AUDIO, WRITE_SECURE_SETTINGS, READ_TV_LISTINGS, READ_MEDIA_IMAGES;
   appops WRITE_SETTINGS and GET_USAGE_STATS allow, SYSTEM_ALERT_WINDOW default [V].
 - Components (manifest in the source tree; all present in the installed package [V]):
@@ -744,15 +744,20 @@ tools/assistant-config.sh anthropic BASE_URL KEY MODEL [bearer]
 - Assistant key bindings [V live 2026-12-27, emulator]: Settings > Assistant > Assistant keys has
   Primary key (default "Voice assistant", meaning the built-in remotes' voice key) and Secondary key
   (default "None"). OK on either row opens a press-a-key page; the next non-reserved remote key is
-  saved at once and returns to Assistant. BACK cancels. D-pad, OK, BACK, Home, volume, power,
-  Settings and Options are reserved and show a hint instead of binding. A bound primary replaces the
-  default voice aliases in AgentService (the ASSISTANT role still handles the BT voice key); a
-  secondary key is added on top. The pages show "Reset primary key" / "Remove secondary key" when
-  set. Stored as ints `assist_primary_key` and `assist_secondary_key` in SharedPreferences
-  `assistant`; 0 means default/None. `AgentPrefs.isAssistantKey(c, keyCode)` is the single check
-  used by AgentService and AssistantActivity. While the capture page is open,
-  `SettingsDialog.capturingKey()` makes AgentService pass keys through to the dialog. adb can set
-  them with `--ei primary_key CODE --ei secondary_key CODE` on AssistantConfigReceiver.
+  saved at once and returns to Assistant. D-pad moves between the rows, OK on Cancel/Reset/Remove
+  works, and BACK cancels. On the TV, AgentService's accessibility key filter catches hardware hotkeys
+  (Netflix BUTTON_3, YouTube BUTTON_4, Hotstar BUTTON_1, Guide, Live TV, etc.) while the capture page
+  is open and saves them there, returning true so Airtel's GlobalKeyReceiver does not launch the
+  app; the filter runs before interceptKeyBeforeDispatching [AOSP InputDispatcher]. D-pad, OK, ENTER
+  and BACK are navigation keys passed to Settings; volume, power, Home, Menu, Settings and unknown
+  are reserved and show a hint instead of binding. Key labels map Airtel hotkeys (Netflix, YouTube,
+  Hotstar, Prime Video, Airtel Settings, News, Sports, Catch-up, Specials, Notifications). A bound
+  primary replaces the default voice aliases in AgentService (the ASSISTANT role still handles the
+  BT voice key); a secondary key is added on top. The pages show "Reset primary key" / "Remove
+  secondary key" when set. Stored as ints `assist_primary_key` and `assist_secondary_key` in
+  SharedPreferences `assistant`; 0 means default/None. `AgentPrefs.isAssistantKey(c, keyCode)` is
+  the single check used by AgentService and AssistantActivity. adb can set them with `--ei
+  primary_key CODE --ei secondary_key CODE` on AssistantConfigReceiver.
 - OpenCode [V live 2026-12-27, emulator]: free models need no key; the free-tier gate needs the
   OpenCode CLI client identity, not just an endpoint: `User-Agent: opencode/latest/2.2.5/cli`,
   `x-opencode-session`/`-session-id` headers shaped `ses_` + 12 lowercase hex + 14 base62 (hex is
