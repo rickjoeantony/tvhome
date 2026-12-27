@@ -92,7 +92,8 @@ final class LogoCache {
         POOL.allowCoreThreadTimeOut(true);
     }
 
-    private static volatile long pausedUntil;
+    /** Hosts that just failed, with when to try them again: one dead IPTV logo host can't stall the rest. */
+    private static final Map<String, Long> PAUSED = new ConcurrentHashMap<>();
     private static File directory;
 
     private LogoCache() {
@@ -240,30 +241,49 @@ final class LogoCache {
 
     /** The image bytes, trying the portrait poster when there's no logo; null if offline or missing. */
     private static byte[] fetch(String url) {
-        if (MISSING.contains(url) || SystemClock.elapsedRealtime() < pausedUntil) {
+        String host = host(url);
+        Long paused = PAUSED.get(host);
+        if (MISSING.contains(url) || paused != null && SystemClock.elapsedRealtime() < paused) {
             return null;
         }
         try {
-            byte[] bytes = download(url);
+            byte[] bytes = download(url, 0);
             if (bytes == null && url.contains(LOGO_HD)) {
-                bytes = download(url.replace(LOGO_HD, PORTRAIT_HD));
+                bytes = download(url.replace(LOGO_HD, PORTRAIT_HD), 0);
             }
             if (bytes == null) {
                 MISSING.add(url);
             }
             return bytes;
         } catch (IOException | RuntimeException e) {
-            pausedUntil = SystemClock.elapsedRealtime() + OFFLINE_PAUSE_MS;
+            PAUSED.put(host, SystemClock.elapsedRealtime() + OFFLINE_PAUSE_MS);
             return null;
         }
     }
 
-    /** The body; null for 4xx (no such image) or an oversized one. */
-    private static byte[] download(String url) throws IOException {
+    private static String host(String url) {
+        try {
+            String host = new URL(url).getHost();
+            return host == null ? "" : host;
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    /**
+     * The body; null for 4xx (no such image) or an oversized one. Follows a few redirects itself,
+     * since HttpURLConnection won't go from http to https and IPTV logo hosts often do.
+     */
+    private static byte[] download(String url, int redirects) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setConnectTimeout(TIMEOUT_MS);
         connection.setReadTimeout(TIMEOUT_MS);
         int code = connection.getResponseCode();
+        String location = connection.getHeaderField("Location");
+        if (code >= 300 && code < 400 && location != null && redirects < 3) {
+            connection.disconnect();
+            return download(new URL(new URL(url), location).toString(), redirects + 1);
+        }
         if (code != HttpURLConnection.HTTP_OK) {
             // Closing rather than disconnect() keeps the connection for the next logo: no new TLS handshake.
             InputStream error = connection.getErrorStream();
