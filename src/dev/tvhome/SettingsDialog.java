@@ -3864,7 +3864,9 @@ final class SettingsDialog {
         LinearLayout content = new LinearLayout(activity);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(px(14), px(12), px(14), px(12));
-        content.setClipChildren(false); // the focused tile's ring and glow reach past the tile row
+        // The focused tile's ring and glow reach past the tile row and into this padding.
+        content.setClipChildren(false);
+        content.setClipToPadding(false);
 
         LinearLayout header = new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
