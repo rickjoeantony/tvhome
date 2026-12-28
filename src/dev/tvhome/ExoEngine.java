@@ -68,7 +68,6 @@ final class ExoEngine implements Engine, Player.Listener {
     private static final int READ_TIMEOUT_MS = 15_000;
     private static final int MAX_BEHIND_LIVE_RETRIES = 5;
     private static final UUID WIDEVINE = new UUID(0xedef8ba979d64aceL, 0xa3c827dcd51d21edL);
-    private static final UUID CLEARKEY = new UUID(0x1077efecc0b24d02L, 0xace33c1e52e2fb4bL);
     private static final AudioAttributes ATTRIBUTES = new AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build();
 
@@ -77,7 +76,6 @@ final class ExoEngine implements Engine, Player.Listener {
     private final Listener listener;
     private final boolean catchup;
     private final ExoPlayer player;
-    private final DefaultDrmSessionManager drmManager;
     private final Engine.Failure setupFailure;
 
     // Player.Listener calls
@@ -98,7 +96,7 @@ final class ExoEngine implements Engine, Player.Listener {
         DefaultDrmSessionManager drm = null;
         Engine.Failure failure = null;
         try {
-            DrmSetup setup = drmSetup(stream, headers);
+            DrmSetup setup = IptvPlayer.isDrm(stream) ? drmSetup(stream, headers) : null;
             if (setup != null) {
                 drm = setup.manager;
             }
@@ -110,7 +108,6 @@ final class ExoEngine implements Engine, Player.Listener {
         } catch (DrmSetupException e) {
             failure = new Engine.Failure(e.title, e.detail, true, false, true);
         }
-        this.drmManager = drm;
         if (failure != null) {
             this.setupFailure = failure;
             this.player = null;
@@ -127,6 +124,7 @@ final class ExoEngine implements Engine, Player.Listener {
                 .setMediaSourceFactory(factory)
                 .setAudioAttributes(ATTRIBUTES, false)
                 .build();
+        exo.setMediaSource(source);
         this.player = exo;
     }
 
@@ -152,9 +150,6 @@ final class ExoEngine implements Engine, Player.Listener {
         if (player != null) {
             player.removeListener(this);
             player.release();
-        }
-        if (drmManager != null) {
-            drmManager.release();
         }
     }
 
@@ -588,7 +583,7 @@ final class ExoEngine implements Engine, Player.Listener {
 
     private static DrmSetup clearKeySetup(String key, Map<String, String> baseHeaders)
             throws DrmSetupException {
-        if (!supported(CLEARKEY)) {
+        if (!supported(C.CLEARKEY_UUID)) {
             throw new DrmSetupException("This TV doesn't support ClearKey",
                     "ClearKey DRM is not available here. Kodi may play it.");
         }
@@ -606,7 +601,7 @@ final class ExoEngine implements Engine, Player.Listener {
             }
             HttpMediaDrmCallback callback = new HttpMediaDrmCallback(first, httpFactory(headers));
             callback.setKeyRequestProperty("Content-Type", IptvPlayer.header(headers, "Content-Type"));
-            return new DrmSetup(buildManager(CLEARKEY, callback));
+            return new DrmSetup(buildManager(C.CLEARKEY_UUID, callback));
         }
         String json = null;
         if (first.toLowerCase(Locale.ROOT).startsWith("data:")) {
@@ -634,7 +629,7 @@ final class ExoEngine implements Engine, Player.Listener {
                     "Its key or key id isn't hex or base64. Kodi may play it.");
         }
         MediaDrmCallback callback = new LocalMediaDrmCallback(json.getBytes(StandardCharsets.UTF_8));
-        return new DrmSetup(buildManager(CLEARKEY, callback));
+        return new DrmSetup(buildManager(C.CLEARKEY_UUID, callback));
     }
 
     private static DefaultDrmSessionManager buildManager(UUID uuid, MediaDrmCallback callback) {
@@ -801,14 +796,22 @@ final class ExoEngine implements Engine, Player.Listener {
             if (target == null || target.isEmpty()) {
                 target = url;
             }
+            // Media3's Widevine provisioning endpoint expects the signed request in JSON.
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            write(body, "{\"signedRequest\":\"");
+            byte[] data = request.getData();
+            body.write(data, 0, data.length);
+            write(body, "\"}");
+            Map<String, String> provisionHeaders = new LinkedHashMap<>(headers);
+            addHeader(provisionHeaders, "Content-Type", "application/json");
             DataSpec spec = new DataSpec.Builder()
                     .setUri(target)
                     .setHttpMethod(DataSpec.HTTP_METHOD_POST)
-                    .setHttpBody(request.getData())
+                    .setHttpBody(body.toByteArray())
                     .setFlags(DataSpec.FLAG_ALLOW_GZIP)
                     .build();
             try {
-                return new MediaDrmCallback.Response(post(spec, headers));
+                return new MediaDrmCallback.Response(post(spec, provisionHeaders));
             } catch (IOException e) {
                 throw new MediaDrmCallbackException(spec, Uri.parse(target),
                         Collections.emptyMap(), 0, e);

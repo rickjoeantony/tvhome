@@ -510,8 +510,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             step++;
         }
         if (failure != null) {
-            fail(failure.title, failure.detail + (missing == null ? ""
-                    : " " + ExternalPlayers.name(missing) + " may play it, but it is not installed."), true);
+            String note = "";
+            if (missing != null) {
+                String name = ExternalPlayers.name(missing);
+                note = failure.detail.contains(name + " may play it")
+                        ? " " + name + " is not installed."
+                        : " " + name + " may play it, but it is not installed.";
+            }
+            fail(failure.title, failure.detail + note, true);
             return;
         }
         String reason = IptvPlayer.reason(stream);
@@ -662,6 +668,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         prepared = true;
         handler.removeCallbacks(prepareTimeout);
+        if (played) {
+            return;
+        }
         if (radio) {
             started();
         } else {

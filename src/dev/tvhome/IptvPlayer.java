@@ -265,7 +265,7 @@ final class IptvPlayer {
 
     private static final UUID C_WIDEVINE = new UUID(0xedef8ba979d64aceL,
             0xa3c827dcd51d21edL);
-    private static final UUID C_CLEARKEY = new UUID(0x1077efecc0b24d02L, 0xace33c1e52e2fb4bL);
+    private static final UUID C_CLEARKEY = new UUID(0xe2719d58a985b3c9L, 0x781ab030af78d30eL);
 
     static boolean isDash(IptvStream stream) {
         String path = path(stream.url);
