@@ -564,12 +564,13 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: versionName 2.24, versionCode 26. It adds the user's own IPTV sources (M3U, Xtream
+- Current build: versionName 2.25, versionCode 27. It adds the user's own IPTV sources (M3U, Xtream
   Codes, Stalker) and TV providers (SunNXT, JioTV, Tata Play, ZEE5, JioHotstar) as sources next to
   Airtel TV, an ExoPlayer and MediaPlayer built-in player with Widevine and ClearKey DRM, the
   day-tabbed player guide and catch-up, and per-channel remembered players. 2.23 was code 25 (CDN
   cookie jar for Widevine playback, video quality and audio track options, one-time player hint
-  reset); 2.24 is code 26 (VOD transport bar and pause/seek/skip controls). 2.21 was code 23
+  reset); 2.24 was code 26 (VOD transport bar and pause/seek/skip controls); 2.25 is code 27
+  (Default source setting under TV channels). 2.21 was code 23
   (assistant skills, run budgets, update_plan and ask_user, shell allowlist, scheduler, reply voice
   by script with Sarvam, listening mute, Continue row and suggestion chips, Scheduled and Test voice
   pages); 2.20 was code 22 (Kilo Code, OpenCode, extra voice-key fallback, Assistant key bindings,

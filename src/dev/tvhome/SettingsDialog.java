@@ -372,6 +372,8 @@ final class SettingsDialog {
         link(rows, "Home layout", "Rows, tiles and clock", "", this::showLayout);
         link(rows, "Motion", "Focus zoom, glow and animation", "", this::showMotion);
         groupLabel(rows, "TV channels");
+        link(rows, "Default source", "Channel browser opens on this source", defaultSourceName(),
+                this::showDefaultSource);
         link(rows, "Airtel TV", "Channels from the TV box, built into TV Home", "Info", this::showAirtelTvInfo);
         link(rows, "TV providers", tvProvidersSummary(), "", this::showTvProviders);
         link(rows, "IPTV sources", iptvSummary(), "", this::showIptvSources);
@@ -2035,12 +2037,63 @@ final class SettingsDialog {
                 : String.join(", ", signed) + " signed in";
     }
 
+    /** The default channel source's display name, as the channel browser will open it. */
+    private String defaultSourceName() {
+        return ChannelBrowser.sourceName(activity, ChannelBrowser.defaultSourceId(activity));
+    }
+
+    /** Pick the source the channel browser opens on: Airtel TV, a signed-in provider or an IPTV source. */
+    private void showDefaultSource() {
+        LinearLayout rows = page("Default source", this::showDefaultSource, this::showMain);
+        String current = ChannelBrowser.defaultSourceId(activity);
+        link(rows, "Airtel TV", "Channels from the TV box", current.isEmpty() ? "✓" : "", () -> {
+            ChannelBrowser.saveSourceId(activity, "");
+            saved();
+        });
+        boolean providerHeading = false;
+        for (OttProvider p : OttProviders.ALL) {
+            IptvSource source = IptvStore.providerSource(activity, p);
+            if (!p.ready() || !IptvStore.providerUsable(activity, source)) {
+                continue;
+            }
+            if (!providerHeading) {
+                groupLabel(rows, "TV providers");
+                providerHeading = true;
+            }
+            boolean checked = p.type().equals(current);
+            link(rows, p.brand(), IptvStore.status(activity, source.id), checked ? "✓" : "", () -> {
+                ChannelBrowser.saveSourceId(activity, p.type());
+                saved();
+            });
+        }
+        boolean iptvHeading = false;
+        for (IptvSource source : IptvStore.sources(activity)) {
+            if (source.isProvider() || !source.enabled) {
+                continue;
+            }
+            if (!iptvHeading) {
+                groupLabel(rows, "IPTV");
+                iptvHeading = true;
+            }
+            boolean checked = source.id.equals(current);
+            link(rows, source.label(), IptvStore.status(activity, source.id), checked ? "✓" : "", () -> {
+                ChannelBrowser.saveSourceId(activity, source.id);
+                saved();
+            });
+        }
+        rows.addView(line("The channel browser opens on this source. Picking another source in the browser"
+                + " also changes it. Sign in to TV providers to make them available here.", 14,
+                theme.textSecondary));
+        focus(rows, null);
+    }
+
     private void showAirtelTvInfo() {
         LinearLayout rows = page("Airtel TV", this::showAirtelTvInfo, this::showMain);
         rows.addView(line("Airtel TV's channels come from the TV box and its Airtel subscription, and play"
                 + " through the box just as they always have. Nothing needs signing in here.", 16, theme.text));
-        rows.addView(line("In the channel browser, Airtel TV is the first source in the Channel source list.",
-                14, theme.textSecondary));
+        rows.addView(line("In the channel browser, Airtel TV is the first source in the Channel source list."
+                + " Set Settings > TV channels > Default source to open the browser on Airtel TV, a TV provider"
+                + " or an IPTV source.", 14, theme.textSecondary));
         focus(rows, null);
     }
 
@@ -3204,6 +3257,7 @@ final class SettingsDialog {
             case "Delete skill": return "Remove a skill you added or the assistant learned";
             case "IPTV sources": return "Playlists, Xtream Codes accounts and Stalker portals";
             case "TV providers": return "Sign in to your own TV subscriptions";
+            case "Default source": return "Source the channel browser opens on";
             case "Airtel TV": return "Channels from the TV box, built in";
             case "SunNXT": return "Live TV from your SunNXT subscription";
             case "JioTV": return "Live TV from your JioTV subscription";

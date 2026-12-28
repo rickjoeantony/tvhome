@@ -2,6 +2,7 @@ package dev.tvhome;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -156,7 +157,7 @@ final class ChannelBrowser {
         side = px(48);
         motion = !Prefs.reducedMotion(activity);
         sources = enabledSources();
-        String saved = Prefs.getString(browserPrefs(), KEY_SOURCE, "");
+        String saved = savedSourceId(activity);
         for (IptvSource candidate : sources) {
             if (candidate.id.equals(saved)) {
                 source = candidate;
@@ -298,8 +299,46 @@ final class ChannelBrowser {
         return enabled;
     }
 
-    private SharedPreferences browserPrefs() {
-        return activity.getSharedPreferences("channels", Activity.MODE_PRIVATE);
+    private static SharedPreferences browserPrefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences("channels", Context.MODE_PRIVATE);
+    }
+
+    /** The saved channel source id: "" for Airtel TV, else an IPTV or provider source id. */
+    static String savedSourceId(Context context) {
+        return Prefs.getString(browserPrefs(context), KEY_SOURCE, "");
+    }
+
+    /** Saves the channel source the browser opens on. */
+    static void saveSourceId(Context context, String id) {
+        browserPrefs(context).edit().putString(KEY_SOURCE, id == null ? "" : id).apply();
+    }
+
+    /** The saved source id when it is usable, else "" (Airtel TV). */
+    static String defaultSourceId(Context context) {
+        String saved = savedSourceId(context);
+        if (saved.isEmpty()) {
+            return "";
+        }
+        for (IptvSource candidate : IptvStore.sources(context)) {
+            if (candidate.id.equals(saved) && candidate.enabled
+                    && (!candidate.isProvider() || IptvStore.providerUsable(context, candidate))) {
+                return saved;
+            }
+        }
+        return "";
+    }
+
+    /** Display name of a source id: "Airtel TV" for "", or the source's provider brand or label. */
+    static String sourceName(Context context, String id) {
+        if (id == null || id.isEmpty()) {
+            return "Airtel TV";
+        }
+        IptvSource source = IptvStore.source(context, id);
+        if (source == null) {
+            return "Airtel TV";
+        }
+        OttProvider provider = OttProviders.get(source.type);
+        return provider != null ? provider.brand() : source.label();
     }
 
     private String sourceName() {
@@ -401,7 +440,7 @@ final class ChannelBrowser {
 
     private void setSource(IptvSource next) {
         source = next;
-        browserPrefs().edit().putString(KEY_SOURCE, next == null ? "" : next.id).apply();
+        saveSourceId(activity, next == null ? "" : next.id);
         pickedGroup = null;
         handler.removeCallbacks(endNumber);
         digits.setLength(0);

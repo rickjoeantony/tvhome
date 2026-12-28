@@ -2,6 +2,7 @@
 name: iptv
 description: IPTV sources and TV providers (M3U playlists, Xtream Codes, Stalker portals, SunNXT, JioTV, Tata Play, ZEE5, JioHotstar): finding and playing their channels, catch-up, players, errors
 ---
+- The channel browser opens on the default source set in TV Home Settings > TV channels > Default source: Airtel TV, a signed-in TV provider or an IPTV source. Picking another source in the browser also changes the default.
 - IPTV sources are channel lists the user added to TV Home besides Airtel: an M3U playlist link, an Xtream Codes account or a Stalker portal. Their channels are separate from Airtel's, with their own numbers, and play in TV Home's own player, never in Airtel TV.
 - list_iptv_sources shows each source's name, type, channel count and status. list_channels with source (a source name, or all) lists channels as "name · number · group · source · key"; add query (words in the name) or group (e.g. Tamil, News, Sports). An unknown group returns the group names.
 - Play: tune_channel with key from list_channels plays exactly that channel; tune_channel with source and a name or number also works. tune_channel with only a name tries Airtel first and plays from IPTV only when Airtel has no such channel, and says which source played it. When the user names a source ("from my playlist", "the Xtream one"), pass source.
