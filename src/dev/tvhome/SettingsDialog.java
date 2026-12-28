@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -20,6 +21,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
@@ -36,6 +38,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
@@ -54,6 +57,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -68,11 +72,13 @@ import java.util.function.IntConsumer;
 
 /**
  * TV Home's settings, a full-screen page in the same visual language as Home and the channel
- * browser: a small accent kicker, a title and hint, and cards on the chosen background. Driven by
- * the D-pad alone: UP/DOWN move, OK opens a page or steps a value, LEFT/RIGHT step a value
- * ("‹ Normal ›"), and BACK goes up a page or closes.
+ * browser, laid out like Android TV's settings: a rail of categories on the left and the chosen
+ * category's rows in a panel on the right, under a breadcrumb and title. Driven by the D-pad
+ * alone: UP/DOWN move, RIGHT or OK enters the panel, OK opens a page or steps a value, LEFT/RIGHT
+ * step a value ("‹ Normal ›"), LEFT at the panel's edge returns to the rail, and BACK goes up a
+ * page, then to the rail, then closes.
  *
- * Every change is saved immediately and the page redraws in the new theme, so Appearance's live
+ * Every change is saved immediately and the page redraws in the new theme, so Look & feel's live
  * preview, the theme grid and the background update as you move, with no stale old-theme Home
  * showing behind a side panel. onChanged runs once when settings close, so Home rebuilds in the
  * new look without losing the dialog.
@@ -82,11 +88,19 @@ final class SettingsDialog {
     private static final int SIDE_DP = 48;
     private static final int TOP_DP = 24;
     private static final int BOTTOM_DP = 24;
+    private static final int RAIL_DP = 216;
+    private static final int RAIL_GAP_DP = 24;
+    private static final int RAIL_ITEM_DP = 48;
+    private static final int PANEL_PAD_DP = 8;
     private static final int ROW_HEIGHT_DP = 56;
     private static final int TALL_ROW_DP = 68;
     private static final int PREVIEW_ROW_DP = 82;
-    private static final int THEME_CELL_DP = 136;
+    private static final int THEME_CELL_DP = 124;
     private static final int ACCENT_CELL_DP = 86;
+    /** The rail; each category's own page is titled with its name. */
+    private static final String[] CATEGORIES = {"Look & feel", "Home", "TV channels", "Assistant", "System",
+            "Backup & about"};
+    private static final int TV_CHANNELS = 2;
     private static final String BACKUP_NAME = "tvhome-settings.json";
 
     /** Each reads at 5.7:1 or more on Midnight; Theme.accentFor adjusts them where they would not show. */
@@ -173,16 +187,45 @@ final class SettingsDialog {
     private final Activity activity;
     private final Runnable onChanged;
     private final Dialog dialog;
+    private final LinearLayout shell;
+    private final LinearLayout rail;
+    private final List<TextView> railItems = new ArrayList<>();
+    /** The theme the rail was drawn in; a theme change draws it again. */
+    private Theme railTheme;
     private final FrameLayout pageHost;
     private final float dp;
     private Theme theme;
-    /** Leaves the page on screen; null on the main list, where BACK closes settings. */
+    /** The rail category whose pages the panel shows, and where settings open next time. */
+    private int category;
+    private static int lastCategory;
+    /** A category page waiting to be drawn while the rail moves, so a held key draws only the last. */
+    private Runnable pendingCategory;
+    /**
+     * False until the window first has focus. Focus asked for before the first layout is dropped and
+     * the first rail item gets it instead, so the rail ignores focus until then and the window
+     * focuses the start row itself: the rail item, or the panel when startInContent.
+     */
+    private boolean started;
+    private boolean startInContent;
+    /** BACK from a category's own page: focus returns to its rail item. */
+    private final Runnable toRail = this::focusRail;
+    /** Leaves the page on screen; toRail on a category's own page. */
     private Runnable back;
     /** Draws the page on screen again after a change. */
     private Runnable redraw;
     private String pageTitle;
-    /** Per page title, the row index to focus when that page is drawn again. */
+    /** Titles from the category's own page down to the page on screen, for the breadcrumb. */
+    private final List<String> trail = new ArrayList<>();
+    /** Where RIGHT or OK from the rail lands: the page's preferred, remembered or first row. */
+    private View pageFocus;
+    /** The last view focused in the panel, so LEFT then RIGHT comes back to it. */
+    private View lastContentFocus;
+    /** Per page title, the row index and label to focus when that page is drawn again. */
     private final Map<String, Integer> focusByPage = new HashMap<>();
+    private final Map<String, String> focusLabelByPage = new HashMap<>();
+    /** Redraws a source list or source page once per batch of IptvStore changes. */
+    private final Runnable redrawSources = this::redrawSourcePage;
+    private final Runnable onIptvChanged = this::iptvChanged;
     /** The last export, import or reset, shown on the Backup page. */
     private String backupStatus;
     private boolean changed;
@@ -221,11 +264,13 @@ final class SettingsDialog {
     private String iptvLoading;
     /** Extra headers page: the header being edited, null when adding one. */
     private String iptvHeader;
-    /** TV provider page: the last error or busy note, and the type they belong to. */
+    /** TV provider page: the last error or note, and the type they belong to. */
     private String providerError;
     private String providerNotice;
-    private String providerBusy;
     private String providerErrorType;
+    /** A sign-in, OTP or sign-out running, and the provider type it runs for. One at a time. */
+    private String providerBusy;
+    private String providerBusyType;
     /** TV provider page: secret typed on this screen, kept in memory until sign-in succeeds. */
     private String providerSecret = "";
 
@@ -246,27 +291,29 @@ final class SettingsDialog {
         if (activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
-        new SettingsDialog(activity, onChanged).open();
+        new SettingsDialog(activity, onChanged).open(lastCategory);
     }
 
-    /** Opens settings at IPTV sources: the channel browser's Manage IPTV sources. */
+    /** Opens settings at TV channels, on the first IPTV source: the channel browser's Manage IPTV sources. */
     static void openIptvSources(Activity activity, Runnable onChanged) {
         if (activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
         SettingsDialog settings = new SettingsDialog(activity, onChanged);
-        settings.open();
-        settings.showIptvSources();
+        settings.open(TV_CHANNELS);
+        settings.showChannelSources("iptv");
+        settings.enterContent();
     }
 
-    /** Opens settings at the TV providers page. */
+    /** Opens settings at TV channels, on the first TV provider. */
     static void openTvProviders(Activity activity, Runnable onChanged) {
         if (activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
         SettingsDialog settings = new SettingsDialog(activity, onChanged);
-        settings.open();
-        settings.showTvProviders();
+        settings.open(TV_CHANNELS);
+        settings.showChannelSources("providers");
+        settings.enterContent();
     }
 
     /** Opens one TV provider's page, or the TV providers list when the type is unknown. */
@@ -280,8 +327,9 @@ final class SettingsDialog {
             return;
         }
         SettingsDialog settings = new SettingsDialog(activity, onChanged);
-        settings.open();
+        settings.open(TV_CHANNELS);
         settings.openProviderPage(provider);
+        settings.enterContent();
     }
 
     /** Closes settings if they are showing (the Home key calls this). */
@@ -299,10 +347,38 @@ final class SettingsDialog {
         theme = Theme.current(activity);
 
         FrameLayout root = new FrameLayout(activity);
-        pageHost = new FrameLayout(activity);
-        FrameLayout.LayoutParams hostParams = new FrameLayout.LayoutParams(MATCH, MATCH);
-        hostParams.setMargins(px(SIDE_DP), px(TOP_DP), px(SIDE_DP), px(BOTTOM_DP));
-        root.addView(pageHost, hostParams);
+        shell = new LinearLayout(activity);
+        FrameLayout.LayoutParams shellParams = new FrameLayout.LayoutParams(MATCH, MATCH);
+        shellParams.setMargins(px(SIDE_DP), px(TOP_DP), px(SIDE_DP), px(BOTTOM_DP));
+        root.addView(shell, shellParams);
+        // UP and DOWN stay on the rail; RIGHT lands on the panel's remembered or first row.
+        rail = new LinearLayout(activity) {
+            @Override
+            public View focusSearch(View focused, int direction) {
+                if (direction == View.FOCUS_RIGHT) {
+                    flushCategory();
+                    return contentTarget();
+                }
+                View next = super.focusSearch(focused, direction);
+                return next != null && inside(this, next) ? next : null;
+            }
+        };
+        rail.setOrientation(LinearLayout.VERTICAL);
+        shell.addView(rail, new LinearLayout.LayoutParams(px(RAIL_DP), MATCH));
+        // Focus never wanders out of the panel, except LEFT at its edge, which returns to the rail.
+        pageHost = new FrameLayout(activity) {
+            @Override
+            public View focusSearch(View focused, int direction) {
+                View next = super.focusSearch(focused, direction);
+                if (next != null && inside(this, next)) {
+                    return next;
+                }
+                return direction == View.FOCUS_LEFT ? railItems.get(category) : null;
+            }
+        };
+        LinearLayout.LayoutParams hostParams = new LinearLayout.LayoutParams(0, MATCH, 1);
+        hostParams.leftMargin = px(RAIL_GAP_DP);
+        shell.addView(pageHost, hostParams);
 
         dialog = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
         dialog.setContentView(root);
@@ -324,11 +400,15 @@ final class SettingsDialog {
                     captureSwallowKey = 0;
                 }
             }
-            if (keyCode != KeyEvent.KEYCODE_BACK || back == null) {
+            if (keyCode != KeyEvent.KEYCODE_BACK) {
                 return false;
             }
-            if (event.getAction() == KeyEvent.ACTION_UP) {
-                back.run();
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                if (rail.hasFocus() || back == null) {
+                    dialog.dismiss();
+                } else {
+                    back.run();
+                }
             }
             return true;
         });
@@ -336,63 +416,161 @@ final class SettingsDialog {
             if (openSettings == this) {
                 openSettings = null;
             }
+            IptvStore.removeListener(onIptvChanged);
             if (changed && !activity.isDestroyed()) {
                 onChanged.run();
             }
+            stopVoiceTest();
             shutdownVoices();
             AgentService.refreshBubble();
         });
-        // Back from Accessibility settings, the microphone prompt or the TV's debugging prompt.
-        window.getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
-            if (hasFocus && "Permissions".equals(pageTitle)) {
+        ViewTreeObserver observer = window.getDecorView().getViewTreeObserver();
+        observer.addOnWindowFocusChangeListener(hasFocus -> {
+            if (!hasFocus) {
+                return;
+            }
+            if (!started) {
+                started = true;
+                View target = startInContent ? contentTarget() : railItems.get(category);
+                if (target == null || !target.requestFocus()) {
+                    focusRail();
+                }
+            }
+            // Back from Accessibility settings, the microphone prompt or the TV's debugging prompt.
+            if ("Permissions".equals(pageTitle)) {
                 redraw.run();
             }
         });
+        observer.addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
+            if (newFocus != null && inside(pageHost, newFocus)) {
+                lastContentFocus = newFocus;
+            }
+        });
+        IptvStore.addListener(onIptvChanged);
         openSettings = this;
     }
 
-    private void open() {
+    /** Shows settings with focus on the category's rail item and its page in the panel. */
+    private void open(int start) {
+        category = start;
         dialog.show();
-        showMain();
+        buildRail();
+        showCategory(start);
+        focusRail();
         if (!Prefs.reducedMotion(activity)) {
-            pageHost.setAlpha(0f);
-            pageHost.setTranslationY(px(12));
-            pageHost.animate().alpha(1f).translationY(0).setDuration(200)
+            shell.setAlpha(0f);
+            shell.setTranslationY(px(12));
+            shell.animate().alpha(1f).translationY(0).setDuration(200)
                     .setInterpolator(new DecelerateInterpolator()).start();
         }
     }
 
-    // --- Pages -----------------------------------------------------------------------------------
+    // --- Rail ------------------------------------------------------------------------------------
 
-    private void showMain() {
-        LinearLayout rows = page("Settings", this::showMain, null);
-        groupLabel(rows, "Look & feel");
-        link(rows, "Appearance", "Theme, accent, wallpaper and panels", theme.name, this::showAppearance);
-        groupLabel(rows, "Home");
-        link(rows, "Home layout", "Rows, tiles and clock", "", this::showLayout);
-        link(rows, "Motion", "Focus zoom, glow and animation", "", this::showMotion);
-        groupLabel(rows, "TV channels");
-        link(rows, "Default source", "Channel browser opens on this source", defaultSourceName(),
-                this::showDefaultSource);
-        link(rows, "Airtel TV", "Channels from the TV box, built into TV Home", "Info", this::showAirtelTvInfo);
-        link(rows, "TV providers", tvProvidersSummary(), "", this::showTvProviders);
-        link(rows, "IPTV sources", iptvSummary(), "", this::showIptvSources);
-        groupLabel(rows, "Assistant");
-        link(rows, "Assistant", assistantSummary(), "", this::showAssistant);
-        groupLabel(rows, "System");
-        link(rows, "Sleep timer", "Turn the picture off after a while", sleepValue(), this::showSleep);
-        link(rows, "Apps", "Pin apps to My apps, show hidden ones", "", this::showApps);
-        groupLabel(rows, "Data");
-        link(rows, "Backup", "Export, import or reset settings", "", this::showBackup);
-        link(rows, "About", "Version, accessibility and tips", "", this::showAbout);
-        focus(rows, null);
+    /** The rail: "Settings" level with the page titles, then a row per category. */
+    private void buildRail() {
+        railTheme = theme;
+        rail.removeAllViews();
+        railItems.clear();
+        rail.addView(titleBlock("", "Settings", "TV Home " + versionName()));
+        ColorStateList labels = new ColorStateList(new int[][]{{android.R.attr.state_focused},
+                {android.R.attr.state_selected}, {}}, new int[]{theme.text, theme.text, theme.textSecondary});
+        for (int i = 0; i < CATEGORIES.length; i++) {
+            int index = i;
+            TextView item = text(CATEGORIES[i], 17, theme.text, MEDIUM);
+            item.setTextColor(labels);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setSingleLine(true);
+            item.setEllipsize(TextUtils.TruncateAt.END);
+            item.setPadding(px(16), 0, px(12), 0);
+            item.setFocusable(true);
+            item.setClickable(true);
+            item.setDefaultFocusHighlightEnabled(false);
+            item.setBackground(railBackground());
+            item.setSelected(i == category);
+            item.setOnClickListener(v -> enterContent());
+            item.setOnFocusChangeListener((v, hasFocus) -> {
+                if (hasFocus && started && index != category) {
+                    selectCategory(index);
+                }
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, px(RAIL_ITEM_DP));
+            params.bottomMargin = px(4);
+            rail.addView(item, params);
+            railItems.add(item);
+        }
     }
 
-    private void showAppearance() {
-        LinearLayout rows = page("Appearance", this::showAppearance, this::showMain);
+    /** The rail moved: the panel shows the category's page once the rail stops (or RIGHT is pressed). */
+    private void selectCategory(int index) {
+        category = index;
+        for (int i = 0; i < railItems.size(); i++) {
+            railItems.get(i).setSelected(i == index);
+        }
+        pageHost.removeCallbacks(pendingCategory);
+        pendingCategory = () -> {
+            pendingCategory = null;
+            showCategory(index);
+        };
+        pageHost.postDelayed(pendingCategory, 60);
+    }
+
+    private void flushCategory() {
+        if (pendingCategory != null) {
+            pageHost.removeCallbacks(pendingCategory);
+            pendingCategory.run();
+        }
+    }
+
+    private void showCategory(int index) {
+        lastCategory = index;
+        switch (index) {
+            case 0: showLookAndFeel(); break;
+            case 1: showHome(); break;
+            case TV_CHANNELS: showChannelSources(); break;
+            case 3: showAssistant(); break;
+            case 4: showSystem(); break;
+            default: showBackupAbout(); break;
+        }
+    }
+
+    private void focusRail() {
+        railItems.get(category).requestFocus();
+    }
+
+    /** RIGHT or OK on the rail: into the panel, on the row last focused there or the page's own pick. */
+    private void enterContent() {
+        startInContent |= !started;
+        flushCategory();
+        View target = contentTarget();
+        if (target != null) {
+            target.requestFocus();
+        }
+    }
+
+    private View contentTarget() {
+        if (lastContentFocus != null && inside(pageHost, lastContentFocus) && lastContentFocus.isFocusable()) {
+            return lastContentFocus;
+        }
+        return pageFocus != null && inside(pageHost, pageFocus) ? pageFocus : firstFocusable(pageHost);
+    }
+
+    private static boolean inside(ViewGroup parent, View view) {
+        for (Object p = view.getParent(); p instanceof View; p = ((View) p).getParent()) {
+            if (p == parent) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // --- Pages -----------------------------------------------------------------------------------
+
+    /** Theme, accent, wallpaper, shape and motion, under a live preview of Home. */
+    private void showLookAndFeel() {
+        LinearLayout rows = page("Look & feel", this::showLookAndFeel, toRail);
         int columns = Math.max(3, Math.min(Prefs.columns(activity), 7));
-        int inner = activity.getResources().getDisplayMetrics().widthPixels - 2 * px(SIDE_DP) - 2 * px(6)
-                - 2 * px(14);
+        int inner = panelWidth() - 2 * px(14);
         int gap = px(10);
         int tileWidth = (inner - (columns - 1) * gap) / columns;
         int tileHeight = Math.round(tileWidth * 9 / 16f);
@@ -428,7 +606,7 @@ final class SettingsDialog {
                 saved();
             });
         }
-        toggleRow(rows, "Translucent panels", "Let the background show through cards and rows",
+        toggleRow(rows, "Translucent panels", "Let the background show through panels and cards",
                 Prefs.translucentPanels(activity), on -> Prefs.setTranslucentPanels(activity, on));
 
         groupLabel(rows, "Shape & scale");
@@ -444,11 +622,23 @@ final class SettingsDialog {
             Prefs.setUiScale(activity, UI_SCALES[i]);
             saved();
         });
+
+        groupLabel(rows, "Motion");
+        choiceRow(rows, "Focus zoom", ZOOM_NAMES, nearest(ZOOMS, Prefs.focusScale(activity)), i -> {
+            Prefs.setFocusScale(activity, ZOOMS[i]);
+            saved();
+        });
+        choiceRow(rows, "Glow", GLOW_NAMES, nearest(GLOWS, Prefs.glowStrength(activity)), i -> {
+            Prefs.setGlowStrength(activity, GLOWS[i]);
+            saved();
+        });
+        toggleRow(rows, "Reduced motion", "Turns off the zoom, slide-ins and fades",
+                Prefs.reducedMotion(activity), on -> Prefs.setReducedMotion(activity, on));
         focus(rows, null);
     }
 
     private void showThemes() {
-        LinearLayout rows = page("Theme", this::showThemes, this::showAppearance);
+        LinearLayout rows = page("Theme", this::showThemes, this::showLookAndFeel);
         List<View> cells = new ArrayList<>();
         View current = null;
         for (Theme option : Theme.all()) {
@@ -463,7 +653,7 @@ final class SettingsDialog {
     }
 
     private void showAccents() {
-        LinearLayout rows = page("Accent colour", this::showAccents, this::showAppearance);
+        LinearLayout rows = page("Accent colour", this::showAccents, this::showLookAndFeel);
         int accent = Prefs.accentOverride(activity);
         List<View> cells = new ArrayList<>();
         View current = null;
@@ -486,7 +676,7 @@ final class SettingsDialog {
     }
 
     private void showWallpapers() {
-        LinearLayout rows = page("Wallpaper", this::showWallpapers, this::showAppearance);
+        LinearLayout rows = page("Wallpaper", this::showWallpapers, this::showLookAndFeel);
         toggleRow(rows, "Enable wallpaper", "Show the picked background behind Home and menus",
                 Prefs.wallpaperEnabled(activity), on -> Prefs.setWallpaperEnabled(activity, on));
         String chosen = Prefs.wallpaper(activity);
@@ -525,10 +715,12 @@ final class SettingsDialog {
         focus(rows, current);
     }
 
-    private void showLayout() {
-        LinearLayout rows = page("Home layout", this::showLayout, this::showMain);
-        link(rows, "Sections", null, Prefs.sections(activity).size() + " of " + Prefs.SECTION_IDS.size(),
-                this::showSections);
+    /** Home's rows and tiles, then its clock and status. */
+    private void showHome() {
+        LinearLayout rows = page("Home", this::showHome, toRail);
+        groupLabel(rows, "Rows and tiles");
+        link(rows, "Sections", "Show, hide and reorder Home's rows",
+                Prefs.sections(activity).size() + " of " + Prefs.SECTION_IDS.size(), this::showSections);
         String[] columns = new String[Prefs.MAX_COLUMNS - Prefs.MIN_COLUMNS + 1];
         for (int i = 0; i < columns.length; i++) {
             columns[i] = String.valueOf(Prefs.MIN_COLUMNS + i);
@@ -545,6 +737,8 @@ final class SettingsDialog {
                 on -> Prefs.setShowAppLabels(activity, on));
         toggleRow(rows, "Channel logos", Prefs.showChannelLogos(activity),
                 on -> Prefs.setShowChannelLogos(activity, on));
+
+        groupLabel(rows, "Clock and status");
         choiceRow(rows, "Clock", CLOCK_STYLE_NAMES, indexOf(CLOCK_STYLES, Prefs.clockStyle(activity)), i -> {
             Prefs.setClockStyle(activity, CLOCK_STYLES[i]);
             saved();
@@ -568,7 +762,7 @@ final class SettingsDialog {
 
     /** focusId and focusPart: after a move, the section and button to focus (-1 up, 1 down). */
     private void showSections(String focusId, int focusPart) {
-        LinearLayout rows = page("Sections", this::showSections, this::showLayout);
+        LinearLayout rows = page("Sections", this::showSections, this::showHome);
         rows.addView(line("OK shows or hides a row. ↑ and ↓ move it. Assistant suggestions are the chips"
                 + " that open the assistant with a request.", 14, theme.textSecondary));
         List<String> order = Prefs.sectionOrder(activity);
@@ -588,7 +782,7 @@ final class SettingsDialog {
                 saved();
             });
             row.setLayoutParams(new LinearLayout.LayoutParams(0, MATCH, 1));
-            rememberFocus(row, rows.getChildCount());
+            rememberFocus(row, rows.getChildCount(), sectionName(id));
             line.addView(row);
             View up = moveButton(line, "↑", i > 0, () -> moveSection(id, -1));
             View down = moveButton(line, "↓", i < order.size() - 1, () -> moveSection(id, 1));
@@ -610,45 +804,9 @@ final class SettingsDialog {
         showSections(id, delta);
     }
 
-    private void showMotion() {
-        LinearLayout rows = page("Motion", this::showMotion, this::showMain);
-        choiceRow(rows, "Focus zoom", ZOOM_NAMES, nearest(ZOOMS, Prefs.focusScale(activity)), i -> {
-            Prefs.setFocusScale(activity, ZOOMS[i]);
-            saved();
-        });
-        choiceRow(rows, "Glow", GLOW_NAMES, nearest(GLOWS, Prefs.glowStrength(activity)), i -> {
-            Prefs.setGlowStrength(activity, GLOWS[i]);
-            saved();
-        });
-        toggleRow(rows, "Reduced motion", Prefs.reducedMotion(activity),
-                on -> Prefs.setReducedMotion(activity, on));
-        rows.addView(line("Reduced motion turns off the zoom, slide-ins and fades.", 14, theme.textSecondary));
-        focus(rows, null);
-    }
-
-    private void showApps() {
-        LinearLayout rows = page("Apps", this::showApps, this::showMain);
-        // Home redraws when settings close, not under the page.
-        link(rows, "Pin apps…", "Add apps to the My apps row", "",
-                () -> AppMenu.showPinApps(activity, new AppStore(activity), () -> changed = true));
-        link(rows, "Hidden apps…", null, "",
-                () -> AppMenu.showHiddenApps(activity, new AppStore(activity), () -> changed = true));
-        rows.addView(line("Hold OK on an app tile on Home to pin, move, hide or uninstall it.",
-                14, theme.textSecondary));
-        focus(rows, null);
-    }
-
-    /** "Off", or how many minutes the sleep timer has left (rounded up). */
-    private String sleepValue() {
-        Scheduler.Job sleep = Scheduler.sleepJob(activity);
-        long left = sleep == null ? 0 : sleep.at - System.currentTimeMillis();
-        return left <= 0 ? "Off" : Math.max(1, (left + 59999) / 60000) + " min left";
-    }
-
-    private void showSleep() {
-        LinearLayout rows = page("Sleep timer", this::showSleep, this::showMain);
-        rows.addView(line("When the time is up, the box goes to standby and the TV turns off. A minute before,"
-                + " the assistant says so.", 14, theme.textSecondary));
+    /** The sleep timer, pinned and hidden apps, and the remote's Home key. */
+    private void showSystem() {
+        LinearLayout rows = page("System", this::showSystem, toRail);
         Scheduler.Job sleep = Scheduler.sleepJob(activity);
         long left = sleep == null ? 0 : sleep.at - System.currentTimeMillis();
         int selected = 0;
@@ -658,91 +816,89 @@ final class SettingsDialog {
                 selected = 1; // a running timer is never shown as Off
             }
         }
-        choiceRow(rows, "Timer", SLEEP_NAMES, selected, i -> {
-            Prefs.setSleepDeadline(activity, 0); // the old Home-only timer
+        choiceRow(rows, "Sleep timer", SLEEP_NAMES, selected, i -> {
             Scheduler.setSleep(activity, SLEEP_MINS[i]);
             redraw.run();
         });
         if (left > 0) {
             rows.addView(line("Ends in " + Math.max(1, (left + 59999) / 60000) + " min", 16, theme.accentText));
         }
+        rows.addView(line("When the time is up, the box goes to standby and the TV turns off. A minute before,"
+                + " the assistant says so.", 14, theme.textSecondary));
+
+        groupLabel(rows, "Apps");
+        // Home redraws when settings close, not under the page.
+        link(rows, "Pin apps…", "Add apps to the My apps row", "",
+                () -> AppMenu.showPinApps(activity, new AppStore(activity), () -> changed = true));
+        link(rows, "Hidden apps…", "Show apps you hid from Home", "",
+                () -> AppMenu.showHiddenApps(activity, new AppStore(activity), () -> changed = true));
+        rows.addView(line("Hold OK on an app tile on Home to pin, move, hide or uninstall it.",
+                14, theme.textSecondary));
+
+        groupLabel(rows, "Home button");
+        link(rows, "Accessibility settings", "Turn on “" + activity.getString(R.string.home_key_service_label)
+                + "” so the remote's Home key opens TV Home", "",
+                () -> start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         focus(rows, null);
     }
 
-    private void showBackup() {
-        LinearLayout rows = page("Backup", this::showBackup, this::showMain);
+    /** Export, import or reset settings, then the version and the first-run tips. */
+    private void showBackupAbout() {
+        LinearLayout rows = page("Backup & about", this::showBackupAbout, toRail);
+        groupLabel(rows, "Backup");
         File file = backupFile();
         row(rows, null, "Export settings", "Theme, layout, background, favourites, hidden apps", null,
                 this::exportSettings);
         row(rows, null, "Import settings", file != null && file.isFile() ? "From the saved file" : "No file yet",
                 null, this::importSettings);
-        row(rows, null, "Reset to defaults", "Favourites and hidden apps stay", null, this::showReset);
+        link(rows, "Reset to defaults", "Favourites and hidden apps stay", "", this::showReset);
         if (backupStatus != null) {
             rows.addView(line(backupStatus, 16, theme.accentText));
         }
         if (file != null) {
-            rows.addView(line("File:", 14, theme.textSecondary));
-            rows.addView(line(shown(file), 14, theme.text));
+            rows.addView(line("File: " + shown(file), 14, theme.textSecondary));
         }
         rows.addView(line("A backup also holds recent channels and when apps were opened. Assistant keys"
                 + " are never in it.", 14, theme.textSecondary));
+
+        groupLabel(rows, "About");
+        rows.addView(line("TV Home " + versionName(), 16, theme.text));
+        row(rows, null, "Show tips again", "Closes settings and shows the first-run tips on Home", null, () -> {
+            Prefs.setTipsSeen(activity, false);
+            changed = true;
+            dialog.dismiss();
+        });
         focus(rows, null);
     }
 
     private void showReset() {
-        LinearLayout rows = page("Reset settings", this::showReset, this::showBackup);
+        LinearLayout rows = page("Reset settings", this::showReset, this::showBackupAbout);
         rows.addView(line("Put theme, wallpaper, layout, motion and background style back to the defaults? "
                 + "Favourite channels, My apps, hidden apps and recent channels are kept.", 16,
                 theme.textSecondary));
-        View cancel = row(rows, null, "Cancel", null, null, this::showBackup);
+        View cancel = row(rows, null, "Cancel", null, null, this::showBackupAbout);
         row(rows, null, "Reset", null, null, () -> {
             Prefs.reset(activity);
             backupStatus = "Settings reset";
             changed = true;
             theme = Theme.current(activity);
             showWallpaper();
-            showBackup();
+            showBackupAbout();
         });
         focus(rows, cancel); // the safe choice
-    }
-
-    private void showAbout() {
-        LinearLayout rows = page("About", this::showAbout, this::showMain);
-        rows.addView(line("TV Home " + versionName(), 20, theme.text));
-        rows.addView(line("Home button via accessibility service", 16, theme.textSecondary));
-        rows.addView(line("Turn on “" + activity.getString(R.string.home_key_service_label)
-                + "” in Accessibility so the remote's Home key opens TV Home.", 16, theme.textSecondary));
-        View settings = row(rows, null, "Accessibility settings", null, valueWithChevron(""), () ->
-                start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        row(rows, null, "Show tips again", "Show the first-run tips on Home", valueWithChevron(""), () -> {
-            Prefs.setTipsSeen(activity, false);
-            changed = true;
-            dialog.dismiss();
-        });
-        focus(rows, settings);
     }
 
     // --- Assistant -------------------------------------------------------------------------------
     // Saved in AgentPrefs, not Prefs: Home draws nothing from these (so no rebuild on close), and
     // the API key must stay out of the settings backup.
 
-    /** "OpenRouter · model" once a key or a custom server is set, else "Not set up". */
-    private String assistantSummary() {
-        if (!AgentPrefs.configured(activity)) {
-            return "Not set up";
-        }
-        String provider = AgentPrefs.provider(activity);
-        return PROVIDER_NAMES[indexOf(PROVIDERS, provider)] + " · " + AgentPrefs.model(activity, provider);
-    }
-
     private void showAssistant() {
-        LinearLayout rows = page("Assistant", this::showAssistant, this::showMain);
+        LinearLayout rows = page("Assistant", this::showAssistant, toRail);
         String provider = AgentPrefs.provider(activity);
         String url = AgentPrefs.baseUrl(activity, provider);
         boolean defaultUrl = url.equals(AgentPrefs.defaultBaseUrl(provider));
         String key = AgentPrefs.apiKey(activity, provider);
 
-        groupLabel(rows, "Personalise");
         link(rows, "Personalise", "Name, language, voice, panel and status card", AgentPrefs.assistantName(activity),
                 this::showPersonalise);
 
@@ -893,9 +1049,12 @@ final class SettingsDialog {
         LinearLayout rows = page("Scheduled", this::showScheduled, this::showAssistant);
         List<Scheduler.Job> jobs = Scheduler.list(activity);
         if (jobs.isEmpty()) {
-            rows.addView(line("Nothing scheduled. Ask the assistant, for example \"turn off in 30 minutes\","
+            TextView empty = line("Nothing scheduled. Ask the assistant, for example \"turn off in 30 minutes\","
                     + " \"remind me at 9 pm to take the medicine\" or \"at 9 pm put on Sun News\".",
-                    16, theme.textSecondary));
+                    16, theme.textSecondary);
+            empty.setFocusable(true); // so focus stays on this page, and BACK goes up from here
+            empty.setBackground(focusBackground());
+            rows.addView(empty, new LinearLayout.LayoutParams(MATCH, WRAP));
         }
         for (Scheduler.Job job : jobs) {
             row(rows, null, Scheduler.describe(job), "OK removes it", null, () -> {
@@ -916,7 +1075,7 @@ final class SettingsDialog {
                 : "Press the remote key you want for the " + (primary ? "primary" : "secondary")
                 + " assistant button. D-pad moves, BACK cancels.";
         TextView hint = line(instruction, 16, theme.text);
-        hint.setPadding(px(8), px(6), px(8), px(12));
+        hint.setPadding(px(16), px(6), px(16), px(12));
         rows.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
         int current = primary ? AgentPrefs.primaryKey(activity) : AgentPrefs.secondaryKey(activity);
         rows.addView(line("Now: " + keyName(current, primary), 16, theme.textSecondary));
@@ -1221,7 +1380,7 @@ final class SettingsDialog {
                     redraw.run();
                 });
         rows.addView(line("Long replies stay longer automatically, about 12 characters a second."
-                + " \"Until next request\" keeps the card up until you ask something else.", 13,
+                + " \"Until next request\" keeps the card up until you ask something else.", 14,
                 theme.textSecondary));
         quietToggle(rows, "Show step details", "List each key press and app it opens; off, it just says it's working",
                 AgentPrefs.overlaySteps(activity), on -> AgentPrefs.setOverlaySteps(activity, on));
@@ -1251,8 +1410,8 @@ final class SettingsDialog {
             return;
         }
         String current = AgentPrefs.ttsVoice(activity);
-        link(rows, "Default voice", "Let the engine pick for the reply language",
-                current.isEmpty() ? "✓" : "", () -> {
+        radioRow(rows, "Default voice", "Let the engine pick for the reply language",
+                current.isEmpty(), () -> {
                     AgentPrefs.setTtsVoice(activity, "");
                     previewVoice();
                     redraw.run();
@@ -1279,7 +1438,7 @@ final class SettingsDialog {
                 String label = voiceLabel(voice, shown);
                 String detail = name + " · " + voice.getLocale().toLanguageTag()
                         + (voice.isNetworkConnectionRequired() ? " · internet" : " · on TV");
-                link(rows, label, detail, chosen ? "✓" : "", () -> {
+                radioRow(rows, label, detail, chosen, () -> {
                     AgentPrefs.setTtsVoice(activity, name);
                     previewVoice();
                     redraw.run();
@@ -1288,7 +1447,7 @@ final class SettingsDialog {
         }
         link(rows, "Hear a sample", "Speaks one line with the selected voice", "", this::previewVoice);
         rows.addView(line("Cloud voices are usually the most natural and need the internet. On-device"
-                + " voices work offline. The selection applies to the next spoken reply.", 13,
+                + " voices work offline. The selection applies to the next spoken reply.", 14,
                 theme.textSecondary));
         focus(rows, null);
     }
@@ -1297,8 +1456,8 @@ final class SettingsDialog {
     private void showSarvamVoice() {
         LinearLayout rows = page("Sarvam voice", this::showSarvamVoice, this::showReplyVoice);
         String current = AgentPrefs.ttsSarvamVoice(activity);
-        link(rows, SARVAM_VOICE_NAMES[0], "Pick the right voice for each reply language",
-                current.isEmpty() ? "✓" : "", () -> {
+        radioRow(rows, SARVAM_VOICE_NAMES[0], "Pick the right voice for each reply language",
+                current.isEmpty(), () -> {
                     AgentPrefs.setTtsSarvamVoice(activity, "");
                     previewVoice();
                     redraw.run();
@@ -1310,7 +1469,7 @@ final class SettingsDialog {
             }
             final String id = SARVAM_VOICES[i];
             boolean chosen = id.equals(current);
-            link(rows, SARVAM_VOICE_NAMES[i], id, chosen ? "✓" : "", () -> {
+            radioRow(rows, SARVAM_VOICE_NAMES[i], id, chosen, () -> {
                 AgentPrefs.setTtsSarvamVoice(activity, id);
                 previewVoice();
                 redraw.run();
@@ -1323,7 +1482,7 @@ final class SettingsDialog {
             }
             final String id = SARVAM_VOICES[i];
             boolean chosen = id.equals(current);
-            link(rows, SARVAM_VOICE_NAMES[i], id, chosen ? "✓" : "", () -> {
+            radioRow(rows, SARVAM_VOICE_NAMES[i], id, chosen, () -> {
                 AgentPrefs.setTtsSarvamVoice(activity, id);
                 previewVoice();
                 redraw.run();
@@ -1490,7 +1649,7 @@ final class SettingsDialog {
         if (voiceSampleStatus != null) {
             rows.addView(line(voiceSampleStatus, 15, theme.text));
         }
-        rows.addView(line("Timings also go to the log: adb logcat -s TVHome.voice", 13, theme.textSecondary));
+        rows.addView(line("Timings also go to the log: adb logcat -s TVHome.voice", 14, theme.textSecondary));
         focus(rows, null);
     }
 
@@ -2022,49 +2181,128 @@ final class SettingsDialog {
         });
     }
 
-    // --- TV providers ----------------------------------------------------------------------------
+    // --- TV channels -----------------------------------------------------------------------------
     // Sign-in state and passwords live in IptvStore's own preferences, never in the settings backup.
-    // These pages are driven by OttProvider metadata, so a new provider needs no page of its own.
+    // Provider pages are driven by OttProvider metadata, so a new provider needs no page of its own.
 
-    private String tvProvidersSummary() {
-        List<String> signed = new ArrayList<>();
-        for (OttProvider p : OttProviders.ALL) {
-            if (p.ready() && IptvStore.providerUsable(activity, IptvStore.providerSource(activity, p))) {
-                signed.add(p.brand());
-            }
-        }
-        return signed.isEmpty() ? "Sign in with your own subscriptions"
-                : String.join(", ", signed) + " signed in";
+    private void showChannelSources() {
+        showChannelSources(null);
     }
 
-    /** The default channel source's display name, as the channel browser will open it. */
-    private String defaultSourceName() {
-        return ChannelBrowser.sourceName(activity, ChannelBrowser.defaultSourceId(activity));
+    /**
+     * Every channel source on one page: the default, Airtel TV, the TV providers and the IPTV
+     * sources with their status, and Add source. start ("providers" or "iptv") picks the row to
+     * focus for the channel browser's shortcuts.
+     */
+    private void showChannelSources(String start) {
+        iptvDraft = null;
+        LinearLayout rows = page("TV channels", this::showChannelSources, toRail);
+        String saved = ChannelBrowser.savedSourceId(activity);
+        String current = ChannelBrowser.defaultSourceId(activity);
+        link(rows, "Default source", saved.equals(current) ? "Live TV and the channel browser open on this source"
+                : defaultSourceGone(saved), ChannelBrowser.sourceName(activity, current), this::showDefaultSource);
+
+        groupLabel(rows, "TV box");
+        link(rows, "Airtel TV", "Channels from the box's own Airtel subscription", "Built in",
+                this::showAirtelTvInfo);
+
+        groupLabel(rows, "TV providers");
+        View firstProvider = null;
+        for (OttProvider p : OttProviders.ALL) {
+            IptvSource source = IptvStore.providerSource(activity, p);
+            boolean signed = IptvStore.providerUsable(activity, source);
+            String detail = p.type().equals(providerBusyType) ? providerBusy
+                    : !p.ready() || signed ? IptvStore.providerStatus(activity, p)
+                    : "Not signed in · " + signInHow(p);
+            String value = !p.ready() ? "Coming soon" : signed ? "Signed in" : "Sign in";
+            View row = row(rows, dot(signed ? theme.accent : theme.mutedFill, 10), p.brand(), detail,
+                    valueWithChevron(value), () -> openProviderPage(p));
+            if (firstProvider == null) {
+                firstProvider = row;
+            }
+        }
+
+        groupLabel(rows, "IPTV sources");
+        View firstIptv = null;
+        for (IptvSource source : IptvStore.sources(activity)) {
+            if (source.isProvider()) {
+                continue;
+            }
+            String status = source.id.equals(iptvLoading) ? "Loading…" : IptvStore.status(activity, source.id);
+            String kind = IPTV_TYPE_TITLES[indexOf(IPTV_TYPES, source.type)].split(" ")[0];
+            View row = row(rows, dot(source.enabled ? theme.accent : theme.mutedFill, 10), source.label(),
+                    status.isEmpty() ? kind : kind + " · " + status, valueWithChevron(source.enabled ? "" : "Off"),
+                    () -> {
+                        iptvId = source.id;
+                        iptvError = null;
+                        forgetFocus(iptvTitle(source)); // another source's row
+                        showIptvSource();
+                    });
+            if (firstIptv == null) {
+                firstIptv = row;
+            }
+        }
+        View add = link(rows, "Add source", "M3U playlist, Xtream Codes account or Stalker portal", "",
+                this::showIptvAdd);
+        rows.addView(line("TV providers play your own subscriptions; IPTV sources play in TV Home's player, VLC"
+                + " or Kodi. Switch sources in the channel browser with Menu, or OK on its title.", 14,
+                theme.textSecondary));
+        rows.addView(line(IPTV_EASIER + " add-m3u NAME URL, add-xtream NAME SERVER USER PASS, add-stalker NAME"
+                + " PORTAL MAC; providers, provider-login and provider-otp sign in.", 14, theme.textSecondary));
+        focus(rows, "providers".equals(start) ? firstProvider
+                : "iptv".equals(start) ? (firstIptv != null ? firstIptv : add) : null);
+    }
+
+    /** "Mobile number and OTP": what signing in to the provider needs. */
+    private static String signInHow(OttProvider p) {
+        switch (p.signInMethod()) {
+            case MOBILE_OTP:
+                return p.accountLabel() + " and OTP";
+            case TOKEN_PASTE:
+                return "A token from the provider";
+            default:
+                return p.accountLabel() + " and " + p.secretLabel().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** Why the saved default isn't used: Live TV and the channel browser fall back to Airtel TV. */
+    private String defaultSourceGone(String saved) {
+        IptvSource source = IptvStore.source(activity, saved);
+        if (source == null) {
+            return "The source you picked was removed, so Airtel TV is used";
+        }
+        String name = ChannelBrowser.sourceName(activity, saved);
+        return name + (source.isProvider() && source.enabled ? " is signed out" : " is off") + ", so Airtel TV is used";
     }
 
     /** Pick the source the channel browser opens on: Airtel TV, a signed-in provider or an IPTV source. */
     private void showDefaultSource() {
-        LinearLayout rows = page("Default source", this::showDefaultSource, this::showMain);
+        LinearLayout rows = page("Default source", this::showDefaultSource, this::showChannelSources);
+        String saved = ChannelBrowser.savedSourceId(activity);
         String current = ChannelBrowser.defaultSourceId(activity);
-        link(rows, "Airtel TV", "Channels from the TV box", current.isEmpty() ? "✓" : "", () -> {
+        if (!saved.equals(current)) {
+            rows.addView(line(defaultSourceGone(saved) + ".", 14, theme.accentText));
+        }
+        View checked = radioRow(rows, "Airtel TV", "Channels from the TV box", current.isEmpty(), () -> {
             ChannelBrowser.saveSourceId(activity, "");
             saved();
         });
         boolean providerHeading = false;
         for (OttProvider p : OttProviders.ALL) {
             IptvSource source = IptvStore.providerSource(activity, p);
-            if (!p.ready() || !IptvStore.providerUsable(activity, source)) {
+            if (!p.ready() || !source.enabled || !IptvStore.providerUsable(activity, source)) {
                 continue;
             }
             if (!providerHeading) {
                 groupLabel(rows, "TV providers");
                 providerHeading = true;
             }
-            boolean checked = p.type().equals(current);
-            link(rows, p.brand(), IptvStore.status(activity, source.id), checked ? "✓" : "", () -> {
-                ChannelBrowser.saveSourceId(activity, p.type());
-                saved();
-            });
+            View row = radioRow(rows, p.brand(), IptvStore.status(activity, source.id), p.type().equals(current),
+                    () -> {
+                        ChannelBrowser.saveSourceId(activity, p.type());
+                        saved();
+                    });
+            checked = p.type().equals(current) ? row : checked;
         }
         boolean iptvHeading = false;
         for (IptvSource source : IptvStore.sources(activity)) {
@@ -2072,172 +2310,175 @@ final class SettingsDialog {
                 continue;
             }
             if (!iptvHeading) {
-                groupLabel(rows, "IPTV");
+                groupLabel(rows, "IPTV sources");
                 iptvHeading = true;
             }
-            boolean checked = source.id.equals(current);
-            link(rows, source.label(), IptvStore.status(activity, source.id), checked ? "✓" : "", () -> {
-                ChannelBrowser.saveSourceId(activity, source.id);
-                saved();
-            });
+            View row = radioRow(rows, source.label(), IptvStore.status(activity, source.id),
+                    source.id.equals(current), () -> {
+                        ChannelBrowser.saveSourceId(activity, source.id);
+                        saved();
+                    });
+            checked = source.id.equals(current) ? row : checked;
         }
-        rows.addView(line("The channel browser opens on this source. Picking another source in the browser"
-                + " also changes it. Sign in to TV providers to make them available here.", 14,
-                theme.textSecondary));
-        focus(rows, null);
+        rows.addView(line("Live TV resumes the last channel played from this source, or opens the channel browser"
+                + " on it. Picking a source in the browser changes this too. Signed-out providers and IPTV sources"
+                + " that are off aren't listed.", 14, theme.textSecondary));
+        focus(rows, checked);
     }
 
     private void showAirtelTvInfo() {
-        LinearLayout rows = page("Airtel TV", this::showAirtelTvInfo, this::showMain);
+        LinearLayout rows = page("Airtel TV", this::showAirtelTvInfo, this::showChannelSources);
         rows.addView(line("Airtel TV's channels come from the TV box and its Airtel subscription, and play"
                 + " through the box just as they always have. Nothing needs signing in here.", 16, theme.text));
-        rows.addView(line("In the channel browser, Airtel TV is the first source in the Channel source list."
-                + " Set Settings > TV channels > Default source to open the browser on Airtel TV, a TV provider"
-                + " or an IPTV source.", 14, theme.textSecondary));
-        focus(rows, null);
-    }
-
-    private void showTvProviders() {
-        providerError = null;
-        providerNotice = null;
-        providerBusy = null;
-        providerErrorType = null;
-        providerSecret = "";
-        LinearLayout rows = page("TV providers", this::showTvProviders, this::showMain);
-        link(rows, "Airtel TV", "Channels from the TV box, built into TV Home", "Info", this::showAirtelTvInfo);
-        for (OttProvider p : OttProviders.ALL) {
-            IptvSource source = IptvStore.providerSource(activity, p);
-            String status = IptvStore.providerStatus(activity, p);
-            String value = !p.ready() ? "Coming soon"
-                    : IptvStore.providerUsable(activity, source) ? "Signed in" : "Sign in";
-            link(rows, p.brand(), status, value, () -> openProviderPage(p));
-        }
-        rows.addView(line("Each provider plays your own subscription's channels through TV Home's player,"
-                + " with the TV's own DRM where the provider uses it.", 14, theme.textSecondary));
-        rows.addView(line(IPTV_EASIER + " providers lists them, provider-login NAME ACCOUNT PASSWORD signs in,"
-                + " provider-otp and provider-verify handle OTP codes, and provider-logout signs out.", 14,
+        boolean isDefault = ChannelBrowser.defaultSourceId(activity).isEmpty();
+        radioRow(rows, "Default source", "Live TV and the channel browser open on Airtel TV", isDefault, () -> {
+            ChannelBrowser.saveSourceId(activity, "");
+            saved();
+        });
+        rows.addView(line("In the channel browser, Airtel TV is the first source in the source list.", 14,
                 theme.textSecondary));
         focus(rows, null);
     }
 
     private void openProviderPage(OttProvider p) {
-        providerError = null;
-        providerNotice = null;
-        providerBusy = null;
-        providerErrorType = null;
+        if (!p.type().equals(providerErrorType)) { // the last error stays until this provider's next try
+            providerError = null;
+            providerNotice = null;
+            providerErrorType = p.type();
+        }
         providerSecret = "";
+        forgetFocus(p.brand()); // start on the next step, not where another visit left off
         showTvProvider(p);
     }
 
+    /** A provider's status, then its sign-in steps in order, then its channel options. */
     private void showTvProvider(OttProvider p) {
         if (!p.type().equals(providerErrorType)) {
             providerError = null;
             providerNotice = null;
-            providerBusy = null;
             providerSecret = "";
             providerErrorType = p.type();
         }
         IptvSource source = IptvStore.providerSource(activity, p);
-        LinearLayout rows = page(p.brand(), () -> showTvProvider(p), this::showTvProviders);
-        rows.addView(line(p.about(), 16, theme.text));
+        LinearLayout rows = page(p.brand(), () -> showTvProvider(p), this::showChannelSources);
         boolean signed = IptvStore.providerUsable(activity, source);
-        String status = p.type().equals(iptvLoading) ? "Loading…" : IptvStore.providerStatus(activity, p);
-        row(rows, dot(signed ? theme.accent : theme.mutedFill, 12), "Status", status, null, () -> {
-            redraw.run();
-        });
-        if (providerBusy != null) {
-            rows.addView(line(providerBusy, 14, theme.accentText));
-        }
+        boolean busy = p.type().equals(providerBusyType);
+        String status = busy ? providerBusy : p.type().equals(iptvLoading) ? "Loading channels…"
+                : signed ? "Signed in · " + IptvStore.providerStatus(activity, p) : IptvStore.providerStatus(activity, p);
+        rows.addView(statusLine(signed, status));
         if (providerError != null) {
             rows.addView(line(providerError, 14, theme.accentText));
         }
         if (providerNotice != null) {
-            rows.addView(line(providerNotice, 14, theme.textSecondary));
+            rows.addView(line(providerNotice, 14, theme.text));
         }
-        String help = IptvStore.providerHelpUrl(activity, p);
-        if (!help.isEmpty()) {
-            rows.addView(line("Manage devices: " + help, 14, theme.textSecondary));
+        rows.addView(line(p.about(), 14, theme.textSecondary));
+        // The device page link may carry a token in its path or query, so only its host goes on screen.
+        String helpHost = Uri.parse(IptvStore.providerHelpUrl(activity, p)).getHost();
+        if (helpHost != null && !helpHost.isEmpty()) {
+            rows.addView(line("Remove a device on " + helpHost + ", signed in to your " + p.brand()
+                    + " account, then sign in here again.", 14, theme.text));
         }
         if (!p.ready()) {
-            rows.addView(line("Coming soon", 14, theme.textSecondary));
             focus(rows, null);
             return;
         }
-        boolean busy = providerBusy != null;
         OttProvider.SignIn method = p.signInMethod();
+        View next = null; // the step to start on
+        groupLabel(rows, signed ? "Account" : "Sign in");
         if (p.accountLabel() != null) {
-            link(rows, p.accountLabel(), source.username.isEmpty() ? "Not set" : source.username, "", () -> {
-                if (!busy) {
-                    showProviderAccount(p);
-                }
-            });
+            View account = link(rows, p.accountLabel(), null, source.username.isEmpty() ? "Not set" : source.username,
+                    () -> {
+                        if (providerIdle()) {
+                            showProviderAccount(p);
+                        }
+                    });
+            next = source.username.isEmpty() ? account : null;
         }
         if (method == OttProvider.SignIn.MOBILE_OTP) {
-            row(rows, null, "Send OTP", source.username.isEmpty() ? "Enter the mobile number first"
-                    : "Text a code to the saved number", null, () -> sendOtpProvider(p));
-            link(rows, "OTP code", providerSecret.isEmpty() ? "Not entered" : masked(providerSecret), "", () -> {
-                if (!busy) {
+            View send = row(rows, null, "Send OTP", source.username.isEmpty()
+                    ? "Enter the " + p.accountLabel().toLowerCase(Locale.ROOT) + " first"
+                    : "Texts a code to the number above", null, () -> sendOtpProvider(p));
+            link(rows, "OTP code", null, providerSecret.isEmpty() ? "Not entered" : masked(providerSecret), () -> {
+                if (providerIdle()) {
                     showProviderSecret(p);
                 }
             });
-            row(rows, null, "Verify", "Sign in with the OTP", null, () -> verifyOtpProvider(p));
-        } else if (method == OttProvider.SignIn.TOKEN_PASTE) {
-            link(rows, p.secretLabel(), providerSecret.isEmpty() ? "Not entered" : masked(providerSecret), "", () -> {
-                if (!busy) {
-                    showProviderSecret(p);
-                }
-            });
-            row(rows, null, "Sign in", "Use this token on this TV", null, () -> signInProvider(p));
+            View verify = row(rows, null, "Verify", "Sign in with the code", null, () -> verifyOtpProvider(p));
+            next = next != null ? next : providerSecret.isEmpty() ? send : verify;
         } else {
-            String passwordDetail;
+            boolean token = method == OttProvider.SignIn.TOKEN_PASTE;
+            String secretValue;
             if (!providerSecret.isEmpty()) {
-                passwordDetail = "Set, not saved yet";
+                secretValue = token ? masked(providerSecret) : "Typed, not saved yet";
             } else if (!source.password.isEmpty()) {
-                passwordDetail = "Saved (" + masked(source.password) + ")";
+                secretValue = "Saved " + masked(source.password);
             } else {
-                passwordDetail = "Not set";
+                secretValue = token ? "Not entered" : "Not set";
             }
-            link(rows, p.secretLabel(), passwordDetail, "", () -> {
-                if (!busy) {
+            View secret = link(rows, p.secretLabel(), null, secretValue, () -> {
+                if (providerIdle()) {
                     showProviderSecret(p);
                 }
             });
-            row(rows, null, "Sign in", "Load your subscription's channels", null, () -> signInProvider(p));
+            View signIn = row(rows, null, "Sign in", token ? "Use this token on this TV"
+                    : "Load your subscription's channels", null, () -> signInProvider(p));
+            next = next != null ? next : providerSecret.isEmpty() && source.password.isEmpty() ? secret : signIn;
+        }
+        if (!p.languages().isEmpty() || signed) {
+            groupLabel(rows, "Channels");
         }
         if (!p.languages().isEmpty()) {
-            link(rows, "Languages", languagesSummary(p, source), "", () -> {
-                if (!busy) {
-                    showProviderLanguages(p);
-                }
-            });
+            List<String> selected = selectedLanguages(p, source);
+            boolean all = source.languages.trim().isEmpty();
+            link(rows, "Languages", languagesSummary(p, source),
+                    all ? "All" : selected.size() + " of " + p.languages().size(), () -> {
+                        if (providerIdle()) {
+                            showProviderLanguages(p);
+                        }
+                    });
         }
         if (signed) {
-            row(rows, null, "Refresh channels", "Load the channel list again", null, () -> refreshProvider(p));
-            row(rows, null, "Sign out", "Forget this TV's sign-in on TV Home", null, () -> signOutProvider(p));
+            next = row(rows, null, "Refresh channels", "Load the channel list again", null, () -> refreshProvider(p));
+            row(rows, null, "Sign out", "Forget this TV's sign-in; the account stays filled in", null,
+                    () -> signOutProvider(p));
         }
-        rows.addView(line(IPTV_EASIER + " providers lists every provider; provider-login " + p.type()
-                + " ACCOUNT " + p.secretLabel().toUpperCase(Locale.ROOT) + " signs in, provider-logout "
-                + p.type() + " signs out.", 14, theme.textSecondary));
-        if (method == OttProvider.SignIn.MOBILE_OTP) {
-            rows.addView(line("Easier from a computer: tools/iptv-config.sh provider-otp " + p.type()
-                    + " ACCOUNT sends the code, then provider-verify " + p.type() + " CODE checks it.", 14,
-                    theme.textSecondary));
+        rows.addView(line(method == OttProvider.SignIn.MOBILE_OTP
+                ? IPTV_EASIER + " provider-otp " + p.type() + " ACCOUNT sends the code, provider-verify "
+                        + p.type() + " CODE signs in and provider-logout " + p.type() + " signs out."
+                : IPTV_EASIER + " provider-login " + p.type() + (p.accountLabel() != null ? " ACCOUNT " : " ")
+                        + p.secretLabel().toUpperCase(Locale.ROOT) + " signs in and provider-logout " + p.type()
+                        + " signs out.", 14, theme.textSecondary));
+        focus(rows, hasFocusMemory(p.brand()) ? null : next);
+    }
+
+    /** False, with a note, while a sign-in, OTP or sign-out is still running. */
+    private boolean providerIdle() {
+        if (providerBusy == null) {
+            return true;
         }
-        focus(rows, null);
+        Toast.makeText(activity, providerBusy, Toast.LENGTH_SHORT).show();
+        return false;
     }
 
     private void showProviderAccount(OttProvider p) {
         IptvSource source = IptvStore.providerSource(activity, p);
         OttProvider.SignIn method = p.signInMethod();
-        int type = method == OttProvider.SignIn.MOBILE_OTP || method == OttProvider.SignIn.MOBILE_PASSWORD
+        String label = p.accountLabel() == null ? "Account" : p.accountLabel();
+        // The phone keypad has no letters, so only a number-only account gets it ("or email" needs a keyboard).
+        boolean email = label.toLowerCase(Locale.ROOT).contains("email");
+        int type = email ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                : method == OttProvider.SignIn.MOBILE_OTP || method == OttProvider.SignIn.MOBILE_PASSWORD
                 ? InputType.TYPE_CLASS_PHONE
                 : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
-        String label = p.accountLabel() == null ? "Account" : p.accountLabel();
         LinearLayout rows = textEntry(label, label, source.username, type, value -> {
             IptvStore.providerSetAccount(activity, p, value);
             providerError = null;
             providerErrorType = p.type();
             changed = true;
+            if (!value.isEmpty()) { // back on the provider page, start on the next step
+                rememberFocus(p.brand(), method == OttProvider.SignIn.MOBILE_OTP ? "Send OTP" : p.secretLabel());
+            }
         }, () -> showProviderAccount(p), () -> showTvProvider(p));
         rows.addView(line("Your own account with " + p.brand() + ". Kept on this TV only.", 14,
                 theme.textSecondary));
@@ -2253,6 +2494,9 @@ final class SettingsDialog {
             providerSecret = value;
             providerError = null;
             providerErrorType = p.type();
+            if (!value.isEmpty()) {
+                rememberFocus(p.brand(), otp ? "Verify" : "Sign in");
+            }
         }, () -> showProviderSecret(p), () -> showTvProvider(p));
         rows.addView(line(otp ? "The code stays on this screen until Verify checks it. Nothing is shown again."
                 : "Kept in memory until Sign in succeeds, then saved on this TV only. Never shown on screen.",
@@ -2337,7 +2581,7 @@ final class SettingsDialog {
     }
 
     private void signInProvider(OttProvider p) {
-        if (providerBusy != null) {
+        if (!providerIdle()) {
             return;
         }
         IptvSource source = IptvStore.providerSource(activity, p);
@@ -2356,6 +2600,7 @@ final class SettingsDialog {
             return;
         }
         providerBusy = "Signing in…";
+        providerBusyType = p.type();
         providerError = null;
         providerNotice = null;
         providerErrorType = p.type();
@@ -2370,7 +2615,7 @@ final class SettingsDialog {
             }
             String result = error;
             activity.runOnUiThread(() -> {
-                providerBusy = null;
+                providerDone();
                 if (result == null) {
                     providerSecret = "";
                 } else {
@@ -2378,13 +2623,13 @@ final class SettingsDialog {
                     providerErrorType = p.type();
                 }
                 changed = true;
-                redrawIf(p.brand());
+                redrawProvider(p);
             });
         });
     }
 
     private void sendOtpProvider(OttProvider p) {
-        if (providerBusy != null) {
+        if (!providerIdle()) {
             return;
         }
         IptvSource source = IptvStore.providerSource(activity, p);
@@ -2397,6 +2642,7 @@ final class SettingsDialog {
             return;
         }
         providerBusy = "Sending OTP…";
+        providerBusyType = p.type();
         providerError = null;
         providerNotice = null;
         providerErrorType = p.type();
@@ -2411,21 +2657,22 @@ final class SettingsDialog {
             }
             String result = error;
             activity.runOnUiThread(() -> {
-                providerBusy = null;
+                providerDone();
                 if (result == null) {
                     providerNotice = "OTP sent. Enter the code, then Verify.";
+                    rememberFocus(p.brand(), "OTP code");
                 } else {
                     providerError = result;
                     providerErrorType = p.type();
                 }
                 changed = true;
-                redrawIf(p.brand());
+                redrawProvider(p);
             });
         });
     }
 
     private void verifyOtpProvider(OttProvider p) {
-        if (providerBusy != null) {
+        if (!providerIdle()) {
             return;
         }
         String code = providerSecret.trim();
@@ -2436,6 +2683,7 @@ final class SettingsDialog {
             return;
         }
         providerBusy = "Verifying…";
+        providerBusyType = p.type();
         providerError = null;
         providerNotice = null;
         providerErrorType = p.type();
@@ -2450,7 +2698,7 @@ final class SettingsDialog {
             }
             String result = error;
             activity.runOnUiThread(() -> {
-                providerBusy = null;
+                providerDone();
                 if (result == null) {
                     providerSecret = "";
                 } else {
@@ -2458,13 +2706,13 @@ final class SettingsDialog {
                     providerErrorType = p.type();
                 }
                 changed = true;
-                redrawIf(p.brand());
+                redrawProvider(p);
             });
         });
     }
 
     private void refreshProvider(OttProvider p) {
-        if (providerBusy != null || p.type().equals(iptvLoading)) {
+        if (!providerIdle() || p.type().equals(iptvLoading)) {
             return;
         }
         iptvLoading = p.type();
@@ -2481,15 +2729,16 @@ final class SettingsDialog {
                 providerErrorType = p.type();
             }
             changed = true;
-            redrawIf(p.brand());
+            redrawProvider(p);
         });
     }
 
     private void signOutProvider(OttProvider p) {
-        if (providerBusy != null) {
+        if (!providerIdle()) {
             return;
         }
         providerBusy = "Signing out…";
+        providerBusyType = p.type();
         providerError = null;
         providerNotice = null;
         providerErrorType = p.type();
@@ -2498,12 +2747,24 @@ final class SettingsDialog {
         background(() -> {
             IptvStore.providerLogout(app, p);
             activity.runOnUiThread(() -> {
-                providerBusy = null;
+                providerDone();
                 providerSecret = "";
                 changed = true;
-                redrawIf(p.brand());
+                forgetFocus(p.brand()); // Refresh and Sign out are gone: start on the first sign-in step
+                redrawProvider(p);
             });
         });
+    }
+
+    private void providerDone() {
+        providerBusy = null;
+        providerBusyType = null;
+    }
+
+    /** Redraws the provider's page or the source list, whichever is on screen. */
+    private void redrawProvider(OttProvider p) {
+        redrawIf(p.brand());
+        redrawIf("TV channels");
     }
 
     /** A provider error with no URL or secret in it. */
@@ -2521,50 +2782,8 @@ final class SettingsDialog {
     // Saved by IptvStore in its own preferences, never in the settings backup: URLs, passwords and
     // MACs are credentials. Field names are IptvConfigReceiver's, which also parses the text.
 
-    private String iptvSummary() {
-        List<IptvSource> sources = IptvStore.sources(activity);
-        int total = 0;
-        int on = 0;
-        for (IptvSource source : sources) {
-            if (source.isProvider()) {
-                continue;
-            }
-            total++;
-            on += source.enabled ? 1 : 0;
-        }
-        if (total == 0) {
-            return "Add M3U playlists, Xtream Codes accounts or Stalker portals";
-        }
-        return total + (total == 1 ? " source" : " sources")
-                + (on < total ? ", " + on + " on" : "");
-    }
-
-    private void showIptvSources() {
-        LinearLayout rows = page("IPTV sources", this::showIptvSources, this::showMain);
-        iptvDraft = null;
-        for (IptvSource source : IptvStore.sources(activity)) {
-            if (source.isProvider()) {
-                continue;
-            }
-            String status = source.id.equals(iptvLoading) ? "Loading…" : IptvStore.status(activity, source.id);
-            link(rows, source.label(), status.isEmpty() ? null : status,
-                    source.enabled ? IPTV_TYPE_TITLES[indexOf(IPTV_TYPES, source.type)].split(" ")[0] : "Off", () -> {
-                        iptvId = source.id;
-                        iptvError = null;
-                        focusByPage.remove(iptvTitle(source)); // another source's row
-                        showIptvSource();
-                    });
-        }
-        link(rows, "Add source", "M3U playlist, Xtream Codes account or Stalker portal", "", this::showIptvAdd);
-        rows.addView(line("Sources show in the channel browser: press Menu there, or OK on its title, to switch."
-                + " Their channels play in TV Home's own player, or in VLC or Kodi.", 14, theme.textSecondary));
-        rows.addView(line(IPTV_EASIER + " add-m3u NAME URL, add-xtream NAME SERVER USER PASS or add-stalker NAME"
-                + " PORTAL MAC.", 14, theme.textSecondary));
-        focus(rows, null);
-    }
-
     private void showIptvAdd() {
-        LinearLayout rows = page("Add source", this::showIptvAdd, this::showIptvSources);
+        LinearLayout rows = page("Add source", this::showIptvAdd, this::showChannelSources);
         String[] details = {"A playlist link: .m3u, .m3u8 or a panel's get.php",
                 "A server URL with a username and password", "A portal URL and a MAC address, like a MAG box"};
         for (int i = 0; i < IPTV_TYPES.length; i++) {
@@ -2577,7 +2796,7 @@ final class SettingsDialog {
                 }
                 iptvId = null;
                 iptvError = null;
-                focusByPage.remove(iptvTitle(iptvDraft));
+                forgetFocus(iptvTitle(iptvDraft));
                 showIptvSource();
             });
         }
@@ -2591,9 +2810,12 @@ final class SettingsDialog {
         return iptvDraft != null ? iptvDraft : iptvId != null ? IptvStore.source(activity, iptvId) : null;
     }
 
-    /** Saves a change to a saved source; a new one waits for Save and load channels. */
+    /**
+     * Saves a change to a saved source; a new one waits for Save and load channels. A source removed
+     * meanwhile (from a computer) stays removed, and the next redraw leaves its page.
+     */
     private void saveIptv(IptvSource source) {
-        if (source != iptvDraft) {
+        if (source != iptvDraft && IptvStore.source(activity, source.id) != null) {
             IptvStore.save(activity, source);
             changed = true; // Home's Live TV and Continue rows
         }
@@ -2607,11 +2829,11 @@ final class SettingsDialog {
     private void showIptvSource() {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         boolean draft = source == iptvDraft;
-        LinearLayout rows = page(iptvTitle(source), this::showIptvSource, draft ? this::showIptvAdd : this::showIptvSources);
+        LinearLayout rows = page(iptvTitle(source), this::showIptvSource, draft ? this::showIptvAdd : this::showChannelSources);
         iptvLink(rows, "Name", source.name.isEmpty() ? null : source.name, "name");
         String urlLabel = IptvSource.M3U.equals(source.type) ? "Playlist URL"
                 : IptvSource.XTREAM.equals(source.type) ? "Server URL" : "Portal URL";
@@ -2694,7 +2916,7 @@ final class SettingsDialog {
     private void showIptvField(String field) {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         boolean identity = field.equals("serial") || field.equals("device_id") || field.equals("device_id2")
@@ -2837,7 +3059,7 @@ final class SettingsDialog {
     private void showIptvHeaders() {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         LinearLayout rows = page("Extra headers", this::showIptvHeaders, this::showIptvSource);
@@ -2862,7 +3084,7 @@ final class SettingsDialog {
     private void showIptvHeader() {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         String name = iptvHeader;
@@ -2902,7 +3124,7 @@ final class SettingsDialog {
     private void showIptvIdentity() {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         LinearLayout rows = page("Stalker identity", this::showIptvIdentity, this::showIptvSource);
@@ -2929,7 +3151,7 @@ final class SettingsDialog {
     private void showIptvDelete() {
         IptvSource source = iptvSource();
         if (source == null) {
-            showIptvSources();
+            showChannelSources();
             return;
         }
         LinearLayout rows = page("Delete source", this::showIptvDelete, this::showIptvSource);
@@ -2940,7 +3162,7 @@ final class SettingsDialog {
             IptvStore.remove(activity, source.id);
             changed = true;
             iptvId = null;
-            showIptvSources();
+            showChannelSources();
         });
         focus(rows, cancel); // the safe choice
     }
@@ -2972,12 +3194,7 @@ final class SettingsDialog {
                 iptvError = error;
             }
             changed = true;
-            // Only list pages: a text page would lose what is being typed.
-            IptvSource shown = iptvSource();
-            if (dialog.isShowing() && ("IPTV sources".equals(pageTitle)
-                    || shown != null && iptvTitle(shown).equals(pageTitle))) {
-                redraw.run();
-            }
+            redrawSourcePage();
         });
     }
 
@@ -3007,7 +3224,7 @@ final class SettingsDialog {
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setPadding(px(20), px(multiLine ? 14 : 0), px(14), px(multiLine ? 14 : 0));
         card.setMinimumHeight(px(ROW_HEIGHT_DP));
-        card.setBackground(rowBackground());
+        card.setBackground(fieldBackground());
         card.setAddStatesFromChildren(true); // the card draws the field's focus ring
 
         EditText field = new EditText(activity);
@@ -3151,90 +3368,112 @@ final class SettingsDialog {
     }
 
     /**
-     * Clears the page host for a page and draws the shared header; returns the list to fill with
-     * rows. self draws the page again after a change; parent is where BACK goes, null to close.
+     * Clears the panel for a page and draws its breadcrumb and title; returns the list to fill with
+     * rows. self draws the page again after a change; parent is where BACK goes: toRail on a
+     * category's own page.
      */
     private LinearLayout page(String title, Runnable self, Runnable parent) {
+        // Leaving the key capture or voice test page any way at all (the rail too) ends it.
+        if (captureTarget != 0 && !title.equals(pageTitle)) {
+            captureTarget = 0;
+            captureMessage = null;
+        }
+        if ("Test voice".equals(pageTitle) && !title.equals(pageTitle)) {
+            stopVoiceTest();
+        }
+        if (parent == toRail) {
+            trail.clear();
+        }
+        int at = trail.indexOf(title);
+        if (at >= 0) {
+            trail.subList(at + 1, trail.size()).clear();
+        } else {
+            trail.add(title);
+        }
         pageTitle = title;
         redraw = self;
         back = parent;
+        if (railTheme != theme) {
+            buildRail();
+        }
+        // Removing the focused row would hand focus to the first rail item and switch category.
+        boolean hadFocus = pageHost.hasFocus();
+        if (hadFocus) {
+            rail.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
         pageHost.removeAllViews();
+        if (hadFocus) {
+            rail.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        }
+        pageFocus = null;
 
         LinearLayout column = new LinearLayout(activity);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.addView(header(title));
+        String path = trail.size() > 1 ? TextUtils.join("  ›  ", trail.subList(0, trail.size() - 1)) : "";
+        column.addView(titleBlock(path, title, hintFor(title)));
 
         ScrollView scroll = new ScrollView(activity);
+        scroll.setFocusable(false); // a focused ScrollView shows a grey box and no row ring
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setVerticalFadingEdgeEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.setSmoothScrollingEnabled(!Prefs.reducedMotion(activity));
+        // ScrollView scrolls a focused row to its edge, not its padding: rows may draw in the padding,
+        // and the panel's rounded outline clips them.
+        scroll.setPadding(px(PANEL_PAD_DP), px(PANEL_PAD_DP), px(PANEL_PAD_DP), px(PANEL_PAD_DP));
         scroll.setClipToPadding(false);
-        scroll.setPadding(px(6), 0, px(6), 0); // room for focused row rings
+        GradientDrawable panel = rounded(theme.surface, Math.min(theme.cornerRadiusDp, 16));
+        panel.setStroke(px(1), theme.outline);
+        scroll.setBackground(panel);
+        scroll.setClipToOutline(true);
         LinearLayout rows = new LinearLayout(activity);
         rows.setOrientation(LinearLayout.VERTICAL);
-        rows.setClipChildren(false);
-        rows.setPadding(0, 0, 0, px(24));
         scroll.addView(rows, new ScrollView.LayoutParams(MATCH, WRAP));
         column.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
         pageHost.addView(column, new FrameLayout.LayoutParams(MATCH, MATCH));
         return rows;
     }
 
-    private View header(String title) {
-        LinearLayout header = new LinearLayout(activity);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout titles = new LinearLayout(activity);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(caps("Settings", 12, theme.accentText));
-        TextView heading = text(title, 28, theme.text, MEDIUM);
+    /** A kicker, title and hint, each one line, so the rail's heading and every page's line up. */
+    private View titleBlock(String kicker, String title, String hint) {
+        LinearLayout block = new LinearLayout(activity);
+        block.setOrientation(LinearLayout.VERTICAL);
+        TextView top = caps(kicker, 12, theme.accentText);
+        top.setMaxLines(1); // setSingleLine would drop the capitals
+        top.setEllipsize(TextUtils.TruncateAt.END);
+        block.addView(top);
+        TextView heading = text(title, 24, theme.text, MEDIUM);
         heading.setSingleLine(true);
         heading.setEllipsize(TextUtils.TruncateAt.END);
-        titles.addView(heading);
-        TextView hint = text(hintFor(title), 14, theme.textSecondary);
-        hint.setSingleLine(true);
-        hint.setEllipsize(TextUtils.TruncateAt.END);
-        titles.addView(hint);
-        header.addView(titles, new LinearLayout.LayoutParams(0, WRAP, 1));
-
-        LinearLayout pill = new LinearLayout(activity);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(px(12), px(7), px(14), px(7));
-        GradientDrawable pillBackground = rounded(theme.surface, 20);
-        pillBackground.setStroke(px(1), theme.outline);
-        pill.setBackground(pillBackground);
-        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(px(8), px(8));
-        dotParams.rightMargin = px(8);
-        View dot = new View(activity);
-        GradientDrawable circle = new GradientDrawable();
-        circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(theme.accent);
-        dot.setBackground(circle);
-        pill.addView(dot, dotParams);
-        pill.addView(text(theme.name, 14, theme.text, MEDIUM));
-        header.addView(pill);
-
+        block.addView(heading);
+        TextView sub = text(hint, 14, theme.textSecondary);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        block.addView(sub);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
-        params.bottomMargin = px(12);
-        header.setLayoutParams(params);
-        return header;
+        params.bottomMargin = px(14);
+        block.setLayoutParams(params);
+        return block;
+    }
+
+    /** The panel's inner width, for pages that size their own cells. */
+    private int panelWidth() {
+        return activity.getResources().getDisplayMetrics().widthPixels - 2 * px(SIDE_DP) - px(RAIL_DP)
+                - px(RAIL_GAP_DP) - 2 * px(PANEL_PAD_DP);
     }
 
     private static String hintFor(String title) {
         switch (title) {
-            case "Settings": return "Customise TV Home";
-            case "Appearance": return "Theme, accent, wallpaper and panel style";
+            case "Look & feel": return "Theme, accent, wallpaper, shape and motion";
+            case "Home": return "Rows, tiles, clock and status";
+            case "TV channels": return "Where channels come from, and where Live TV opens";
+            case "System": return "Sleep timer, apps and the Home button";
+            case "Backup & about": return "Export, import or reset settings";
             case "Theme": return "Pick a palette for every screen";
             case "Accent colour": return "Choose the highlight colour";
             case "Wallpaper": return "Choose a background for Home and menus";
-            case "Home layout": return "Rows, tiles and clock";
             case "Sections": return "Show, hide and reorder Home rows";
-            case "Motion": return "Focus zoom, glow and animation";
-            case "Apps": return "Pinned and hidden apps";
-            case "Sleep timer": return "Turn the picture off after a while";
-            case "Backup": return "Export, import or reset settings";
             case "Reset settings": return "Put theme, layout and motion back to defaults";
-            case "About": return "Version, accessibility and tips";
             case "Assistant": return "The AI that the voice button talks to";
             case "Primary key": return "Press a key to open the assistant";
             case "Secondary key": return "Press an extra key to open the assistant";
@@ -3255,10 +3494,9 @@ final class SettingsDialog {
             case "Scheduled": return "Sleep timer, reminders and requests set for later";
             case "Test voice": return "Check the microphone, the recognizer and the reply voice";
             case "Delete skill": return "Remove a skill you added or the assistant learned";
-            case "IPTV sources": return "Playlists, Xtream Codes accounts and Stalker portals";
-            case "TV providers": return "Sign in to your own TV subscriptions";
-            case "Default source": return "Source the channel browser opens on";
+            case "Default source": return "Where Live TV and the channel browser open";
             case "Airtel TV": return "Channels from the TV box, built in";
+            case "Mobile number or subscriber ID": return "The mobile number or Tata Play subscriber ID";
             case "SunNXT": return "Live TV from your SunNXT subscription";
             case "JioTV": return "Live TV from your JioTV subscription";
             case "Tata Play": return "Live TV from your Tata Play subscription";
@@ -3301,23 +3539,30 @@ final class SettingsDialog {
         }
     }
 
-    /** Focuses preferred, else the row focused when this page was last drawn, else the first. */
+    /**
+     * Focuses preferred, else the row focused when this page was last drawn (by its label, as
+     * status lines above it come and go, else by position), else the first. While the rail has
+     * focus the panel only notes the row, for RIGHT; focus never moves without a key press.
+     */
     private void focus(LinearLayout rows, View preferred) {
-        if (preferred != null && preferred.requestFocus()) {
-            return;
+        View target = preferred != null && preferred.isFocusable() ? preferred : null;
+        String label = focusLabelByPage.get(pageTitle);
+        if (target == null && label != null) {
+            target = firstFocusable(rows.findViewWithTag(label));
         }
         Integer index = focusByPage.get(pageTitle);
-        if (index != null && index < rows.getChildCount()) {
-            View remembered = firstFocusable(rows.getChildAt(index));
-            if (remembered != null && remembered.requestFocus()) {
-                return;
-            }
+        if (target == null && index != null && index < rows.getChildCount()) {
+            target = firstFocusable(rows.getChildAt(index));
         }
-        View first = firstFocusable(rows);
-        if (first != null) {
-            first.requestFocus();
-        } else {
-            rows.requestFocus();
+        if (target == null) {
+            target = firstFocusable(rows);
+        }
+        pageFocus = target;
+        if (rail.hasFocus()) {
+            return;
+        }
+        if (target == null || !target.requestFocus()) {
+            focusRail(); // a page with nothing to focus
         }
     }
 
@@ -3337,13 +3582,54 @@ final class SettingsDialog {
         return view.isFocusable() ? view : null;
     }
 
-    private void rememberFocus(View row, int index) {
+    private void rememberFocus(View row, int index, String label) {
         String title = pageTitle;
+        row.setTag(label);
         row.setOnFocusChangeListener((v, hasFocus) -> {
             if (hasFocus) {
                 focusByPage.put(title, index);
+                focusLabelByPage.put(title, label);
             }
         });
+    }
+
+    /** Sets the row a page focuses when it is next drawn, such as the next sign-in step. */
+    private void rememberFocus(String title, String label) {
+        focusByPage.remove(title);
+        focusLabelByPage.put(title, label);
+    }
+
+    private void forgetFocus(String title) {
+        focusByPage.remove(title);
+        focusLabelByPage.remove(title);
+    }
+
+    private boolean hasFocusMemory(String title) {
+        return focusByPage.containsKey(title) || focusLabelByPage.containsKey(title);
+    }
+
+    private void iptvChanged() {
+        pageHost.removeCallbacks(redrawSources);
+        pageHost.post(redrawSources);
+    }
+
+    /**
+     * After a source change: draws the source list, Default source, a provider's page or a source's
+     * page again, and leaves a source's page once the source is gone. Text pages keep what is typed.
+     */
+    private void redrawSourcePage() {
+        if (!dialog.isShowing() || redraw == null) {
+            return;
+        }
+        // A saved source's page is titled by its type alone; "New ..." drafts aren't saved yet.
+        boolean sourcePage = "TV channels".equals(pageTitle) || "Default source".equals(pageTitle)
+                || Arrays.asList(IPTV_TYPE_TITLES).contains(pageTitle);
+        for (OttProvider p : OttProviders.ALL) {
+            sourcePage |= p.brand().equals(pageTitle);
+        }
+        if (sourcePage) {
+            redraw.run();
+        }
     }
 
     /** After a change is saved: tells Home on close, picks up theme overrides and redraws the page. */
@@ -3376,7 +3662,7 @@ final class SettingsDialog {
             activity.runOnUiThread(() -> {
                 if (request == wallpaperRequests && dialog.isShowing() && !activity.isDestroyed()) {
                     setWallpaper(Wallpaper.background(activity, theme)); // drawn now, so quick
-                    if ("Appearance".equals(pageTitle)) {
+                    if ("Look & feel".equals(pageTitle)) {
                         redraw.run(); // the preview card
                     }
                 }
@@ -3399,10 +3685,32 @@ final class SettingsDialog {
         return row(rows, null, label, detail, valueWithChevron(current), open);
     }
 
+    /** A row that picks one of a list: a tick on the chosen one, no chevron. */
+    private View radioRow(LinearLayout rows, String label, String detail, boolean checked, Runnable onClick) {
+        TextView tick = text(checked ? "✓" : "", 20, theme.accentText, BOLD);
+        return row(rows, null, label, detail, tick, onClick);
+    }
+
     private void groupLabel(LinearLayout rows, String label) {
         TextView view = caps(label, 12, theme.textSecondary);
-        view.setPadding(px(8), px(12), px(8), px(6));
+        // The first group sits under the panel's padding; later ones get a gap above.
+        view.setPadding(px(16), px(rows.getChildCount() == 0 ? 6 : 16), px(16), px(6));
         rows.addView(view, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    /** A provider's state as a dot and one line, not a row: there is nothing to press. */
+    private View statusLine(boolean on, String status) {
+        LinearLayout line = new LinearLayout(activity);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(px(16), px(8), px(16), px(8));
+        line.addView(dot(on ? theme.accent : theme.mutedFill, 10));
+        TextView text = text(status, 16, theme.text, MEDIUM);
+        text.setSingleLine(true);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, WRAP, 1);
+        params.leftMargin = px(12);
+        line.addView(text, params);
+        return line;
     }
 
     /**
@@ -3414,7 +3722,7 @@ final class SettingsDialog {
         boolean preview = leading != null && leading.getLayoutParams() == null;
         LinearLayout row = buildRow(leading, label, detail, value, onClick);
         int height = preview ? PREVIEW_ROW_DP : detail != null ? TALL_ROW_DP : ROW_HEIGHT_DP;
-        rememberFocus(row, rows.getChildCount());
+        rememberFocus(row, rows.getChildCount(), label);
         rows.addView(row, rowParams(height));
         return row;
     }
@@ -3424,7 +3732,7 @@ final class SettingsDialog {
         boolean preview = leading != null && leading.getLayoutParams() == null;
         LinearLayout row = new LinearLayout(activity);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(px(preview ? 10 : 20), 0, px(14), 0);
+        row.setPadding(px(preview ? 10 : 16), 0, px(14), 0);
         row.setFocusable(true);
         row.setClickable(true);
         row.setDefaultFocusHighlightEnabled(false);
@@ -3509,6 +3817,9 @@ final class SettingsDialog {
                 return false;
             }
             int next = index + step;
+            if (next < 0 && event.getRepeatCount() == 0) {
+                return false; // a fresh LEFT at the first value goes to the rail; a held one stops here
+            }
             if (event.getAction() == KeyEvent.ACTION_DOWN && next >= 0 && next < names.length) {
                 choose.accept(next);
             }
@@ -3563,7 +3874,7 @@ final class SettingsDialog {
         String last = AirtelTv.lastChannel(activity);
         Channel resumed = ChannelStore.peek(last);
         String resumedLabel = resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last;
-        TextView detail = text("Watch now  ·  Continue  " + resumedLabel, 13, theme.textSecondary);
+        TextView detail = text("Watch now  ·  Continue " + resumedLabel, 13, theme.textSecondary);
         detail.setSingleLine(true);
         detail.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(detail);
@@ -4010,7 +4321,7 @@ final class SettingsDialog {
         TextView line = text(text, sizeSp, colour);
         line.setSingleLine(false);
         line.setLineSpacing(px(2), 1f);
-        line.setPadding(px(8), px(2), px(8), px(10));
+        line.setPadding(px(16), px(4), px(16), px(8)); // lined up with the row labels
         return line;
     }
 
@@ -4038,14 +4349,34 @@ final class SettingsDialog {
 
     private LinearLayout.LayoutParams rowParams(int heightDp) {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, px(heightDp));
-        params.bottomMargin = px(6);
+        params.bottomMargin = px(2);
         return params;
     }
 
-    /** Normal card fill and hairline, softly accent-tinted with a thin ring while focused. */
+    /** Rows sit on the panel with no fill of their own; focused, an accent tint and a 2 dp ring. */
     private Drawable rowBackground() {
-        int radius = Math.min(theme.cornerRadiusDp, 16);
-        GradientDrawable normal = rounded(theme.surface, radius);
+        GradientDrawable focused = rounded(theme.tint(theme.surface, theme.accent, 0.12f),
+                Math.min(theme.cornerRadiusDp, 12));
+        focused.setStroke(px(2), theme.focusRing);
+        return states(focused, new ColorDrawable(Color.TRANSPARENT));
+    }
+
+    /** A rail item: the row's focus look, and the panel's fill while its category is on screen. */
+    private Drawable railBackground() {
+        int radius = Math.min(theme.cornerRadiusDp, 12);
+        GradientDrawable focused = rounded(theme.tint(theme.surface, theme.accent, 0.12f), radius);
+        focused.setStroke(px(2), theme.focusRing);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[]{android.R.attr.state_selected}, rounded(theme.surface, radius));
+        states.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));
+        return states;
+    }
+
+    /** A text field: a raised well with a hairline, so it shows on the panel before it is focused. */
+    private Drawable fieldBackground() {
+        int radius = Math.min(theme.cornerRadiusDp, 12);
+        GradientDrawable normal = rounded(theme.raised, radius);
         normal.setStroke(px(1), theme.outline);
         GradientDrawable focused = rounded(theme.tint(theme.surface, theme.accent, 0.12f), radius);
         focused.setStroke(px(2), theme.focusRing);
