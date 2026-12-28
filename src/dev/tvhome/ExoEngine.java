@@ -23,6 +23,7 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager;
 import androidx.media3.exoplayer.drm.ExoMediaDrm;
@@ -45,6 +46,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.CookieHandler;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -70,11 +72,29 @@ final class ExoEngine implements Engine, Player.Listener {
 
     private static final String TAG = "TVHome.Exo";
 
+    /** Set while one of this engine's HTTP requests opens, so the cookie jar below serves only the player. */
+    private static final ThreadLocal<Boolean> PLAYER_REQUEST = new ThreadLocal<>();
+
     static {
         // CDNs such as Tata Play's set a short-lived token cookie on the manifest that the
-        // segment and init requests must send back.
-        if (!(CookieHandler.getDefault() instanceof CookieManager)) {
-            CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
+        // segment and init requests must send back. The jar is process-wide, so it stays out of
+        // every other request: provider clients keep their own cookies and sign-outs.
+        if (CookieHandler.getDefault() == null) {
+            CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL) {
+                @Override
+                public Map<String, List<String>> get(URI uri, Map<String, List<String>> headers)
+                        throws IOException {
+                    return Boolean.TRUE.equals(PLAYER_REQUEST.get())
+                            ? super.get(uri, headers) : Collections.emptyMap();
+                }
+
+                @Override
+                public void put(URI uri, Map<String, List<String>> headers) throws IOException {
+                    if (Boolean.TRUE.equals(PLAYER_REQUEST.get())) {
+                        super.put(uri, headers);
+                    }
+                }
+            });
         }
     }
     private static final int CONNECT_TIMEOUT_MS = 10_000;
@@ -494,7 +514,7 @@ final class ExoEngine implements Engine, Player.Listener {
         }
     }
 
-    private static DefaultHttpDataSource.Factory httpFactory(Map<String, String> headers) {
+    private static DataSource.Factory httpFactory(Map<String, String> headers) {
         String userAgent = IptvPlayer.header(headers, "User-Agent");
         if (userAgent == null || userAgent.trim().isEmpty()) {
             userAgent = UserAgents.forTemplate(UserAgents.DEFAULT, null);
@@ -508,12 +528,57 @@ final class ExoEngine implements Engine, Player.Listener {
             }
             properties.put(name, header.getValue());
         }
-        return new DefaultHttpDataSource.Factory()
+        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(properties)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
                 .setReadTimeoutMs(READ_TIMEOUT_MS);
+        return () -> new CookieDataSource(http.createDataSource());
+    }
+
+    /** Opens upstream with the cookie jar on: the request and any redirects all happen inside open(). */
+    private static final class CookieDataSource implements DataSource {
+        private final DataSource upstream;
+
+        CookieDataSource(DataSource upstream) {
+            this.upstream = upstream;
+        }
+
+        @Override
+        public void addTransferListener(TransferListener listener) {
+            upstream.addTransferListener(listener);
+        }
+
+        @Override
+        public long open(DataSpec spec) throws IOException {
+            PLAYER_REQUEST.set(Boolean.TRUE);
+            try {
+                return upstream.open(spec);
+            } finally {
+                PLAYER_REQUEST.remove();
+            }
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            return upstream.read(buffer, offset, length);
+        }
+
+        @Override
+        public Uri getUri() {
+            return upstream.getUri();
+        }
+
+        @Override
+        public Map<String, List<String>> getResponseHeaders() {
+            return upstream.getResponseHeaders();
+        }
+
+        @Override
+        public void close() throws IOException {
+            upstream.close();
+        }
     }
 
     private static String mimeType(IptvStream stream) {
@@ -644,9 +709,11 @@ final class ExoEngine implements Engine, Player.Listener {
             throw new DrmSetupException("This TV doesn't have Widevine",
                     "Widevine is needed for this channel. Kodi may play it.");
         }
-        Log.i(TAG, "widevine setup licenseHost=" + host(url) + " headerNames=" + headers.keySet()
-                + " body=" + (bodyTemplate == null || bodyTemplate.isEmpty() ? "raw" : bodyTemplate)
-                + " responseSpec=" + (responseSpec == null || responseSpec.isEmpty() ? "raw" : responseSpec));
+        // The body template can carry the provider's token: log only whether there is one.
+        Log.i(TAG, "widevine setup licenseHost=" + host(url) + " headers=" + headers.size()
+                + " body=" + (bodyTemplate.isEmpty() ? "raw" : "template")
+                + " response=" + (responseSpec.isEmpty() ? "raw" : responseSpec.startsWith("JB") ? "JB"
+                : responseSpec.substring(0, 1)));
         MediaDrmCallback callback = new WidevineCallback(url, headers, bodyTemplate, responseSpec);
         return new DrmSetup(buildManager(WIDEVINE, callback));
     }
@@ -877,8 +944,9 @@ final class ExoEngine implements Engine, Player.Listener {
             byte[] data = request.getData();
             body.write(data, 0, data.length);
             write(body, "\"}");
-            Map<String, String> provisionHeaders = new LinkedHashMap<>(headers);
-            addHeader(provisionHeaders, "Content-Type", "application/json");
+            // Google's provisioning server, not the provider's: none of the licence headers go there.
+            Map<String, String> provisionHeaders = new LinkedHashMap<>();
+            provisionHeaders.put("Content-Type", "application/json");
             DataSpec spec = new DataSpec.Builder()
                     .setUri(target)
                     .setHttpMethod(DataSpec.HTTP_METHOD_POST)

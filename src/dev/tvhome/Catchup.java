@@ -126,6 +126,8 @@ final class Catchup {
     static String xcUrl(String base, String user, String pass, String streamId, long start, long end) {
         long duration = Math.max(0, end - start);
         long minutes = Math.max(1, duration / 60000);
+        // shortcut: the panel reads this time in its own zone (player_api server_info.timezone), not the
+        // TV's; upgrade once XtreamClient keeps that field and IptvStore passes it in.
         String date = LocalDateTime.ofInstant(Instant.ofEpochMilli(start), ZoneId.systemDefault())
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd:HH-mm", Locale.US));
         return base + "/timeshift/" + XtreamClient.segment(user) + "/" + XtreamClient.segment(pass) + "/"
