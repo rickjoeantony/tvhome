@@ -490,17 +490,11 @@ final class ChannelBrowser {
         labels.add(signedOut.isEmpty() ? "TV providers" : "Add a TV provider");
         details.add(signedOut.isEmpty() ? "Sign in, sign out and pick languages in Settings"
                 : "Sign in to " + joinOr(signedOut));
-        actions.add(() -> {
-            dialog.dismiss();
-            SettingsDialog.openTvProviders(activity, onChanged);
-        });
+        actions.add(() -> SettingsDialog.openTvProviders(activity, this::settingsChanged));
         sections.add(null);
         labels.add("IPTV sources");
         details.add("Add or edit playlists, Xtream Codes and Stalker portals");
-        actions.add(() -> {
-            dialog.dismiss();
-            SettingsDialog.openIptvSources(activity, onChanged);
-        });
+        actions.add(() -> SettingsDialog.openIptvSources(activity, this::settingsChanged));
         menu(activity, "Channel source", null, sections, labels, details, null, checked,
                 i -> actions.get(i).run());
     }
@@ -817,11 +811,26 @@ final class ChannelBrowser {
         return -1;
     }
 
+    /**
+     * Shows the list, or why it is empty. Focus in the body moves across before what held it
+     * goes, so it never falls to the source chip on the way (a list that loads, or empties).
+     */
     private void showChannels(List<Channel> channels, int focus) {
-        grid.setChannels(channels, focus);
-        emptyBox.setVisibility(channels.isEmpty() ? View.VISIBLE : View.GONE);
         if (channels.isEmpty()) {
+            boolean gridHadFocus = grid.hasFocus();
             describeEmpty(strip.get(genre));
+            emptyBox.setVisibility(View.VISIBLE);
+            if (gridHadFocus) {
+                focusEmptyAction();
+            }
+            grid.setChannels(channels, focus);
+        } else {
+            boolean emptyHadFocus = emptyBox.hasFocus();
+            grid.setChannels(channels, focus);
+            if (emptyHadFocus) {
+                grid.focusCurrent();
+            }
+            emptyBox.setVisibility(View.GONE);
         }
         updateShelf();
     }
@@ -908,12 +917,30 @@ final class ChannelBrowser {
     }
 
     private void openSourceSettings() {
-        IptvSource shown = source;
-        dialog.dismiss();
-        if (shown != null && shown.isProvider()) {
-            SettingsDialog.openTvProvider(activity, onChanged, shown.type);
+        if (source != null && source.isProvider()) {
+            SettingsDialog.openTvProvider(activity, this::settingsChanged, source.type);
         } else {
-            SettingsDialog.openIptvSources(activity, onChanged);
+            SettingsDialog.openIptvSources(activity, this::settingsChanged);
+        }
+    }
+
+    /**
+     * Settings opened from here sit above the browser, so BACK returns to it. When they close
+     * having changed something: Home rebuilds once the browser closes, sources show again, and a
+     * new theme or accent reopens the browser on the same tab, since its colours are set once.
+     */
+    private void settingsChanged() {
+        changed = true;
+        if (!dialog.isShowing()) {
+            return;
+        }
+        Theme now = Theme.current(activity);
+        if (!now.id.equals(theme.id) || now.accent != theme.accent) {
+            String tab = strip.get(genre).name;
+            dialog.dismiss();
+            show(activity, tab, onChanged);
+        } else {
+            iptvChanged();
         }
     }
 
@@ -1191,7 +1218,7 @@ final class ChannelBrowser {
         final long loadedAt = System.currentTimeMillis();
 
         Guide(List<Programme> programmes, String airtel, boolean airtelChannel, long dayStart) {
-            this.programmes = programmes;
+            this.programmes = programmes != null ? programmes : Collections.emptyList();
             this.airtel = airtel;
             this.airtelChannel = airtelChannel;
             this.dayStart = dayStart;

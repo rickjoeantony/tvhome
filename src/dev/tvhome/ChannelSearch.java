@@ -255,6 +255,10 @@ final class ChannelSearch {
                 results.addAll(airtel);
             }
         }
+        boolean hasResults = !results.isEmpty();
+        if (!hasResults && gridHadFocus) {
+            focusEdit(); // before the cards go, so focus doesn't fall to the top of the screen
+        }
         grid.setShowSources(spansSources());
         grid.setChannels(results, Math.max(0, ChannelBrowser.indexOfChannel(results, focused)));
         boolean widen = false;
@@ -276,14 +280,10 @@ final class ChannelSearch {
                             : "Try a shorter name or a channel number."));
         }
         edit.setHint("Search " + where + " by name or number");
-        boolean hasResults = !results.isEmpty();
         emptyBox.setVisibility(hasResults ? View.GONE : View.VISIBLE);
         widenButton.setVisibility(widen ? View.VISIBLE : View.GONE);
         grid.setVisibility(hasResults ? View.VISIBLE : View.GONE);
         styleScopes();
-        if (!hasResults && gridHadFocus) {
-            focusEdit();
-        }
         onChanged.run();
     }
 
