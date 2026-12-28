@@ -288,7 +288,10 @@ final class ChannelBrowser {
     private List<IptvSource> enabledSources() {
         List<IptvSource> enabled = new ArrayList<>();
         for (IptvSource candidate : IptvStore.sources(activity)) {
-            if (candidate.enabled) {
+            if (!candidate.enabled) {
+                continue;
+            }
+            if (!candidate.isProvider() || IptvStore.providerUsable(activity, candidate)) {
                 enabled.add(candidate);
             }
         }
@@ -300,48 +303,100 @@ final class ChannelBrowser {
     }
 
     private String sourceName() {
-        return source == null ? "Airtel TV" : source.label();
+        if (source == null) {
+            return "Airtel TV";
+        }
+        OttProvider provider = OttProviders.get(source.type);
+        return provider != null ? provider.brand() : source.label();
     }
 
-    /** "Channels" without IPTV sources; with them the source shown and a ▾ to pick another. */
+    /** "Channels" without sources; with them the source shown and a ▾ to pick another. */
     private void showTitle() {
-        boolean pickable = !sources.isEmpty();
+        boolean pickable = !sources.isEmpty() || !OttProviders.ALL.isEmpty();
         title.setText(pickable ? sourceName() + "  ▾" : "Channels");
         title.setFocusable(pickable);
         title.setContentDescription(pickable ? "Source " + sourceName() + ", press OK to change" : null);
         showEntry();
     }
 
-    /** Airtel TV and each enabled source, then refreshing the one shown and managing them in Settings. */
+    /** Airtel TV, TV providers, IPTV sources, then refreshing the one shown and managing sources. */
     private void showSourcePicker() {
+        List<String> sections = new ArrayList<>();
         List<String> labels = new ArrayList<>();
         List<String> details = new ArrayList<>();
+        List<Boolean> dims = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
         int checked = 0;
+        sections.add(null);
         labels.add("Airtel TV");
         int airtel = ChannelStore.all(activity).size();
         details.add(airtel + (airtel == 1 ? " channel" : " channels"));
+        dims.add(false);
         actions.add(() -> setSource(null));
+        boolean firstProvider = true;
+        for (OttProvider p : OttProviders.ALL) {
+            sections.add(firstProvider ? "TV providers" : null);
+            firstProvider = false;
+            IptvSource ps = IptvStore.providerSource(activity, p);
+            boolean signedIn = p.ready() && IptvStore.providerUsable(activity, ps);
+            if (!p.ready()) {
+                labels.add(p.brand());
+                details.add("Coming soon");
+                dims.add(true);
+                actions.add(() -> {
+                    dialog.dismiss();
+                    SettingsDialog.openTvProvider(activity, onChanged, p.type());
+                });
+            } else if (signedIn) {
+                if (source != null && source.id.equals(p.type())) {
+                    checked = labels.size();
+                }
+                labels.add(p.brand());
+                details.add(IptvStore.status(activity, ps.id));
+                dims.add(false);
+                actions.add(() -> setSource(ps));
+            } else {
+                labels.add(p.brand() + ": sign in");
+                details.add("Open " + p.brand() + " settings to sign in");
+                dims.add(false);
+                actions.add(() -> {
+                    dialog.dismiss();
+                    SettingsDialog.openTvProvider(activity, onChanged, p.type());
+                });
+            }
+        }
+        boolean firstIptv = true;
         for (IptvSource candidate : sources) {
+            if (candidate.isProvider()) {
+                continue;
+            }
             if (source != null && candidate.id.equals(source.id)) {
                 checked = labels.size();
             }
+            sections.add(firstIptv ? "IPTV" : null);
+            firstIptv = false;
             labels.add(candidate.label());
             details.add(IptvStore.status(activity, candidate.id));
+            dims.add(false);
             actions.add(() -> setSource(candidate));
         }
         if (source != null) {
-            labels.add("Refresh " + source.label());
+            sections.add(null);
+            labels.add("Refresh " + sourceName());
             details.add("Load the channel list again");
+            dims.add(false);
             actions.add(this::refreshSource);
         }
-        labels.add("Manage IPTV sources");
-        details.add("Add an M3U playlist, Xtream Codes account or Stalker portal");
+        sections.add(null);
+        labels.add("Manage sources");
+        details.add("TV providers and IPTV sources in Settings");
+        dims.add(false);
         actions.add(() -> {
             dialog.dismiss();
-            SettingsDialog.openIptvSources(activity, onChanged);
+            SettingsDialog.show(activity, onChanged);
         });
-        menu(activity, "Channel source", null, labels, details, checked, i -> actions.get(i).run());
+        menu(activity, "Channel source", null, sections, labels, details, dims, checked,
+                i -> actions.get(i).run());
     }
 
     private void setSource(IptvSource next) {
@@ -918,7 +973,7 @@ final class ChannelBrowser {
     /** "CH 75_" as on Home: small accent "CH", the digits, a faint slot while more may follow. */
     private void showEntry() {
         boolean searching = !strip.isEmpty() && isSearch();
-        boolean pickable = !sources.isEmpty();
+        boolean pickable = !sources.isEmpty() || !OttProviders.ALL.isEmpty();
         hints.setVisibility(searching || filter == null ? View.VISIBLE : View.GONE);
         entry.setVisibility(!searching && filter != null ? View.VISIBLE : View.GONE);
         if (searching) {
@@ -1108,6 +1163,15 @@ final class ChannelBrowser {
      */
     static void menu(Activity activity, String title, String note, List<String> labels, List<String> details,
             int checked, IntConsumer pick) {
+        menu(activity, title, note, null, labels, details, null, checked, pick);
+    }
+
+    /**
+     * The same card with optional section headings before rows (a null entry has none) and dimmed
+     * rows that still open, for TV providers that are coming soon.
+     */
+    static void menu(Activity activity, String title, String note, List<String> sections, List<String> labels,
+            List<String> details, List<Boolean> dims, int checked, IntConsumer pick) {
         if (activity.isFinishing() || activity.isDestroyed() || labels.isEmpty()) {
             return;
         }
@@ -1146,7 +1210,14 @@ final class ChannelBrowser {
         rows.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(rows, new FrameLayout.LayoutParams(MATCH, WRAP));
         int rowHeight = px(dp, details != null ? MENU_TALL_ROW_DP : MENU_ROW_DP);
-        int listHeight = Math.min(Math.min(labels.size(), MENU_VISIBLE_ROWS) * (rowHeight + px(dp, 4)),
+        int headings = 0;
+        for (int i = 0; sections != null && i < sections.size(); i++) {
+            if (sections.get(i) != null) {
+                headings++;
+            }
+        }
+        int units = labels.size() + headings;
+        int listHeight = Math.min(Math.min(units, MENU_VISIBLE_ROWS + 2) * (rowHeight + px(dp, 4)),
                 screenHeight - px(dp, 180));
         card.addView(scroll, new LinearLayout.LayoutParams(MATCH, Math.max(rowHeight, listHeight)));
 
@@ -1161,7 +1232,15 @@ final class ChannelBrowser {
 
         View first = null;
         for (int i = 0; i < labels.size(); i++) {
+            if (sections != null && i < sections.size() && sections.get(i) != null) {
+                TextView section = menuText(activity, sections.get(i), 12, theme.textSecondary, MEDIUM);
+                section.setAllCaps(true);
+                section.setLetterSpacing(0.08f);
+                section.setPadding(px(dp, 16), px(dp, 10), px(dp, 16), px(dp, 2));
+                rows.addView(section, new LinearLayout.LayoutParams(MATCH, WRAP));
+            }
             int index = i;
+            boolean dim = dims != null && i < dims.size() && Boolean.TRUE.equals(dims.get(i));
             LinearLayout row = new LinearLayout(activity);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(px(dp, 16), 0, px(dp, 16), 0);
@@ -1175,7 +1254,7 @@ final class ChannelBrowser {
             row.setBackground(states(focused, new ColorDrawable(Color.TRANSPARENT)));
             LinearLayout texts = new LinearLayout(activity);
             texts.setOrientation(LinearLayout.VERTICAL);
-            texts.addView(menuText(activity, labels.get(i), 17, theme.text, MEDIUM));
+            texts.addView(menuText(activity, labels.get(i), 17, dim ? theme.textSecondary : theme.text, MEDIUM));
             String detail = details != null ? details.get(i) : null;
             if (detail != null && !detail.isEmpty()) {
                 texts.addView(menuText(activity, detail, 14, theme.textSecondary, Typeface.DEFAULT));

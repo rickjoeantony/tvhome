@@ -221,6 +221,13 @@ final class SettingsDialog {
     private String iptvLoading;
     /** Extra headers page: the header being edited, null when adding one. */
     private String iptvHeader;
+    /** TV provider page: the last error or busy note, and the type they belong to. */
+    private String providerError;
+    private String providerNotice;
+    private String providerBusy;
+    private String providerErrorType;
+    /** TV provider page: secret typed on this screen, kept in memory until sign-in succeeds. */
+    private String providerSecret = "";
 
     private static volatile SettingsDialog openSettings;
     /** Draws pattern and picture wallpapers off the main thread, one at a time. */
@@ -250,6 +257,31 @@ final class SettingsDialog {
         SettingsDialog settings = new SettingsDialog(activity, onChanged);
         settings.open();
         settings.showIptvSources();
+    }
+
+    /** Opens settings at the TV providers page. */
+    static void openTvProviders(Activity activity, Runnable onChanged) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        SettingsDialog settings = new SettingsDialog(activity, onChanged);
+        settings.open();
+        settings.showTvProviders();
+    }
+
+    /** Opens one TV provider's page, or the TV providers list when the type is unknown. */
+    static void openTvProvider(Activity activity, Runnable onChanged, String type) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        OttProvider provider = OttProviders.get(type);
+        if (provider == null) {
+            openTvProviders(activity, onChanged);
+            return;
+        }
+        SettingsDialog settings = new SettingsDialog(activity, onChanged);
+        settings.open();
+        settings.openProviderPage(provider);
     }
 
     /** Closes settings if they are showing (the Home key calls this). */
@@ -340,6 +372,8 @@ final class SettingsDialog {
         link(rows, "Home layout", "Rows, tiles and clock", "", this::showLayout);
         link(rows, "Motion", "Focus zoom, glow and animation", "", this::showMotion);
         groupLabel(rows, "TV channels");
+        link(rows, "Airtel TV", "Channels from the TV box, built into TV Home", "Info", this::showAirtelTvInfo);
+        link(rows, "TV providers", tvProvidersSummary(), "", this::showTvProviders);
         link(rows, "IPTV sources", iptvSummary(), "", this::showIptvSources);
         groupLabel(rows, "Assistant");
         link(rows, "Assistant", assistantSummary(), "", this::showAssistant);
@@ -1986,27 +2020,479 @@ final class SettingsDialog {
         });
     }
 
+    // --- TV providers ----------------------------------------------------------------------------
+    // Sign-in state and passwords live in IptvStore's own preferences, never in the settings backup.
+    // These pages are driven by OttProvider metadata, so a new provider needs no page of its own.
+
+    private String tvProvidersSummary() {
+        List<String> signed = new ArrayList<>();
+        for (OttProvider p : OttProviders.ALL) {
+            if (p.ready() && IptvStore.providerUsable(activity, IptvStore.providerSource(activity, p))) {
+                signed.add(p.brand());
+            }
+        }
+        return signed.isEmpty() ? "SunNXT and more: sign in with your own subscriptions"
+                : String.join(", ", signed) + " signed in";
+    }
+
+    private void showAirtelTvInfo() {
+        LinearLayout rows = page("Airtel TV", this::showAirtelTvInfo, this::showMain);
+        rows.addView(line("Airtel TV's channels come from the TV box and its Airtel subscription, and play"
+                + " through the box just as they always have. Nothing needs signing in here.", 16, theme.text));
+        rows.addView(line("In the channel browser, Airtel TV is the first source in the Channel source list.",
+                14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void showTvProviders() {
+        providerError = null;
+        providerNotice = null;
+        providerBusy = null;
+        providerErrorType = null;
+        providerSecret = "";
+        LinearLayout rows = page("TV providers", this::showTvProviders, this::showMain);
+        link(rows, "Airtel TV", "Channels from the TV box, built into TV Home", "Info", this::showAirtelTvInfo);
+        for (OttProvider p : OttProviders.ALL) {
+            IptvSource source = IptvStore.providerSource(activity, p);
+            String status = IptvStore.providerStatus(activity, p);
+            String value = !p.ready() ? "Coming soon"
+                    : IptvStore.providerUsable(activity, source) ? "Signed in" : "Sign in";
+            link(rows, p.brand(), status, value, () -> openProviderPage(p));
+        }
+        rows.addView(line("SunNXT plays your own subscription's channels through the TV's own DRM. Other"
+                + " providers are coming soon.", 14, theme.textSecondary));
+        rows.addView(line(IPTV_EASIER + " providers lists them, provider-login NAME ACCOUNT PASSWORD signs in,"
+                + " provider-otp and provider-verify handle OTP codes, and provider-logout signs out.", 14,
+                theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void openProviderPage(OttProvider p) {
+        providerError = null;
+        providerNotice = null;
+        providerBusy = null;
+        providerErrorType = null;
+        providerSecret = "";
+        showTvProvider(p);
+    }
+
+    private void showTvProvider(OttProvider p) {
+        if (!p.type().equals(providerErrorType)) {
+            providerError = null;
+            providerNotice = null;
+            providerBusy = null;
+            providerSecret = "";
+            providerErrorType = p.type();
+        }
+        IptvSource source = IptvStore.providerSource(activity, p);
+        LinearLayout rows = page(p.brand(), () -> showTvProvider(p), this::showTvProviders);
+        rows.addView(line(p.about(), 16, theme.text));
+        boolean signed = IptvStore.providerUsable(activity, source);
+        String status = p.type().equals(iptvLoading) ? "Loading…" : IptvStore.providerStatus(activity, p);
+        row(rows, dot(signed ? theme.accent : theme.mutedFill, 12), "Status", status, null, () -> {
+            redraw.run();
+        });
+        if (providerBusy != null) {
+            rows.addView(line(providerBusy, 14, theme.accentText));
+        }
+        if (providerError != null) {
+            rows.addView(line(providerError, 14, theme.accentText));
+        }
+        if (providerNotice != null) {
+            rows.addView(line(providerNotice, 14, theme.textSecondary));
+        }
+        String help = IptvStore.providerHelpUrl(activity, p);
+        if (!help.isEmpty()) {
+            rows.addView(line("Manage devices: " + help, 14, theme.textSecondary));
+        }
+        if (!p.ready()) {
+            rows.addView(line("Coming soon", 14, theme.textSecondary));
+            focus(rows, null);
+            return;
+        }
+        boolean busy = providerBusy != null;
+        OttProvider.SignIn method = p.signInMethod();
+        if (p.accountLabel() != null) {
+            link(rows, p.accountLabel(), source.username.isEmpty() ? "Not set" : source.username, "", () -> {
+                if (!busy) {
+                    showProviderAccount(p);
+                }
+            });
+        }
+        if (method == OttProvider.SignIn.MOBILE_OTP) {
+            row(rows, null, "Send OTP", source.username.isEmpty() ? "Enter the mobile number first"
+                    : "Text a code to the saved number", null, () -> sendOtpProvider(p));
+            link(rows, "OTP code", providerSecret.isEmpty() ? "Not entered" : masked(providerSecret), "", () -> {
+                if (!busy) {
+                    showProviderSecret(p);
+                }
+            });
+            row(rows, null, "Verify", "Sign in with the OTP", null, () -> verifyOtpProvider(p));
+        } else if (method == OttProvider.SignIn.TOKEN_PASTE) {
+            link(rows, p.secretLabel(), providerSecret.isEmpty() ? "Not entered" : masked(providerSecret), "", () -> {
+                if (!busy) {
+                    showProviderSecret(p);
+                }
+            });
+            row(rows, null, "Sign in", "Use this token on this TV", null, () -> signInProvider(p));
+        } else {
+            String passwordDetail;
+            if (!providerSecret.isEmpty()) {
+                passwordDetail = "Set, not saved yet";
+            } else if (!source.password.isEmpty()) {
+                passwordDetail = "Saved (" + masked(source.password) + ")";
+            } else {
+                passwordDetail = "Not set";
+            }
+            link(rows, p.secretLabel(), passwordDetail, "", () -> {
+                if (!busy) {
+                    showProviderSecret(p);
+                }
+            });
+            row(rows, null, "Sign in", "Load your subscription's channels", null, () -> signInProvider(p));
+        }
+        if (!p.languages().isEmpty()) {
+            link(rows, "Languages", languagesSummary(p, source), "", () -> {
+                if (!busy) {
+                    showProviderLanguages(p);
+                }
+            });
+        }
+        if (signed) {
+            row(rows, null, "Refresh channels", "Load the channel list again", null, () -> refreshProvider(p));
+            row(rows, null, "Sign out", "Forget this TV's sign-in on TV Home", null, () -> signOutProvider(p));
+        }
+        rows.addView(line(IPTV_EASIER + " providers lists every provider; provider-login " + p.type()
+                + " ACCOUNT " + p.secretLabel().toUpperCase(Locale.ROOT) + " signs in, provider-logout "
+                + p.type() + " signs out.", 14, theme.textSecondary));
+        if (method == OttProvider.SignIn.MOBILE_OTP) {
+            rows.addView(line("Easier from a computer: tools/iptv-config.sh provider-otp " + p.type()
+                    + " ACCOUNT sends the code, then provider-verify " + p.type() + " CODE checks it.", 14,
+                    theme.textSecondary));
+        }
+        focus(rows, null);
+    }
+
+    private void showProviderAccount(OttProvider p) {
+        IptvSource source = IptvStore.providerSource(activity, p);
+        OttProvider.SignIn method = p.signInMethod();
+        int type = method == OttProvider.SignIn.MOBILE_OTP || method == OttProvider.SignIn.MOBILE_PASSWORD
+                ? InputType.TYPE_CLASS_PHONE
+                : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        String label = p.accountLabel() == null ? "Account" : p.accountLabel();
+        LinearLayout rows = textEntry(label, label, source.username, type, value -> {
+            IptvStore.providerSetAccount(activity, p, value);
+            providerError = null;
+            providerErrorType = p.type();
+            changed = true;
+        }, () -> showProviderAccount(p), () -> showTvProvider(p));
+        rows.addView(line("Your own account with " + p.brand() + ". Kept on this TV only.", 14,
+                theme.textSecondary));
+    }
+
+    private void showProviderSecret(OttProvider p) {
+        boolean otp = p.signInMethod() == OttProvider.SignIn.MOBILE_OTP;
+        String title = otp ? "OTP code" : p.secretLabel();
+        String placeholder = otp ? "Code from the SMS" : "Type the " + p.secretLabel().toLowerCase(Locale.ROOT);
+        int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        LinearLayout rows = textEntry(title, placeholder, "", type, value -> {
+            providerSecret = value;
+            providerError = null;
+            providerErrorType = p.type();
+        }, () -> showProviderSecret(p), () -> showTvProvider(p));
+        rows.addView(line(otp ? "The code stays on this screen until Verify checks it. Nothing is shown again."
+                : "Kept in memory until Sign in succeeds, then saved on this TV only. Never shown on screen.",
+                14, theme.textSecondary));
+    }
+
+    private List<String> selectedLanguages(OttProvider p, IptvSource source) {
+        List<String> all = p.languages();
+        List<String> selected = new ArrayList<>();
+        String raw = source.languages.trim();
+        if (raw.isEmpty()) {
+            selected.addAll(all);
+            return selected;
+        }
+        for (String part : raw.split(",")) {
+            String lang = part.trim().toLowerCase(Locale.ROOT);
+            if (all.contains(lang) && !selected.contains(lang)) {
+                selected.add(lang);
+            }
+        }
+        if (selected.isEmpty()) {
+            selected.addAll(all);
+        }
+        return selected;
+    }
+
+    private String languagesSummary(OttProvider p, IptvSource source) {
+        if (source.languages.trim().isEmpty()) {
+            return "All languages";
+        }
+        List<String> selected = selectedLanguages(p, source);
+        List<String> names = new ArrayList<>();
+        for (String lang : selected) {
+            names.add(lang.substring(0, 1).toUpperCase(Locale.ROOT) + lang.substring(1));
+        }
+        return String.join(", ", names);
+    }
+
+    private void showProviderLanguages(OttProvider p) {
+        IptvSource source = IptvStore.providerSource(activity, p);
+        List<String> all = p.languages();
+        List<String> selected = selectedLanguages(p, source);
+        boolean allSelected = source.languages.trim().isEmpty();
+        LinearLayout rows = page("Languages", () -> showProviderLanguages(p), () -> showTvProvider(p));
+        rows.addView(line("Pick the languages to list in the channel browser. Every language is shown until"
+                + " you pick a few.", 14, theme.textSecondary));
+        row(rows, null, "All languages", "List every language the provider has", toggle(allSelected), () -> {
+            if (!allSelected) {
+                IptvStore.providerSetLanguages(activity, p, "");
+                changed = true;
+                redraw.run();
+            }
+        });
+        for (String lang : all) {
+            String name = lang.substring(0, 1).toUpperCase(Locale.ROOT) + lang.substring(1);
+            boolean on = selected.contains(lang);
+            row(rows, null, name, null, toggle(on), () -> {
+                List<String> next = new ArrayList<>();
+                for (String option : all) {
+                    boolean keep = selected.contains(option);
+                    if (option.equals(lang)) {
+                        keep = !on;
+                    }
+                    if (keep) {
+                        next.add(option);
+                    }
+                }
+                if (next.isEmpty()) {
+                    Toast.makeText(activity, "Pick at least one language, or All languages", Toast.LENGTH_SHORT)
+                            .show();
+                    return;
+                }
+                String value = next.size() == all.size() ? "" : String.join(",", next);
+                IptvStore.providerSetLanguages(activity, p, value);
+                changed = true;
+                redraw.run();
+            });
+        }
+        rows.addView(line(IPTV_EASIER + " set " + p.type() + " languages tamil,telugu (or leave empty for all).",
+                14, theme.textSecondary));
+        focus(rows, null);
+    }
+
+    private void signInProvider(OttProvider p) {
+        if (providerBusy != null) {
+            return;
+        }
+        IptvSource source = IptvStore.providerSource(activity, p);
+        String account = p.accountLabel() == null ? "" : source.username.trim();
+        String secret = !providerSecret.isEmpty() ? providerSecret : source.password;
+        if (p.accountLabel() != null && account.isEmpty()) {
+            providerError = "Enter the " + p.accountLabel().toLowerCase(Locale.ROOT);
+            providerErrorType = p.type();
+            redraw.run();
+            return;
+        }
+        if (secret == null || secret.isEmpty()) {
+            providerError = "Enter the " + p.secretLabel().toLowerCase(Locale.ROOT);
+            providerErrorType = p.type();
+            redraw.run();
+            return;
+        }
+        providerBusy = "Signing in…";
+        providerError = null;
+        providerNotice = null;
+        providerErrorType = p.type();
+        redraw.run();
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            String error = null;
+            try {
+                IptvStore.providerLogin(app, p, account, secret);
+            } catch (IOException | RuntimeException e) {
+                error = providerProblem(e, secret);
+            }
+            String result = error;
+            activity.runOnUiThread(() -> {
+                providerBusy = null;
+                if (result == null) {
+                    providerSecret = "";
+                } else {
+                    providerError = result;
+                    providerErrorType = p.type();
+                }
+                changed = true;
+                redrawIf(p.brand());
+            });
+        });
+    }
+
+    private void sendOtpProvider(OttProvider p) {
+        if (providerBusy != null) {
+            return;
+        }
+        IptvSource source = IptvStore.providerSource(activity, p);
+        String account = source.username.trim();
+        if (account.isEmpty()) {
+            providerError = "Enter the " + (p.accountLabel() == null ? "mobile number"
+                    : p.accountLabel().toLowerCase(Locale.ROOT));
+            providerErrorType = p.type();
+            redraw.run();
+            return;
+        }
+        providerBusy = "Sending OTP…";
+        providerError = null;
+        providerNotice = null;
+        providerErrorType = p.type();
+        redraw.run();
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            String error = null;
+            try {
+                IptvStore.providerSendOtp(app, p, account);
+            } catch (IOException | RuntimeException e) {
+                error = providerProblem(e, null);
+            }
+            String result = error;
+            activity.runOnUiThread(() -> {
+                providerBusy = null;
+                if (result == null) {
+                    providerNotice = "OTP sent. Enter the code, then Verify.";
+                } else {
+                    providerError = result;
+                    providerErrorType = p.type();
+                }
+                changed = true;
+                redrawIf(p.brand());
+            });
+        });
+    }
+
+    private void verifyOtpProvider(OttProvider p) {
+        if (providerBusy != null) {
+            return;
+        }
+        String code = providerSecret.trim();
+        if (code.isEmpty()) {
+            providerError = "Enter the " + p.secretLabel().toLowerCase(Locale.ROOT);
+            providerErrorType = p.type();
+            redraw.run();
+            return;
+        }
+        providerBusy = "Verifying…";
+        providerError = null;
+        providerNotice = null;
+        providerErrorType = p.type();
+        redraw.run();
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            String error = null;
+            try {
+                IptvStore.providerVerifyOtp(app, p, code);
+            } catch (IOException | RuntimeException e) {
+                error = providerProblem(e, code);
+            }
+            String result = error;
+            activity.runOnUiThread(() -> {
+                providerBusy = null;
+                if (result == null) {
+                    providerSecret = "";
+                } else {
+                    providerError = result;
+                    providerErrorType = p.type();
+                }
+                changed = true;
+                redrawIf(p.brand());
+            });
+        });
+    }
+
+    private void refreshProvider(OttProvider p) {
+        if (providerBusy != null || p.type().equals(iptvLoading)) {
+            return;
+        }
+        iptvLoading = p.type();
+        providerError = null;
+        providerErrorType = p.type();
+        changed = true;
+        redraw.run();
+        IptvStore.refresh(activity, p.type(), error -> {
+            if (p.type().equals(iptvLoading)) {
+                iptvLoading = null;
+            }
+            if (error != null) {
+                providerError = error;
+                providerErrorType = p.type();
+            }
+            changed = true;
+            redrawIf(p.brand());
+        });
+    }
+
+    private void signOutProvider(OttProvider p) {
+        if (providerBusy != null) {
+            return;
+        }
+        providerBusy = "Signing out…";
+        providerError = null;
+        providerNotice = null;
+        providerErrorType = p.type();
+        redraw.run();
+        Context app = activity.getApplicationContext();
+        background(() -> {
+            IptvStore.providerLogout(app, p);
+            activity.runOnUiThread(() -> {
+                providerBusy = null;
+                providerSecret = "";
+                changed = true;
+                redrawIf(p.brand());
+            });
+        });
+    }
+
+    /** A provider error with no URL or secret in it. */
+    private static String providerProblem(Throwable e, String secret) {
+        String message = e.getMessage();
+        if (message == null || message.trim().isEmpty() || message.contains("://")
+                || secret != null && !secret.isEmpty() && message.contains(secret)) {
+            return e instanceof IOException ? "Sign-in failed" : "Sign-in failed ("
+                    + e.getClass().getSimpleName() + ")";
+        }
+        return message;
+    }
+
     // --- IPTV sources ----------------------------------------------------------------------------
     // Saved by IptvStore in its own preferences, never in the settings backup: URLs, passwords and
     // MACs are credentials. Field names are IptvConfigReceiver's, which also parses the text.
 
     private String iptvSummary() {
         List<IptvSource> sources = IptvStore.sources(activity);
-        if (sources.isEmpty()) {
-            return "Add M3U playlists, Xtream Codes accounts or Stalker portals";
-        }
+        int total = 0;
         int on = 0;
         for (IptvSource source : sources) {
+            if (source.isProvider()) {
+                continue;
+            }
+            total++;
             on += source.enabled ? 1 : 0;
         }
-        return sources.size() + (sources.size() == 1 ? " source" : " sources")
-                + (on < sources.size() ? ", " + on + " on" : "");
+        if (total == 0) {
+            return "Add M3U playlists, Xtream Codes accounts or Stalker portals";
+        }
+        return total + (total == 1 ? " source" : " sources")
+                + (on < total ? ", " + on + " on" : "");
     }
 
     private void showIptvSources() {
         LinearLayout rows = page("IPTV sources", this::showIptvSources, this::showMain);
         iptvDraft = null;
         for (IptvSource source : IptvStore.sources(activity)) {
+            if (source.isProvider()) {
+                continue;
+            }
             String status = source.id.equals(iptvLoading) ? "Loading…" : IptvStore.status(activity, source.id);
             link(rows, source.label(), status.isEmpty() ? null : status,
                     source.enabled ? IPTV_TYPE_TITLES[indexOf(IPTV_TYPES, source.type)].split(" ")[0] : "Off", () -> {
@@ -2717,6 +3203,20 @@ final class SettingsDialog {
             case "Test voice": return "Check the microphone, the recognizer and the reply voice";
             case "Delete skill": return "Remove a skill you added or the assistant learned";
             case "IPTV sources": return "Playlists, Xtream Codes accounts and Stalker portals";
+            case "TV providers": return "Sign in to your own TV subscriptions";
+            case "Airtel TV": return "Channels from the TV box, built in";
+            case "SunNXT": return "Live TV from your SunNXT subscription";
+            case "JioTV": return "Live TV from your JioTV subscription";
+            case "Tata Play": return "Live TV from your Tata Play subscription";
+            case "ZEE5": return "Live TV from your ZEE5 subscription";
+            case "JioHotstar": return "Live TV from your JioHotstar subscription";
+            case "Languages": return "Languages shown in the channel browser";
+            case "Mobile number": return "The mobile number on your account";
+            case "Mobile number or email": return "The mobile number or email you sign in with";
+            case "Email": return "The email on your account";
+            case "OTP": return "The one-time code the provider sent";
+            case "OTP code": return "The one-time code the provider sent";
+            case "Token": return "A token copied from the provider's app or website";
             case "Add source": return "Pick the kind of IPTV service";
             case "M3U playlist": return "A playlist link and how to fetch it";
             case "Xtream Codes account": return "A server login and how to fetch its channels";
