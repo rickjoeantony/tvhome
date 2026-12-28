@@ -8,6 +8,7 @@ import java.util.List;
  */
 interface Engine {
     int AUDIO = 1, TEXT = 2;
+    int QUALITY_AUTO = 0, QUALITY_1080P = 1, QUALITY_720P = 2, QUALITY_480P = 3;
 
     interface Listener {
         void onEnginePrepared(Engine engine);
@@ -94,4 +95,13 @@ interface Engine {
     List<Track> tracks(int type);
 
     void selectTrack(int type, Track track);
+
+    /** True when the engine can cap video quality (the ExoPlayer engine, not the MediaPlayer fallback). */
+    default boolean supportsQuality() {
+        return false;
+    }
+
+    /** Caps the video track height; QUALITY_AUTO lets the engine pick. */
+    default void setQuality(int quality) {
+    }
 }

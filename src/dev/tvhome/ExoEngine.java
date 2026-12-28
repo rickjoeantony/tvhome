@@ -2,6 +2,7 @@ package dev.tvhome;
 
 import android.content.Context;
 import android.net.Uri;
+import android.util.Log;
 import android.view.SurfaceView;
 
 import androidx.media3.common.AudioAttributes;
@@ -41,6 +42,9 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
+import java.net.CookieHandler;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -64,6 +68,15 @@ import java.util.UUID;
  */
 final class ExoEngine implements Engine, Player.Listener {
 
+    private static final String TAG = "TVHome.Exo";
+
+    static {
+        // CDNs such as Tata Play's set a short-lived token cookie on the manifest that the
+        // segment and init requests must send back.
+        if (!(CookieHandler.getDefault() instanceof CookieManager)) {
+            CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
+        }
+    }
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 15_000;
     private static final int MAX_BEHIND_LIVE_RETRIES = 5;
@@ -77,12 +90,14 @@ final class ExoEngine implements Engine, Player.Listener {
     private final boolean catchup;
     private final ExoPlayer player;
     private final Engine.Failure setupFailure;
+    private final String streamHost;
 
     // Player.Listener calls
     private boolean prepared;
     private boolean released;
     private int behindLiveRetries;
     private float volume = 1f;
+    private int quality = Engine.QUALITY_AUTO;
 
     ExoEngine(Context context, SurfaceView surface, IptvStream stream, boolean catchup,
             String mimeHint, Listener listener) {
@@ -90,6 +105,11 @@ final class ExoEngine implements Engine, Player.Listener {
         this.surface = surface;
         this.catchup = catchup;
         this.listener = listener;
+        this.streamHost = host(stream.url);
+        String mime = mimeHint != null ? mimeHint : mimeType(stream);
+        Log.i(TAG, "init host=" + streamHost + " mime=" + mime + " catchup=" + catchup
+                + " dash=" + IptvPlayer.isDash(stream) + " hls=" + IptvPlayer.isHls(stream)
+                + " drm=" + IptvPlayer.drmKind(stream));
         Map<String, String> headers = headers(stream);
         DataSource.Factory http = httpFactory(headers);
         DefaultMediaSourceFactory factory = null;
@@ -114,7 +134,6 @@ final class ExoEngine implements Engine, Player.Listener {
             return;
         }
         this.setupFailure = null;
-        String mime = mimeHint != null ? mimeHint : mimeType(stream);
         MediaItem item = new MediaItem.Builder()
                 .setUri(stream.url)
                 .setMimeType(mime)
@@ -242,42 +261,60 @@ final class ExoEngine implements Engine, Player.Listener {
     }
 
     @Override
+    public boolean supportsQuality() {
+        return player != null;
+    }
+
+    @Override
+    public void setQuality(int quality) {
+        this.quality = quality;
+        if (player == null) {
+            return;
+        }
+        TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon();
+        if (quality == Engine.QUALITY_1080P) {
+            builder.setMaxVideoSize(1920, 1080);
+        } else if (quality == Engine.QUALITY_720P) {
+            builder.setMaxVideoSize(1280, 720);
+        } else if (quality == Engine.QUALITY_480P) {
+            builder.setMaxVideoSize(854, 480);
+        } else {
+            builder.clearVideoSizeConstraints();
+        }
+        player.setTrackSelectionParameters(builder.build());
+    }
+
+    @Override
     public List<Engine.Track> tracks(int type) {
         List<Engine.Track> out = new ArrayList<>();
         if (player == null) {
             return out;
         }
         int wanted = type == AUDIO ? C.TRACK_TYPE_AUDIO : C.TRACK_TYPE_TEXT;
+        Map<String, TrackCandidate> unique = new LinkedHashMap<>();
         for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
             if (group.getType() != wanted) {
                 continue;
             }
-            int selectedIndex = -1;
-            if (group.isSelected()) {
-                for (int i = 0; i < group.length; i++) {
-                    if (group.isTrackSelected(i)) {
-                        selectedIndex = i;
-                        break;
-                    }
-                }
-            }
-            String selectedKey = selectedIndex >= 0 ? trackKey(group.getTrackFormat(selectedIndex)) : null;
-            Set<String> seen = new HashSet<>();
             for (int i = 0; i < group.length; i++) {
                 if (!group.isTrackSupported(i)) {
                     continue;
                 }
                 Format format = group.getTrackFormat(i);
+                boolean selected = group.isSelected() && group.isTrackSelected(i);
                 String key = trackKey(format);
-                if (!seen.add(key)) {
-                    continue;
+                TrackCandidate candidate = unique.get(key);
+                if (candidate == null) {
+                    unique.put(key, new TrackCandidate(format, group.getMediaTrackGroup(), i, selected));
+                } else {
+                    candidate.consider(format, group.getMediaTrackGroup(), i, selected);
                 }
-                boolean selected = group.isSelected() && (selectedKey == null || selectedKey.equals(key));
-                int index = selected && selectedIndex >= 0 ? selectedIndex : i;
-                out.add(new Engine.Track(type, text(format.language),
-                        text(format.label), selected,
-                        new TrackRef(group.getMediaTrackGroup(), index)));
             }
+        }
+        for (TrackCandidate candidate : unique.values()) {
+            Format format = candidate.format;
+            out.add(new Engine.Track(type, text(format.language), trackLabel(format),
+                    candidate.selected, new TrackRef(candidate.group, candidate.index)));
         }
         return out;
     }
@@ -339,6 +376,33 @@ final class ExoEngine implements Engine, Player.Listener {
 
     @Override
     public void onTracksChanged(Tracks tracks) {
+        int video = 0, audio = 0, text = 0;
+        StringBuilder selectedVideo = new StringBuilder();
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_VIDEO) {
+                video++;
+                if (group.isSelected()) {
+                    for (int i = 0; i < group.length; i++) {
+                        if (!group.isTrackSelected(i)) {
+                            continue;
+                        }
+                        Format format = group.getTrackFormat(i);
+                        if (selectedVideo.length() > 0) {
+                            selectedVideo.append(',');
+                        }
+                        selectedVideo.append(format.width).append('x').append(format.height)
+                                .append(' ').append(text(format.codecs));
+                    }
+                }
+            } else if (group.getType() == C.TRACK_TYPE_AUDIO) {
+                audio++;
+            } else if (group.getType() == C.TRACK_TYPE_TEXT) {
+                text++;
+            }
+        }
+        Log.i(TAG, "tracks host=" + streamHost + " videoGroups=" + video + " audioGroups=" + audio
+                + " textGroups=" + text + " selectedVideo="
+                + (selectedVideo.length() == 0 ? "none" : selectedVideo));
         listener.onEngineTracks(this);
     }
 
@@ -358,6 +422,9 @@ final class ExoEngine implements Engine, Player.Listener {
 
     @Override
     public void onPlayerError(PlaybackException error) {
+        Log.w(TAG, "playback error host=" + streamHost + " code=" + error.getErrorCodeName()
+                + " (" + error.errorCode + ") status=" + httpStatus(error)
+                + " causes=" + causeClasses(error));
         boolean behindLive = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                 || hasCause(error, BehindLiveWindowException.class);
         if (behindLive && player != null && behindLiveRetries < MAX_BEHIND_LIVE_RETRIES) {
@@ -577,6 +644,9 @@ final class ExoEngine implements Engine, Player.Listener {
             throw new DrmSetupException("This TV doesn't have Widevine",
                     "Widevine is needed for this channel. Kodi may play it.");
         }
+        Log.i(TAG, "widevine setup licenseHost=" + host(url) + " headerNames=" + headers.keySet()
+                + " body=" + (bodyTemplate == null || bodyTemplate.isEmpty() ? "raw" : bodyTemplate)
+                + " responseSpec=" + (responseSpec == null || responseSpec.isEmpty() ? "raw" : responseSpec));
         MediaDrmCallback callback = new WidevineCallback(url, headers, bodyTemplate, responseSpec);
         return new DrmSetup(buildManager(WIDEVINE, callback));
     }
@@ -774,6 +844,7 @@ final class ExoEngine implements Engine, Player.Listener {
                 target = url;
             }
             byte[] body = buildBody(request.getData());
+            Log.i(TAG, "license request host=" + host(target) + " bytes=" + body.length);
             DataSpec spec = new DataSpec.Builder()
                     .setUri(target)
                     .setHttpMethod(DataSpec.HTTP_METHOD_POST)
@@ -782,8 +853,12 @@ final class ExoEngine implements Engine, Player.Listener {
                     .build();
             try {
                 byte[] response = post(spec, headers);
+                Log.i(TAG, "license response host=" + host(target) + " bytes=" + response.length);
                 return new MediaDrmCallback.Response(decodeResponse(response, responseSpec));
             } catch (IOException e) {
+                Log.w(TAG, "license failed host=" + host(target)
+                        + " status=" + (e instanceof LicenseHttpException ? ((LicenseHttpException) e).status : 0)
+                        + " causes=" + causeClasses(e));
                 throw new MediaDrmCallbackException(spec, Uri.parse(target),
                         Collections.emptyMap(), 0, e);
             }
@@ -811,8 +886,13 @@ final class ExoEngine implements Engine, Player.Listener {
                     .setFlags(DataSpec.FLAG_ALLOW_GZIP)
                     .build();
             try {
-                return new MediaDrmCallback.Response(post(spec, provisionHeaders));
+                byte[] response = post(spec, provisionHeaders);
+                Log.i(TAG, "provision response host=" + host(target) + " bytes=" + response.length);
+                return new MediaDrmCallback.Response(response);
             } catch (IOException e) {
+                Log.w(TAG, "provision failed host=" + host(target)
+                        + " status=" + (e instanceof LicenseHttpException ? ((LicenseHttpException) e).status : 0)
+                        + " causes=" + causeClasses(e));
                 throw new MediaDrmCallbackException(spec, Uri.parse(target),
                         Collections.emptyMap(), 0, e);
             }
@@ -875,6 +955,7 @@ final class ExoEngine implements Engine, Player.Listener {
             }
             return out.toByteArray();
         } catch (HttpDataSource.InvalidResponseCodeException e) {
+            Log.w(TAG, "license HTTP " + e.responseCode + " host=" + host(spec.uri.toString()));
             throw new LicenseHttpException(e.responseCode);
         } finally {
             try {
@@ -1059,11 +1140,79 @@ final class ExoEngine implements Engine, Player.Listener {
     }
 
     private static String trackKey(Format format) {
-        return text(format.language) + "|" + text(format.label);
+        return text(format.language).toLowerCase(Locale.ROOT) + "|"
+                + text(format.label).toLowerCase(Locale.ROOT) + "|"
+                + format.roleFlags + "|" + format.channelCount;
+    }
+
+    private static String trackLabel(Format format) {
+        String label = text(format.label);
+        if (!label.isEmpty()) {
+            return label;
+        }
+        if (format.channelCount == 6) {
+            return "5.1";
+        }
+        if (format.channelCount == 8) {
+            return "7.1";
+        }
+        return "";
+    }
+
+    private static String host(String url) {
+        try {
+            String host = Uri.parse(url).getHost();
+            return host == null || host.isEmpty() ? "unknown" : host;
+        } catch (RuntimeException e) {
+            return "unknown";
+        }
+    }
+
+    private static String causeClasses(Throwable error) {
+        StringBuilder out = new StringBuilder();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int depth = 0; error != null && depth < 8 && seen.add(error); depth++, error = error.getCause()) {
+            if (out.length() > 0) {
+                out.append('<');
+            }
+            out.append(error.getClass().getSimpleName());
+        }
+        return out.length() == 0 ? "none" : out.toString();
     }
 
     private static String text(String value) {
         return value == null ? "" : value;
+    }
+
+    private static final class TrackCandidate {
+        Format format;
+        TrackGroup group;
+        int index;
+        int bitrate;
+        boolean selected;
+
+        TrackCandidate(Format format, TrackGroup group, int index, boolean selected) {
+            this.format = format;
+            this.group = group;
+            this.index = index;
+            this.bitrate = bitrate(format);
+            this.selected = selected;
+        }
+
+        void consider(Format other, TrackGroup otherGroup, int otherIndex, boolean otherSelected) {
+            selected |= otherSelected;
+            int otherBitrate = bitrate(other);
+            if (otherBitrate > bitrate) {
+                format = other;
+                group = otherGroup;
+                index = otherIndex;
+                bitrate = otherBitrate;
+            }
+        }
+
+        private static int bitrate(Format format) {
+            return Math.max(format.bitrate, Math.max(format.averageBitrate, format.peakBitrate));
+        }
     }
 
     private static final class TrackRef {

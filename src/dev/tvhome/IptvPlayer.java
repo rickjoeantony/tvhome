@@ -98,6 +98,7 @@ final class IptvPlayer {
      * built-in player can take the stream at all.
      */
     static List<String> chain(Context c, IptvStream stream, IptvSource source) {
+        resetPlayerHintsOnce(c);
         List<String> auto = autoChain(stream);
         String forced = source == null ? IptvSource.PLAYER_AUTO : source.player;
         if (KODI.equals(forced)) {
@@ -149,6 +150,23 @@ final class IptvPlayer {
         }
         String scheme = scheme(stream.url);
         return EXTERNAL_SCHEMES.contains(scheme) ? scheme.toUpperCase(Locale.ROOT) : null;
+    }
+
+    /** One-time cleanup after the Widevine cookie fix: earlier failures left Kodi/MediaPlayer hints. */
+    private static void resetPlayerHintsOnce(Context c) {
+        SharedPreferences p = prefs(c);
+        if (p.getBoolean("playerHintsReset", false)) {
+            return;
+        }
+        SharedPreferences.Editor editor = p.edit();
+        for (String key : new ArrayList<>(p.getAll().keySet())) {
+            Object value = p.getAll().get(key);
+            if (key.startsWith("engine:") || KODI.equals(value) || VLC.equals(value)
+                    || BUILTIN.equals(value)) {
+                editor.remove(key);
+            }
+        }
+        editor.putBoolean("playerHintsReset", true).apply();
     }
 
     /** The player that worked for this channel after the built-in one could not, or null. */

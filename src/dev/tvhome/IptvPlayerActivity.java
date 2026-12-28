@@ -21,6 +21,7 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.SurfaceHolder;
@@ -95,7 +96,10 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private static final int MAX_DIGITS = 4;
     private static final int FIT = 0, FILL = 1, ZOOM = 2;
     private static final String[] ASPECTS = {"Fit", "Fill", "Zoom"};
+    private static final String[] QUALITIES = {"Auto", "1080p", "720p", "480p"};
     private static final String KEY_ASPECT = "aspect";
+    private static final String KEY_QUALITY = "quality";
+    private static final String TAG = "TVHome";
     private static final int NONE = 0, CHANNELS = 1, GROUPS = 2, OPTIONS = 3, GUIDE = 4;
     /** MediaPlayer error extras: status_t values from frameworks/av MediaErrors.h. */
     private static final int ERROR_IO = -1004, ERROR_MALFORMED = -1007, ERROR_UNSUPPORTED = -1010,
@@ -252,6 +256,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private int videoWidth;
     private int videoHeight;
     private int aspect;
+    private int quality;
     /** What OK does while the card shows: try again, open in VLC... */
     private Runnable pendingAction;
     /** An external player took the channel; coming back shows its card instead of tuning again. */
@@ -266,6 +271,10 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         motion = !Prefs.reducedMotion(this);
         audio = getSystemService(AudioManager.class);
         aspect = prefs().getInt(KEY_ASPECT, FIT);
+        quality = prefs().getInt(KEY_QUALITY, Engine.QUALITY_AUTO);
+        if (quality < 0 || quality >= QUALITIES.length) {
+            quality = Engine.QUALITY_AUTO;
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildViews();
         setContentView(root);
@@ -463,6 +472,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 resolved = programme == null ? IptvStore.resolve(app, channel)
                         : IptvStore.resolve(app, channel, programme.start, programme.end);
             } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "resolve failed: " + e.getClass().getSimpleName());
                 error = e.getMessage();
             }
             IptvStream result = resolved;
@@ -561,6 +571,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 resolved = programme == null ? IptvStore.resolve(app, channel)
                         : IptvStore.resolve(app, channel, programme.start, programme.end);
             } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "resolve failed: " + e.getClass().getSimpleName());
                 error = e.getMessage();
             }
             IptvStream result = resolved;
@@ -645,6 +656,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         engine = exo;
         exo.setVolume(volume);
+        exo.setQuality(quality);
         exo.start();
         if (engine != exo) {
             return; // setup failed synchronously and was handled
@@ -2351,28 +2363,40 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         Engine e = prepared ? engine : null;
         List<Engine.Track> audioTracks = e == null ? Collections.emptyList() : e.tracks(Engine.AUDIO);
+        final int selectedAudio = selectedTrackIndex(audioTracks);
+        final int shownAudio = selectedAudio < 0 ? 0 : selectedAudio;
         if (audioTracks.size() > 1) {
-            int selected = selectedTrackIndex(audioTracks);
-            int shown = Math.max(0, selected);
-            list.add(new Option("Audio", trackLabel(audioTracks.get(shown), shown) + "  ("
-                    + (shown + 1) + " of " + audioTracks.size() + ")", () -> {
+            list.add(new Option("Audio", trackLabel(audioTracks.get(shownAudio), shownAudio) + "  ("
+                    + (shownAudio + 1) + " of " + audioTracks.size() + ")", () -> {
                         if (engine != null) {
-                            engine.selectTrack(Engine.AUDIO, audioTracks.get((shown + 1) % audioTracks.size()));
+                            int next = selectedAudio < 0 ? 0 : (shownAudio + 1) % audioTracks.size();
+                            engine.selectTrack(Engine.AUDIO, audioTracks.get(next));
                         }
                         refreshOptions();
                     }));
         }
         List<Engine.Track> textTracks = e == null ? Collections.emptyList() : e.tracks(Engine.TEXT);
+        final int selectedText = selectedTrackIndex(textTracks);
         if (!textTracks.isEmpty()) {
-            int selected = selectedTrackIndex(textTracks);
-            list.add(new Option("Subtitles", selected < 0 ? "Off" : trackLabel(textTracks.get(selected), selected),
-                    () -> {
+            list.add(new Option("Subtitles", selectedText < 0 ? "Off"
+                    : trackLabel(textTracks.get(selectedText), selectedText), () -> {
                         if (engine != null) {
-                            int next = selected < 0 ? 0 : selected + 1 < textTracks.size() ? selected + 1 : -1;
+                            int next = selectedText < 0 ? 0
+                                    : selectedText + 1 < textTracks.size() ? selectedText + 1 : -1;
                             engine.selectTrack(Engine.TEXT, next < 0 ? null : textTracks.get(next));
                         }
                         refreshOptions();
                     }));
+        }
+        if (engine != null && engine.supportsQuality()) {
+            list.add(new Option("Video quality", QUALITIES[quality], () -> {
+                quality = (quality + 1) % QUALITIES.length;
+                prefs().edit().putInt(KEY_QUALITY, quality).apply();
+                if (engine != null) {
+                    engine.setQuality(quality);
+                }
+                refreshOptions();
+            }));
         }
         list.add(new Option("Picture", ASPECTS[aspect], () -> {
             aspect = (aspect + 1) % ASPECTS.length;
