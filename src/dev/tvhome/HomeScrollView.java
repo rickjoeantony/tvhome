@@ -32,6 +32,10 @@ final class HomeScrollView extends ScrollView {
         if (rect.top < target + topRoom) {
             target = rect.top - topRoom;
         }
+        // The first row goes all the way up: left a few pixels down, the next Up only scrolled them.
+        if (target < topRoom) {
+            target = 0;
+        }
         int maxScroll = Math.max(0, getChildAt(0).getHeight() - getHeight());
         return Math.max(0, Math.min(target, maxScroll)) - scrollY;
     }
