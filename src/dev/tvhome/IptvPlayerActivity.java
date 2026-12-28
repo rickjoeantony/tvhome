@@ -3233,15 +3233,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     /**
      * message when it is short plain text, else fallback: an exception or server message can carry a
-     * URL, a JSON or HTML body, an email, a MAC or a long id. Same rule as OttProviders.showable.
+     * URL, a JSON or HTML body, an email, a MAC or a long id.
      */
     static String shown(String message, String fallback) {
         String m = message == null ? "" : message.trim();
-        boolean plain = !m.isEmpty() && m.length() <= 160 && !m.contains("://") && m.indexOf('{') < 0
-                && m.indexOf('<') < 0 && !m.matches("(?s).*[\\w.+-]+@[\\w-]+\\.[\\w.-]+.*")
-                && !m.matches("(?s).*[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}.*")
-                && !m.matches("(?s).*\\d{8,}.*");
-        return plain ? m : fallback;
+        return OttProviders.showable(m) ? m : fallback;
     }
 
     private static String title(IptvChannel channel) {
