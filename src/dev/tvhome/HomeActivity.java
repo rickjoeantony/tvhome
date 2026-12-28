@@ -97,7 +97,6 @@ public class HomeActivity extends Activity {
     private static String focusAfterRecreate;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable sleepRunnable = this::onSleepDeadline;
     private final StringBuilder channelDigits = new StringBuilder();
     private final Runnable entryTimeout = this::clearChannelEntry;
     private final Runnable cacheRows = this::cacheRows;
@@ -176,11 +175,6 @@ public class HomeActivity extends Activity {
     private ImageView channelLogo;
     private TextView channelName;
     private View tips;
-    private View sleepOverlay;
-    /** Set once this instance has scheduled the sleep timer; a stale deadline doesn't blank Home. */
-    private boolean sleepArmed;
-    /** The key that woke Home from the sleep overlay, swallowed with its repeats and up. */
-    private int sleepSwallowKey;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver packageReceiver;
     /** Counts loadHome() calls, so only the latest one's result is shown. */
@@ -363,7 +357,6 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
-        handler.removeCallbacks(sleepRunnable);
         handler.removeCallbacks(idleClock);
         hideIdleClock();
         super.onPause();
@@ -397,7 +390,6 @@ public class HomeActivity extends Activity {
         if (getCurrentFocus() == null) { // first resume: the window isn't attached, so no focus callback
             placeFocus();
         }
-        scheduleSleep();
         idleLater();
         settleLater();
     }
@@ -427,11 +419,6 @@ public class HomeActivity extends Activity {
         if (isFinishing() || isDestroyed()) {
             return;
         }
-        if (sleepOverlay != null && sleepOverlay.getVisibility() == View.VISIBLE) {
-            hideSleepOverlay();
-            Prefs.setSleepDeadline(this, 0);
-            sleepArmed = false;
-        }
         hideIdleClock();
         clearChannelEntry();
         if (leftHome) {
@@ -453,28 +440,8 @@ public class HomeActivity extends Activity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
         boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0;
-        // The sleep overlay treats the next key press as a wake-up and swallows it (with its repeats
+        // The idle clock treats the next key press as a wake-up and swallows it (with its repeats
         // and up) so it doesn't also act on Home behind.
-        if (sleepOverlay != null && sleepOverlay.getVisibility() == View.VISIBLE) {
-            if (pressed) {
-                hideSleepOverlay();
-                Prefs.setSleepDeadline(this, 0);
-                sleepArmed = false;
-                sleepSwallowKey = keyCode;
-            }
-            return true;
-        }
-        if (sleepSwallowKey != 0) {
-            if (keyCode == sleepSwallowKey) {
-                if (event.getAction() == KeyEvent.ACTION_UP) {
-                    sleepSwallowKey = 0;
-                }
-                return true;
-            }
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                sleepSwallowKey = 0;
-            }
-        }
         if (idleOverlay != null && idleOverlay.getVisibility() == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
                     || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
@@ -604,74 +571,6 @@ public class HomeActivity extends Activity {
                 focused.requestRectangleOnScreen(new Rect(0, 0, focused.getWidth(), focused.getHeight()), !motion);
             }
         });
-    }
-
-    // --- Sleep timer ------------------------------------------------------------------------------
-
-    /** Arms the sleep overlay for Prefs.sleepDeadline; a deadline from before this instance is cleared. */
-    private void scheduleSleep() {
-        handler.removeCallbacks(sleepRunnable);
-        long deadline = Prefs.sleepDeadline(this);
-        if (deadline <= 0) {
-            sleepArmed = false;
-            hideSleepOverlay();
-            return;
-        }
-        long left = deadline - System.currentTimeMillis();
-        if (left <= 0) {
-            if (sleepArmed && resumed) {
-                showSleepOverlay();
-            } else {
-                // Stale from a reboot or an old instance: don't blank the screen unexpectedly.
-                Prefs.setSleepDeadline(this, 0);
-                hideSleepOverlay();
-            }
-            return;
-        }
-        sleepArmed = true;
-        hideSleepOverlay();
-        handler.postDelayed(sleepRunnable, Math.min(left, Integer.MAX_VALUE));
-    }
-
-    private void onSleepDeadline() {
-        if (!resumed || isFinishing()) {
-            Prefs.setSleepDeadline(this, 0);
-            sleepArmed = false;
-            return;
-        }
-        showSleepOverlay();
-    }
-
-    /** An opaque black screen over everything on Home until the next key press. */
-    private void showSleepOverlay() {
-        if (sleepOverlay == null) {
-            FrameLayout overlay = new FrameLayout(this);
-            overlay.setBackgroundColor(0xFF000000);
-            overlay.setClickable(true);
-            overlay.setFocusable(true);
-            overlay.setDefaultFocusHighlightEnabled(false);
-            TextView caption = new TextView(this);
-            caption.setText("Sleep timer  ·  Press any key to wake");
-            caption.setTextSize(usp(18));
-            // The overlay is black on every theme: light themes' dark grey would barely show on it.
-            caption.setTextColor(theme.light ? Theme.blend(theme.textSecondary, 0xFFFFFFFF, 0.5f)
-                    : theme.textSecondary);
-            caption.setTypeface(MEDIUM);
-            caption.setGravity(Gravity.CENTER);
-            overlay.addView(caption, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
-            sleepOverlay = overlay;
-        }
-        if (sleepOverlay.getParent() == null) {
-            root.addView(sleepOverlay, new FrameLayout.LayoutParams(MATCH, MATCH));
-        }
-        sleepOverlay.setVisibility(View.VISIBLE);
-        sleepOverlay.bringToFront();
-    }
-
-    private void hideSleepOverlay() {
-        if (sleepOverlay != null) {
-            sleepOverlay.setVisibility(View.GONE);
-        }
     }
 
     // --- First-run tips ---------------------------------------------------------------------------
@@ -1675,7 +1574,7 @@ public class HomeActivity extends Activity {
 
     /** Dims Home under a large clock until the next key press, which only wakes it. */
     private void showIdleClock() {
-        if (!resumed || (sleepOverlay != null && sleepOverlay.getVisibility() == View.VISIBLE)) {
+        if (!resumed) {
             return;
         }
         if (!hasWindowFocus()) {
@@ -1695,13 +1594,14 @@ public class HomeActivity extends Activity {
             TextClock time = clock(Prefs.clock24h(this) ? "HH:mm" : "h:mm", 96, theme.light ? 0xFFF2F2F2 : theme.text,
                     LIGHT);
             time.setFontFeatureSettings("tnum");
-            face.addView(time);
-            face.addView(clock("EEEE, d MMMM", 20, secondary, MEDIUM));
+            // Wrapped, so the face's gravity centres each line under the time (the default fills the width).
+            face.addView(time, new LinearLayout.LayoutParams(WRAP, WRAP));
+            face.addView(clock("EEEE, d MMMM", 20, secondary, MEDIUM), new LinearLayout.LayoutParams(WRAP, WRAP));
             TextView hint = text("Press any key", 14, secondary, Typeface.DEFAULT);
             hint.setPadding(0, px(24), 0, 0);
-            face.addView(hint);
+            face.addView(hint, new LinearLayout.LayoutParams(WRAP, WRAP));
             overlay.addView(face, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
-            // Added once, last but for the sleep overlay, so it covers everything else on Home.
+            // Added once, last, so it covers everything else on Home.
             root.addView(overlay, new FrameLayout.LayoutParams(MATCH, MATCH));
             idleOverlay = overlay;
         }
