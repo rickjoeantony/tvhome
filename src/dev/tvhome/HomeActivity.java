@@ -532,6 +532,21 @@ public class HomeActivity extends Activity {
         SettingsDialog.show(this, this::recreateKeepingFocus);
     }
 
+    /**
+     * The channel browser closed having changed something. Settings opened from it may have
+     * changed the look, which needs a rebuild like Settings opened from Home; otherwise only the
+     * Live TV row (favourites, the default source) can have changed.
+     */
+    private void channelsChanged() {
+        Theme now = Theme.current(this);
+        if (!now.id.equals(theme.id) || now.accent != theme.accent || now.surface != theme.surface
+                || now.cornerRadiusDp != theme.cornerRadiusDp) {
+            recreateKeepingFocus();
+        } else {
+            reloadLive();
+        }
+    }
+
     /** Rebuilds Home in new settings, coming back on the tile (or gear) that had focus. */
     private void recreateKeepingFocus() {
         View focused = getCurrentFocus();
@@ -887,7 +902,7 @@ public class HomeActivity extends Activity {
         } else {
             watch = () -> {
                 dismissTips();
-                ChannelBrowser.show(this, this::reloadLive);
+                ChannelBrowser.show(this, this::channelsChanged);
             };
         }
         tiles.add(liveTile(liveKind, liveDetail, watch));
@@ -928,7 +943,7 @@ public class HomeActivity extends Activity {
                 : count + (count == 1 ? " saved channel" : " saved channels") + "  ·  Hold OK on one to remove it";
         TileView tile = tile("favourites", favColors, "Channels", "Favourites", detail, () -> {
             dismissTips();
-            ChannelBrowser.show(this, ChannelBrowser.FAVOURITES, this::reloadLive);
+            ChannelBrowser.show(this, ChannelBrowser.FAVOURITES, this::channelsChanged);
         });
         tile.setGlow(theme.accent);
         iconAndTitle(tile, R.drawable.ic_star, "Favourites");
@@ -950,7 +965,7 @@ public class HomeActivity extends Activity {
         TileView tile = tile("channels", surfaceColors, "Channels", "All channels",
                 "Every channel by genre  ·  Hold OK on one to favourite it", () -> {
                     dismissTips();
-                    ChannelBrowser.show(this, this::reloadLive);
+                    ChannelBrowser.show(this, this::channelsChanged);
                 });
         iconAndTitle(tile, R.drawable.ic_channels, "All channels");
         return tile;
