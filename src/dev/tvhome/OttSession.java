@@ -22,6 +22,8 @@ final class OttSession {
      * in Settings only, never saved: these links usually carry a token.
      */
     volatile String helpUrl;
+    /** After close() every change is dropped, so a request still running can't sign back in. */
+    private boolean closed;
 
     OttSession(Map<String, String> initial, Consumer<Map<String, String>> persist) {
         this.values = initial == null ? Collections.emptyMap()
@@ -43,6 +45,9 @@ final class OttSession {
     }
 
     synchronized void putAll(Map<String, String> changes) {
+        if (closed) {
+            return;
+        }
         Map<String, String> next = new LinkedHashMap<>(values);
         boolean changed = false;
         for (Map.Entry<String, String> e : changes.entrySet()) {
@@ -66,6 +71,27 @@ final class OttSession {
             }
         }
         helpUrl = null;
+    }
+
+    /** Replaces every value at once (an imported session); saved when it changed. */
+    synchronized void replace(Map<String, String> next) {
+        if (closed || values.equals(next)) {
+            return;
+        }
+        values = Collections.unmodifiableMap(new LinkedHashMap<>(next));
+        if (persist != null) {
+            persist.accept(new LinkedHashMap<>(next));
+        }
+    }
+
+    /** Signing out: clears the values, then drops every later change. */
+    synchronized void close() {
+        clear();
+        closed = true;
+    }
+
+    synchronized boolean closed() {
+        return closed;
     }
 
     Map<String, String> snapshot() {

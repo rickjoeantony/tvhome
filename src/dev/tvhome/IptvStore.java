@@ -30,6 +30,7 @@ import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -232,8 +233,9 @@ final class IptvStore {
             id = saved.id;
             int at = indexOf(list, id);
             IptvSource old = at >= 0 ? list.get(at) : null;
-            if (old != null && saved.isProvider() && saved.session.isEmpty() && !old.session.isEmpty()) {
-                saved.session = new LinkedHashMap<>(old.session);
+            if (saved.isProvider()) {
+                // The session is IptvStore's: a copy read before a renewal or a sign-out never writes its tokens back.
+                saved.session = sessionFor(app, id).snapshot();
             }
             if (old != null) {
                 oldKey = fetchKey(old);
@@ -553,12 +555,20 @@ final class IptvStore {
             if (!p.signedIn(s, session)) {
                 throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
             }
-            return p.programmes(s, session, channel, dayStart);
+            try {
+                return p.programmes(s, session, channel, dayStart);
+            } catch (IOException | RuntimeException e) {
+                throw shown(e, s);
+            }
         }
         if (IptvSource.XTREAM.equals(s.type)) {
-            XtreamClient x = XtreamClient.forSource(s);
-            x.login();
-            return x.programmes(channel.id, dayStart, Catchup.days(channel));
+            try {
+                XtreamClient x = XtreamClient.forSource(s);
+                x.login();
+                return x.programmes(channel.id, dayStart, Catchup.days(channel));
+            } catch (IOException | RuntimeException e) {
+                throw shown(e, s);
+            }
         }
         if (IptvSource.STALKER.equals(s.type)) {
             StalkerClient st = stalker(app, s);
@@ -588,7 +598,11 @@ final class IptvStore {
             if (!p.signedIn(s, session)) {
                 throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
             }
-            return p.resolve(s, session, channel, start, end);
+            try {
+                return p.resolve(s, session, channel, start, end);
+            } catch (IOException | RuntimeException e) {
+                throw shown(e, s);
+            }
         }
         Map<String, String> headers = new LinkedHashMap<>();
         IptvHttp.putHeader(headers, "User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
@@ -596,7 +610,11 @@ final class IptvStore {
         String url;
         if (IptvSource.XTREAM.equals(s.type)) {
             XtreamClient x = XtreamClient.forSource(s);
-            x.login();
+            try {
+                x.login();
+            } catch (IOException e) {
+                throw shown(e, s);
+            }
             url = Catchup.xcUrl(x.streamBase, x.user, x.pass, channel.id, start, end);
             IptvHttp.putHeaders(headers, UserAgents.sourceHeaders(s, true));
         } else if (IptvSource.STALKER.equals(s.type)) {
@@ -635,7 +653,11 @@ final class IptvStore {
             if (!p.signedIn(s, session)) {
                 throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
             }
-            return p.resolve(s, session, channel);
+            try {
+                return p.resolve(s, session, channel);
+            } catch (IOException | RuntimeException e) {
+                throw shown(e, s);
+            }
         }
         Map<String, String> headers = new LinkedHashMap<>();
         IptvHttp.putHeader(headers, "User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
@@ -721,7 +743,11 @@ final class IptvStore {
         attempt.type = p.type();
         attempt.username = acc;
         OttSession session = sessionFor(app, p.type());
-        p.signIn(attempt, session, password);
+        try {
+            p.signIn(attempt, session, password);
+        } catch (IOException e) {
+            throw new IOException(message(e, attempt));
+        }
         attempt.username = acc;
         attempt.password = storesPassword(p.signInMethod()) ? password : "";
         attempt.session = session.snapshot();
@@ -746,7 +772,11 @@ final class IptvStore {
         attempt.type = p.type();
         attempt.username = acc;
         OttSession session = sessionFor(app, p.type());
-        p.sendOtp(attempt, session);
+        try {
+            p.sendOtp(attempt, session);
+        } catch (IOException e) {
+            throw new IOException(message(e, attempt));
+        }
         attempt.password = "";
         attempt.session = session.snapshot();
         save(c, attempt);
@@ -780,8 +810,9 @@ final class IptvStore {
         if (!p.signedIn(attempt, new OttSession(values, null))) {
             throw new IOException("The session is missing " + p.brand() + " sign-in values");
         }
+        // The session every thread already holds takes the new values, so none writes the old ones back.
+        sessionFor(app, p.type()).replace(values);
         save(c, attempt);
-        SESSIONS.remove(p.type());
         refresh(app, p.type(), null);
         changed();
     }
@@ -809,7 +840,11 @@ final class IptvStore {
         attempt.type = p.type();
         attempt.username = acc;
         OttSession session = sessionFor(app, p.type());
-        p.signIn(attempt, session, otp);
+        try {
+            p.signIn(attempt, session, otp);
+        } catch (IOException e) {
+            throw new IOException(message(e, attempt));
+        }
         attempt.username = acc;
         attempt.password = "";
         attempt.session = session.snapshot();
@@ -818,7 +853,10 @@ final class IptvStore {
         changed();
     }
 
-    /** Signs out and forgets the provider's session; keeps its saved account and languages. */
+    /**
+     * Signs out and forgets the provider's session; keeps its saved account and languages. May wait
+     * for a token renewal under way, so not on the main thread.
+     */
     static void providerLogout(Context c, OttProvider p) {
         Context app = c.getApplicationContext();
         IptvSource s = stored(app, p.type());
@@ -830,8 +868,9 @@ final class IptvStore {
                 // Forget the session locally even when the provider can't be told.
             }
         }
-        session.clear();
-        SESSIONS.remove(p.type());
+        // Closed rather than cleared: a refresh still running can't save tokens or sign back in.
+        session.close();
+        SESSIONS.remove(p.type(), session);
         changed();
     }
 
@@ -904,8 +943,14 @@ final class IptvStore {
 
     // --- Favourites and recent -------------------------------------------------------------------
 
-    static synchronized List<String> favourites(Context c) {
-        return new ArrayList<>(favs(c.getApplicationContext()));
+    /** Favourite channel keys; a signed-out TV provider's stay saved but are left out until it signs in. */
+    static List<String> favourites(Context c) {
+        Context app = c.getApplicationContext();
+        List<String> keys;
+        synchronized (IptvStore.class) {
+            keys = new ArrayList<>(favs(app));
+        }
+        return playable(app, keys);
     }
 
     static synchronized boolean isFavourite(Context c, String key) {
@@ -943,9 +988,28 @@ final class IptvStore {
         changed();
     }
 
-    /** Recently watched channel keys, newest first. */
-    static synchronized List<String> recent(Context c) {
-        return new ArrayList<>(readRecent(c.getApplicationContext()).keySet());
+    /** Recently watched channel keys, newest first; like favourites(), none of a signed-out provider. */
+    static List<String> recent(Context c) {
+        Context app = c.getApplicationContext();
+        List<String> keys;
+        synchronized (IptvStore.class) {
+            keys = new ArrayList<>(readRecent(app).keySet());
+        }
+        return playable(app, keys);
+    }
+
+    /** keys without those of TV providers that aren't signed in, whose channels can't play. */
+    private static List<String> playable(Context app, List<String> keys) {
+        Set<String> signedOut = new HashSet<>();
+        for (IptvSource s : loadSources(app)) {
+            if (s.isProvider() && !providerUsable(app, s)) {
+                signedOut.add(s.id + "/");
+            }
+        }
+        if (!signedOut.isEmpty()) {
+            keys.removeIf(k -> signedOut.contains(k.substring(0, k.indexOf('/') + 1)));
+        }
+        return keys;
     }
 
     /** When the channel last started playing (System.currentTimeMillis()), or 0 if never. */
@@ -1145,7 +1209,7 @@ final class IptvStore {
         }
     }
 
-    /** A short reason without URLs or passwords, which exception messages can carry. */
+    /** A short reason without URLs, passwords, phone numbers or markup, which exception messages can carry. */
     private static String message(Throwable e, IptvSource s) {
         if (e instanceof UnknownHostException) {
             return "Can't find the server (no internet, or a wrong address)";
@@ -1170,10 +1234,17 @@ final class IptvStore {
             // nginx's 444, which Xtream panels use to drop clients they refuse.
             return "The server closed the connection";
         }
-        if (m == null || m.isEmpty() || m.contains("://") || !s.password.isEmpty() && m.contains(s.password)) {
+        if (m == null || m.isEmpty() || m.length() > 240 || OttProviders.personal(m)
+                || !s.password.isEmpty() && m.contains(s.password)) {
             return "Network error (" + e.getClass().getSimpleName() + ")";
         }
         return m;
+    }
+
+    /** For the player and guide, which show the message as it is: message()'s short form. */
+    private static IOException shown(Throwable e, IptvSource s) {
+        return new IOException(e instanceof IOException ? message(e, s)
+                : "Could not read this source (" + e.getClass().getSimpleName() + ")");
     }
 
     // --- Disk ------------------------------------------------------------------------------------
