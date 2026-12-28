@@ -991,6 +991,10 @@ final class AgentTools {
         }
         if (!key.isEmpty()) {
             IptvChannel iptv = IptvStore.find(context, key);
+            IptvSource from = iptv == null ? null : IptvStore.source(context, iptv.sourceId);
+            if (from != null && from.isProvider() && !IptvStore.providerUsable(context, from)) {
+                return sourceName(from) + " isn't signed in; the user signs in in TV Home Settings > TV providers.";
+            }
             return iptv == null ? "Error: no IPTV channel has key " + key + ". Find it with list_channels and source."
                     : playIptv(iptv, "", Collections.emptyList());
         }
@@ -1231,7 +1235,8 @@ final class AgentTools {
         if (total == 0) {
             return NO_IPTV;
         }
-        StringBuilder out = new StringBuilder(total + " IPTV sources\n");
+        StringBuilder out = new StringBuilder(regular.size() + " IPTV sources and " + OttProviders.ALL.size()
+                + " TV providers\n");
         for (IptvSource s : regular) {
             String status = redact(IptvStore.status(context, s.id), s);
             out.append(sourceName(s)).append(" · ").append(typeName(s.type)).append(" · ")
@@ -1242,8 +1247,10 @@ final class AgentTools {
         for (OttProvider p : OttProviders.ALL) {
             IptvSource s = IptvStore.providerSource(context, p);
             String status = redact(IptvStore.providerStatus(context, p), s);
-            out.append(p.brand()).append(" · TV provider · ")
-                    .append(IptvStore.channels(context, p.type()).size()).append(" channels")
+            // A signed-out provider's saved list can't play; its count would only mislead.
+            out.append(p.brand()).append(" · TV provider")
+                    .append(IptvStore.providerUsable(context, s)
+                            ? " · " + IptvStore.channels(context, p.type()).size() + " channels" : "")
                     .append(s.enabled ? "" : " · turned off")
                     .append(status.isEmpty() ? "" : " · " + status)
                     .append(" · id=").append(p.type()).append('\n');
@@ -1318,8 +1325,13 @@ final class AgentTools {
         if (found == null && partial.size() == 1) {
             found = partial.get(0);
         }
+        OttProvider provider = found == null ? OttProviders.find(wanted) : null;
+        for (int i = 0; provider != null && found == null && i < all.size(); i++) {
+            if (all.get(i).id.equals(provider.type())) {
+                found = all.get(i); // "Jio TV" or "zee 5" as the user said it
+            }
+        }
         if (found == null) {
-            OttProvider provider = OttProviders.find(wanted);
             if (provider != null) {
                 if (!provider.ready()) {
                     return provider.brand() + " support is coming soon.";
@@ -1332,7 +1344,7 @@ final class AgentTools {
             return sourceName(found) + " is turned off in TV Home Settings > IPTV sources; the user can turn it on there.";
         }
         if (found.isProvider()) {
-            OttProvider provider = OttProviders.get(found.type);
+            provider = OttProviders.get(found.type);
             if (provider != null && !provider.ready()) {
                 return provider.brand() + " support is coming soon.";
             }
