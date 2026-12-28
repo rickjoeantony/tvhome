@@ -9,6 +9,7 @@
 #   tools/iptv-config.sh rm ID | ls | refresh [ID] | uas
 #   tools/iptv-config.sh providers | provider-login NAME ACCOUNT PASSWORD | provider-otp NAME ACCOUNT [CODE]
 #   tools/iptv-config.sh provider-verify NAME CODE | provider-logout NAME
+#   tools/iptv-config.sh provider-session NAME ACCOUNT   (JSON session map on stdin, e.g. API-key sign-in)
 #   tools/iptv-config.sh sunnxt-login ACCOUNT PASSWORD | sunnxt-logout   (same as provider-* NAME=SunNXT)
 # OPTIONS: --ua TEMPLATE (uas lists them) or --ua-custom STRING, --referer URL, --origin URL,
 #   --header 'Name: value' (repeat it), --epg URL, --player auto|builtin|vlc|kodi, --all (keep films
@@ -109,6 +110,10 @@ case "${1:-}" in
     provider-logout)
         field provider "${2:?provider-logout NAME}"
         send --es op provider-logout "${args[@]}" ;;
+    provider-session)
+        [ $# -eq 3 ] || usage
+        field provider "$2"; field account "$3"; field session "$(cat)"
+        send --es op provider-session "${args[@]}" ;;
     sunnxt-login)
         [ $# -ge 3 ] || usage
         field account "$2"; field password "$3"

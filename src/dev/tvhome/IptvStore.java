@@ -758,6 +758,34 @@ final class IptvStore {
         providerVerifyOtp(c, p, null, code);
     }
 
+    /** Saves a provider session built outside the normal sign-in flow and loads its channels. */
+    static void providerImportSession(Context c, OttProvider p, String account, Map<String, String> values)
+            throws IOException {
+        Context app = c.getApplicationContext();
+        if (p == null) {
+            throw new IOException("No such TV provider");
+        }
+        if (values == null || values.isEmpty()) {
+            throw new IOException("The session is empty");
+        }
+        IptvSource attempt = source(app, p.type());
+        if (attempt == null) {
+            attempt = new IptvSource();
+        }
+        attempt.id = p.type();
+        attempt.type = p.type();
+        attempt.username = account == null ? "" : account.trim();
+        attempt.password = "";
+        attempt.session = new LinkedHashMap<>(values);
+        if (!p.signedIn(attempt, new OttSession(values, null))) {
+            throw new IOException("The session is missing " + p.brand() + " sign-in values");
+        }
+        save(c, attempt);
+        SESSIONS.remove(p.type());
+        refresh(app, p.type(), null);
+        changed();
+    }
+
     /** MOBILE_OTP: verifies the code, with account when the caller has it. */
     static void providerVerifyOtp(Context c, OttProvider p, String account, String code) throws IOException {
         Context app = c.getApplicationContext();

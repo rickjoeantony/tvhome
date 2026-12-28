@@ -27,8 +27,9 @@ import java.util.Map;
  * op is add (a new source from the field extras, then loads its channels), update (id and the
  * fields to change), remove (id), refresh (id, or every enabled source), list, uas (the
  * User-Agent templates), providers (status of every TV provider), provider-login NAME ACCOUNT
- * PASSWORD, provider-otp NAME ACCOUNT [CODE], provider-verify NAME CODE, provider-logout NAME, or
- * sunnxt-login and sunnxt-logout as aliases for the SunNXT provider. A field is a string extra
+ * PASSWORD, provider-otp NAME ACCOUNT [CODE], provider-verify NAME CODE, provider-logout NAME,
+ * provider-session NAME ACCOUNT (a JSON object of session keys and values, used for an API-key or
+ * token sign-in), or sunnxt-login and sunnxt-logout as aliases for the SunNXT provider. A field is a string extra
  * named as in FIELDS, or FIELD_b64 holding UTF-8 in base64, which survives both shells; id may be
  * a source's name too. Answers with what happened. Passwords, OTPs, tokens and provider session
  * values never appear in the answer, and MACs only by their last digits.
@@ -189,6 +190,33 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
             case "provider-logout": {
                 String provider = value(intent, "provider");
                 return providerLogout(c, OttProviders.find(provider), provider);
+            }
+            case "provider-session": {
+                String provider = value(intent, "provider");
+                OttProvider p = OttProviders.find(provider);
+                if (p == null) {
+                    return noProvider(provider);
+                }
+                if (!p.ready()) {
+                    return "error: " + p.brand() + " support is coming soon";
+                }
+                try {
+                    Map<String, String> values = new LinkedHashMap<>();
+                    JSONObject object = new JSONObject(value(intent, "session"));
+                    for (Iterator<String> it = object.keys(); it.hasNext(); ) {
+                        String key = it.next();
+                        Object value = object.opt(key);
+                        if (value != null && value != JSONObject.NULL) {
+                            values.put(key, String.valueOf(value));
+                        }
+                    }
+                    IptvStore.providerImportSession(c, p, value(intent, "account"), values);
+                    return p.brand() + ": signed in; loading channels";
+                } catch (JSONException e) {
+                    return "error: the session is not a JSON object";
+                } catch (IOException | RuntimeException e) {
+                    return "error: " + safeMessage(e);
+                }
             }
             case "sunnxt-login":
                 return providerLogin(c, OttProviders.get(IptvSource.SUNNXT), IptvSource.SUNNXT,
