@@ -7,8 +7,15 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -35,6 +42,8 @@ final class XtreamClient {
     private static final int TIMEOUT_MS = 30000;
     private static final int LIST_TIMEOUT_MS = 90000;
     private static final int MAX_LOGIN_CHARS = 1 << 20;
+    private static final int MAX_GUIDE_CHARS = 8 << 20;
+    private static final long DAY_MS = 24L * 60 * 60 * 1000;
     private static final long WEEK_MS = 7L * 24 * 60 * 60 * 1000;
 
     /** scheme://host[:port] as the user entered it. */
@@ -261,6 +270,153 @@ final class XtreamClient {
     /** The account's XMLTV guide. */
     String xmltvUrl() {
         return base + "/xmltv.php?username=" + query(user) + "&password=" + query(pass);
+    }
+
+    /**
+     * The channel's programmes for the local day starting at dayStart, from the panel's simple
+     * data table; empty when the panel has none. Call login() first. catchupDays is the channel's
+     * archive window, used to mark which programmes can play again.
+     */
+    List<Programme> programmes(String streamId, long dayStart, int catchupDays) throws IOException {
+        String body = IptvHttp.text(api("get_simple_data_table") + "&stream_id=" + query(streamId), headers,
+                LIST_TIMEOUT_MS, MAX_GUIDE_CHARS);
+        return parseProgrammes(body, dayStart, catchupDays);
+    }
+
+    /** Parses get_simple_data_table's answer: epg_listings with base64 titles and timestamps. */
+    static List<Programme> parseProgrammes(String body, long dayStart, int catchupDays) {
+        List<Programme> out = new ArrayList<>();
+        String text = body == null ? "" : body.trim();
+        int startAt = text.indexOf('{');
+        int arrayAt = text.indexOf('[');
+        if (startAt < 0 && arrayAt < 0) {
+            return out;
+        }
+        JSONArray listings = null;
+        try {
+            if (arrayAt >= 0 && (startAt < 0 || arrayAt < startAt)) {
+                JSONArray root = new JSONArray(text.substring(arrayAt));
+                // An array of row objects, or of one object holding epg_listings.
+                for (int i = 0; i < root.length(); i++) {
+                    JSONObject row = root.optJSONObject(i);
+                    if (row != null && row.optJSONArray("epg_listings") != null) {
+                        listings = row.optJSONArray("epg_listings");
+                        break;
+                    }
+                }
+                if (listings == null) {
+                    listings = root;
+                }
+            } else {
+                JSONObject root = new JSONObject(text.substring(startAt, Math.max(startAt, text.lastIndexOf('}') + 1)));
+                listings = root.optJSONArray("epg_listings");
+                if (listings == null && root.optJSONObject("js") != null) {
+                    listings = root.optJSONObject("js").optJSONArray("epg_listings");
+                }
+            }
+        } catch (JSONException e) {
+            return out;
+        }
+        if (listings == null) {
+            return out;
+        }
+        long now = System.currentTimeMillis();
+        long dayEnd = dayStart + DAY_MS;
+        long windowStart = now - Math.max(0, catchupDays) * DAY_MS;
+        for (int i = 0; i < listings.length(); i++) {
+            JSONObject item = listings.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            long start = epochMs(item.opt("start_timestamp"));
+            if (start <= 0) {
+                start = epochMs(item.has("start") ? item.opt("start") : item.opt("start_time"));
+            }
+            long end = epochMs(item.opt("stop_timestamp"));
+            if (end <= 0) {
+                end = epochMs(item.has("stop") ? item.opt("stop") : item.opt("end"));
+            }
+            if (end <= 0) {
+                end = epochMs(item.has("end_timestamp") ? item.opt("end_timestamp") : item.opt("end_time"));
+            }
+            if (start <= 0 || end <= start || end <= dayStart || start >= dayEnd) {
+                continue;
+            }
+            boolean archived = !item.has("has_archive") || number(item.opt("has_archive")) != 0;
+            boolean catchup = archived && catchupDays > 0 && start < now && end >= windowStart;
+            String title = decodeText(IptvChannel.str(item, "title")).trim();
+            String description = decodeText(IptvChannel.str(item, "description")).trim();
+            String id = IptvChannel.str(item, "id").trim();
+            out.add(new Programme(title, description, start, end, catchup, id));
+        }
+        out.sort((a, b) -> Long.compare(a.start, b.start));
+        return out;
+    }
+
+    /** Xtream panels base64-encode titles and descriptions; plain text stays as it is. */
+    static String decodeText(String text) {
+        String s = text == null ? "" : text.trim();
+        if (s.isEmpty() || s.length() % 4 != 0 || !s.matches("[A-Za-z0-9+/=]+")) {
+            return s;
+        }
+        try {
+            String decoded = new String(Base64.getDecoder().decode(s), StandardCharsets.UTF_8);
+            if (decoded.isEmpty() || decoded.indexOf('\uFFFD') >= 0) {
+                return s;
+            }
+            for (int i = 0; i < decoded.length(); i++) {
+                char ch = decoded.charAt(i);
+                if (ch < 32 && ch != '\n' && ch != '\r' && ch != '\t') {
+                    return s;
+                }
+            }
+            return decoded;
+        } catch (IllegalArgumentException e) {
+            return s;
+        }
+    }
+
+    /** Seconds or milliseconds since the epoch, or a date string in the forms panels send. */
+    static long epochMs(Object value) {
+        if (value == null || value == JSONObject.NULL) {
+            return 0;
+        }
+        if (value instanceof Number) {
+            long n = ((Number) value).longValue();
+            return n >= 100000000000L ? n : n * 1000;
+        }
+        String s = String.valueOf(value).trim();
+        if (s.isEmpty()) {
+            return 0;
+        }
+        if (s.matches("\\d+")) {
+            try {
+                long n = Long.parseLong(s);
+                return n >= 100000000000L ? n : n * 1000;
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        }
+        try {
+            return Instant.parse(s.replace(' ', 'T')).toEpochMilli();
+        } catch (RuntimeException ignored) {
+            // Try the panel's date formats.
+        }
+        try {
+            return OffsetDateTime.parse(s.replace(' ', 'T')).toInstant().toEpochMilli();
+        } catch (RuntimeException ignored) {
+            // Try local time.
+        }
+        for (String pattern : new String[]{"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm"}) {
+            try {
+                LocalDateTime dt = LocalDateTime.parse(s, DateTimeFormatter.ofPattern(pattern, Locale.US));
+                return dt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            } catch (RuntimeException ignored) {
+                // Next pattern.
+            }
+        }
+        return 0;
     }
 
     /** A line for Settings when something needs attention soon; "" otherwise. */

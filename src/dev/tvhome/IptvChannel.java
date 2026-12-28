@@ -10,7 +10,8 @@ import java.util.Map;
 
 /**
  * One live channel from an IPTV source (an M3U playlist, an Xtream Codes account or a Stalker
- * portal), as the browser lists it and the player tunes it. Immutable; IptvStore caches them.
+ * portal) or a TV provider (SunNXT...), as the browser lists it and the player tunes it.
+ * Immutable; IptvStore caches them.
  */
 final class IptvChannel {
 

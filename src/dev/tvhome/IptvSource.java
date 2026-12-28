@@ -11,10 +11,17 @@ import java.util.Map;
  * portal with a MAC address, plus the HTTP identity it must use (User-Agent, Referer, Origin and
  * extra headers). Kept by IptvStore in its own preferences file, never in a settings backup,
  * since passwords, MACs and tokenised URLs are credentials.
+ *
+ * A TV provider (SunNXT, JioTV...) is a source too, at most one per provider, with the provider's
+ * type as its id: its account in username and password and the provider's sign-in state in
+ * session, which only IptvStore writes.
  */
 final class IptvSource {
 
     static final String M3U = "m3u", XTREAM = "xtream", STALKER = "stalker";
+    /** TV provider types; OttProviders has their clients. */
+    static final String SUNNXT = "sunnxt", JIOTV = "jiotv", TATAPLAY = "tataplay", ZEE5 = "zee5",
+            JIOHOTSTAR = "jiohotstar";
     /** Player choice: the built-in player first, else VLC or Kodi; or always one of them. */
     static final String PLAYER_AUTO = "auto", PLAYER_BUILTIN = "builtin", PLAYER_VLC = "vlc",
             PLAYER_KODI = "kodi";
@@ -54,6 +61,10 @@ final class IptvSource {
     boolean enabled = true;
     /** Leave out VOD and series entries (Xtream m3u_plus playlists carry thousands). */
     boolean liveOnly = true;
+    /** TV provider: the channel languages to list, comma-separated in order; "" means all. */
+    String languages = "";
+    /** TV provider: device id, keys and tokens from signing in. */
+    Map<String, String> session = new LinkedHashMap<>();
 
     JSONObject toJson() {
         JSONObject o = new JSONObject();
@@ -63,7 +74,8 @@ final class IptvSource {
                     .put("deviceId2", deviceId2).put("signature", signature).put("deriveIds", deriveIds)
                     .put("adult", adult).put("uaTemplate", uaTemplate).put("userAgent", userAgent)
                     .put("referer", referer).put("origin", origin).put("extraHeaders", new JSONObject(extraHeaders))
-                    .put("epgUrl", epgUrl).put("player", player).put("enabled", enabled).put("liveOnly", liveOnly);
+                    .put("epgUrl", epgUrl).put("player", player).put("enabled", enabled).put("liveOnly", liveOnly)
+                    .put("languages", languages).put("session", new JSONObject(session));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -98,6 +110,11 @@ final class IptvSource {
         s.player = o.has("player") ? IptvChannel.str(o, "player") : PLAYER_AUTO;
         s.enabled = o.optBoolean("enabled", true);
         s.liveOnly = o.optBoolean("liveOnly", true);
+        s.languages = IptvChannel.str(o, "languages");
+        Map<String, String> session = IptvChannel.map(o.optJSONObject("session"));
+        if (session != null) {
+            s.session.putAll(session);
+        }
         return s;
     }
 
@@ -105,10 +122,18 @@ final class IptvSource {
         return fromJson(toJson());
     }
 
-    /** Name to show: the user's, else the URL's host (never a user:pass@ or ?password= part). */
+    boolean isProvider() {
+        return OttProviders.get(type) != null;
+    }
+
+    /** Name to show: the user's, the provider's brand, else the URL's host (never a user:pass@ or ?password= part). */
     String label() {
         if (!name.isEmpty()) {
             return name;
+        }
+        OttProvider provider = OttProviders.get(type);
+        if (provider != null) {
+            return provider.brand();
         }
         String rest = url.trim().replaceFirst("^[a-zA-Z][a-zA-Z0-9+.-]*://", "");
         int end = 0;

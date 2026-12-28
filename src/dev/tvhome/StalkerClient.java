@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -50,6 +51,7 @@ final class StalkerClient {
     private static final int PAGE_TIMEOUT_MS = 30000;
     private static final int MAX_CHARS = 16 << 20;
     private static final long REAUTH_WINDOW_MS = 5 * 60 * 1000;
+    private static final long DAY_MS = 24L * 60 * 60 * 1000;
     private static final Pattern PLAYABLE = Pattern.compile("^(https?|rtsp|rtmp|udp|rtp)://.*",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PLACEHOLDER_PATH = Pattern.compile("^/ch/\\d+_?$");
@@ -673,10 +675,18 @@ final class StalkerClient {
         Object known = pool.putIfAbsent(group, group);
         group = known == null ? group : (String) known;
         String number = IptvChannel.str(o, "number").trim();
+        int archiveDays = (int) XtreamClient.number(o.opt("tv_archive_duration"));
+        boolean archive = flag(o.opt("tv_archive")) || archiveDays > 0;
         Map<String, String> props = null;
-        if (link) {
+        if (link || archive) {
             props = new LinkedHashMap<>();
-            props.put(NEEDS_LINK, "1");
+            if (link) {
+                props.put(NEEDS_LINK, "1");
+            }
+            if (archive) {
+                props.put(Catchup.MODE, "stalker");
+                props.put(Catchup.DAYS, String.valueOf(archiveDays > 0 ? archiveDays : 1));
+            }
         }
         out.add(new IptvChannel(sourceId, id, number.isEmpty() ? String.valueOf(out.size() + 1) : number,
                 IptvChannel.str(o, "name").trim(), group, logo(IptvChannel.str(o, "logo").trim()), cmd, null, props,
@@ -730,6 +740,85 @@ final class StalkerClient {
                 throw new IOException("The portal could not make a link for this channel");
             default:
                 throw new IOException("Nothing to play on this channel right now");
+        }
+    }
+
+    /** A catch-up link from create_link with archive=1 and the programme's start and end. */
+    String archiveLink(IptvChannel ch, long start, long end) throws IOException {
+        String error = "";
+        for (int i = 0; i < 2; i++) {
+            Object js = call("type=itv&action=create_link&cmd=" + enc(ch.url)
+                    + "&series=&forced_storage=0&disable_ad=1&download=0&force_ch_link_check=0"
+                    + "&archive=1&start=" + (start / 1000) + "&end=" + (end / 1000), TIMEOUT_MS);
+            JSONObject o = js instanceof JSONArray ? lastNonAdvert((JSONArray) js) : object(js);
+            error = o == null ? "" : IptvChannel.str(o, "error");
+            String url = o == null ? null : playable(IptvChannel.str(o, "cmd"));
+            if (url != null && error.isEmpty()) {
+                return url;
+            }
+            if (error.equals("limit") || error.equals("access_denied")) {
+                break;
+            }
+        }
+        switch (error) {
+            case "limit":
+                throw new IOException("Too many devices are watching on this account");
+            case "access_denied":
+                throw new IOException("This channel is not in your package");
+            case "link_fault":
+                throw new IOException("The portal could not make a catch-up link for this channel");
+            default:
+                throw new IOException("This channel has no catch-up");
+        }
+    }
+
+    /** Best-effort channel guide for the local day starting at dayStart, oldest first. */
+    List<Programme> programmes(IptvChannel ch, long dayStart) {
+        try {
+            Object js = call("type=itv&action=get_epg_info&period=1&for_epg=1&ch_id=" + enc(ch.id), TIMEOUT_MS);
+            JSONArray rows = array(js);
+            if (rows == null && js instanceof JSONObject) {
+                JSONObject o = (JSONObject) js;
+                for (String key : new String[]{"epg", "epg_listings", "items"}) {
+                    rows = o.optJSONArray(key);
+                    if (rows != null) {
+                        break;
+                    }
+                }
+            }
+            if (rows == null) {
+                return Collections.emptyList();
+            }
+            long now = System.currentTimeMillis();
+            long dayEnd = dayStart + DAY_MS;
+            int days = Catchup.days(ch);
+            long windowStart = now - days * DAY_MS;
+            List<Programme> out = new ArrayList<>();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject item = rows.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                long start = XtreamClient.epochMs(item.has("time") ? item.opt("time") : item.opt("start"));
+                long end = XtreamClient.epochMs(item.has("time_to") ? item.opt("time_to") : item.opt("end"));
+                if (start <= 0 || end <= start || end <= dayStart || start >= dayEnd) {
+                    continue;
+                }
+                String title = stripHtml(IptvChannel.str(item, "name").trim());
+                if (title.isEmpty()) {
+                    title = stripHtml(IptvChannel.str(item, "title").trim());
+                }
+                String description = stripHtml(IptvChannel.str(item, "descr").trim());
+                if (description.isEmpty()) {
+                    description = stripHtml(IptvChannel.str(item, "description").trim());
+                }
+                boolean catchup = days > 0 && start < now && end >= windowStart;
+                out.add(new Programme(title, description, start, end, catchup, IptvChannel.str(item, "id")));
+            }
+            out.sort((a, b) -> Long.compare(a.start, b.start));
+            return out;
+        } catch (IOException | RuntimeException e) {
+            return Collections.emptyList();
         }
     }
 

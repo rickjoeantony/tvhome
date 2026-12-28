@@ -36,15 +36,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
- * The user's IPTV sources and their channels: saved sources, channel lists loaded in the
- * background and cached on disk, favourites and recently watched IPTV channels, and turning a
- * channel into a playable IptvStream. Every method is safe on the main thread except resolve().
+ * The user's IPTV sources and TV providers plus their channels: saved sources, channel lists
+ * loaded in the background and cached on disk, favourites and recently watched IPTV channels,
+ * catch-up guides and streams, and turning a channel into a playable IptvStream. A provider
+ * (SunNXT...) is one source whose id is its type, with its sign-in state in an OttSession saved
+ * into the source (never in a settings backup). Every method is safe on the main thread except
+ * resolve() and programmes(), which may use the network.
  *
  * Sources live in the "iptv" preferences file, never in Prefs, which Settings exports. Each
  * source's channels are cached in files/iptv/&lt;id&gt;.jsonl (a meta line, then one channel per
@@ -76,6 +80,8 @@ final class IptvStore {
     /** Refreshes under way: what they fetch with (fetchKey) and who to tell. */
     private static final Map<String, String> RUNNING_KEY = new HashMap<>();
     private static final Map<String, List<Consumer<String>>> RUNNING = new HashMap<>();
+    /** TV providers' sign-in state, one per provider source, seeded from the saved source. */
+    private static final Map<String, OttSession> SESSIONS = new ConcurrentHashMap<>();
 
     private static List<IptvSource> sources;
     private static Set<String> favourites;
@@ -170,7 +176,7 @@ final class IptvStore {
             installId(app);
             boolean any = false;
             for (IptvSource s : loadSources(app)) {
-                if (s.enabled) {
+                if (s.enabled && (!s.isProvider() || providerUsable(app, s))) {
                     Snapshot snap = readCache(app, s.id, lineup(s.id));
                     any |= !snap.channels.isEmpty();
                     refreshIfStale(app, s.id, lineup(s.id), snap);
@@ -205,11 +211,17 @@ final class IptvStore {
      */
     static void save(Context c, IptvSource source) {
         Context app = c.getApplicationContext();
-        boolean refetch;
         String id;
+        String oldKey = null;
+        boolean oldEnabled = false;
+        boolean oldExists = false;
+        String newKey;
+        boolean provider;
         synchronized (IptvStore.class) {
             List<IptvSource> list = new ArrayList<>(loadSources(app));
-            if (source.id == null || source.id.isEmpty()) {
+            if (source.isProvider()) {
+                source.id = source.type; // one source per provider, its id is its type
+            } else if (source.id == null || source.id.isEmpty()) {
                 String fresh;
                 do {
                     fresh = "s" + randomId(6);
@@ -220,14 +232,28 @@ final class IptvStore {
             id = saved.id;
             int at = indexOf(list, id);
             IptvSource old = at >= 0 ? list.get(at) : null;
-            refetch = saved.enabled && (old == null || !old.enabled || !fetchKey(old).equals(fetchKey(saved)));
+            if (old != null && saved.isProvider() && saved.session.isEmpty() && !old.session.isEmpty()) {
+                saved.session = new LinkedHashMap<>(old.session);
+            }
+            if (old != null) {
+                oldKey = fetchKey(old);
+                oldEnabled = old.enabled;
+                oldExists = true;
+            }
+            provider = saved.isProvider();
             if (at >= 0) {
                 list.set(at, saved);
             } else {
                 list.add(saved);
             }
             sources = list;
+            newKey = fetchKey(saved);
             writeSources(app, list);
+        }
+        boolean refetch = source.enabled && (!oldExists || !oldEnabled || !newKey.equals(oldKey));
+        if (provider) {
+            OttProvider p = OttProviders.get(source.type);
+            refetch = refetch && p != null && p.ready() && p.signedIn(source, sessionFor(app, id));
         }
         if (refetch) {
             refresh(app, id, null);
@@ -254,6 +280,7 @@ final class IptvStore {
             Map<String, Long> recent = readRecent(app);
             recent.keySet().removeIf(k -> k.startsWith(id + "/"));
             writeRecent(app, recent);
+            SESSIONS.remove(id);
         }
         prefs(app).edit().remove("stalker." + id).apply();
         StalkerClient.forget(id);
@@ -306,7 +333,7 @@ final class IptvStore {
             ranks.add(new ArrayList<>());
         }
         for (IptvSource s : loadSources(c.getApplicationContext())) {
-            if (!s.enabled) {
+            if (!s.enabled || s.isProvider() && !providerUsable(c, s)) {
                 continue;
             }
             Snapshot snap = snapshot(c, s.id);
@@ -403,6 +430,16 @@ final class IptvStore {
     static void refresh(Context c, String sourceId, Consumer<String> done) {
         Context app = c.getApplicationContext();
         preload(app);
+        IptvSource providerSource = stored(app, sourceId);
+        if (providerSource != null && providerSource.isProvider()) {
+            String why = providerUnavailable(app, providerSource);
+            if (why != null) {
+                if (done != null) {
+                    MAIN.post(() -> done.accept(why));
+                }
+                return;
+            }
+        }
         synchronized (IptvStore.class) {
             List<Consumer<String>> waiting = QUEUED.get(sourceId);
             IptvSource s = stored(app, sourceId);
@@ -451,6 +488,18 @@ final class IptvStore {
 
     /** One line for Settings: "649 channels, updated 5 min ago", "Loading..." or the last error. */
     static String status(Context c, String sourceId) {
+        IptvSource source = stored(c.getApplicationContext(), sourceId);
+        if (source != null && source.isProvider()) {
+            OttProvider p = OttProviders.get(source.type);
+            if (p != null) {
+                if (!p.ready()) {
+                    return "Coming soon";
+                }
+                if (!p.signedIn(source, sessionFor(c.getApplicationContext(), source.id))) {
+                    return "Not signed in";
+                }
+            }
+        }
         Lineup l = lineup(sourceId);
         Snapshot s = snapshot(c, sourceId);
         String count = count(s.channels.size());
@@ -470,7 +519,19 @@ final class IptvStore {
 
     /** Days of catch-up the channel offers (its catchup-days, or the provider's); 0 when none. */
     static int catchupDays(Context c, IptvChannel channel) {
-        return 0;
+        if (channel == null) {
+            return 0;
+        }
+        Context app = c.getApplicationContext();
+        IptvSource s = stored(app, channel.sourceId);
+        if (s == null) {
+            return 0;
+        }
+        OttProvider p = OttProviders.get(s.type);
+        if (p != null) {
+            return providerUsable(c, s) ? Math.max(0, p.catchupDays(s, channel)) : 0;
+        }
+        return Catchup.days(channel);
     }
 
     /**
@@ -478,21 +539,103 @@ final class IptvStore {
      * oldest first; empty when the source has no guide.
      */
     static List<Programme> programmes(Context c, IptvChannel channel, long dayStart) throws IOException {
+        Context app = c.getApplicationContext();
+        IptvSource s = channel == null ? null : stored(app, channel.sourceId);
+        if (s == null) {
+            throw new IOException("This channel's source was removed");
+        }
+        OttProvider p = OttProviders.get(s.type);
+        if (p != null) {
+            if (!p.ready()) {
+                throw p.comingSoon();
+            }
+            OttSession session = sessionFor(app, s.id);
+            if (!p.signedIn(s, session)) {
+                throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
+            }
+            return p.programmes(s, session, channel, dayStart);
+        }
+        if (IptvSource.XTREAM.equals(s.type)) {
+            XtreamClient x = XtreamClient.forSource(s);
+            x.login();
+            return x.programmes(channel.id, dayStart, Catchup.days(channel));
+        }
+        if (IptvSource.STALKER.equals(s.type)) {
+            StalkerClient st = stalker(app, s);
+            try {
+                return st.programmes(channel, dayStart);
+            } finally {
+                saveSession(app, s, st);
+            }
+        }
         return Collections.emptyList();
     }
 
     /** Worker thread only: a catch-up stream from start to end (milliseconds), seekable within it. */
     static IptvStream resolve(Context c, IptvChannel channel, long start, long end) throws IOException {
-        throw new IOException("This source has no catch-up");
+        Context app = c.getApplicationContext();
+        installId(app);
+        IptvSource s = channel == null ? null : stored(app, channel.sourceId);
+        if (s == null) {
+            throw new IOException("This channel's source was removed");
+        }
+        OttProvider p = OttProviders.get(s.type);
+        if (p != null) {
+            if (!p.ready()) {
+                throw p.comingSoon();
+            }
+            OttSession session = sessionFor(app, s.id);
+            if (!p.signedIn(s, session)) {
+                throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
+            }
+            return p.resolve(s, session, channel, start, end);
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        IptvHttp.putHeader(headers, "User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
+        Map<String, String> props = new LinkedHashMap<>(channel.props);
+        String url;
+        if (IptvSource.XTREAM.equals(s.type)) {
+            XtreamClient x = XtreamClient.forSource(s);
+            x.login();
+            url = Catchup.xcUrl(x.streamBase, x.user, x.pass, channel.id, start, end);
+            IptvHttp.putHeaders(headers, UserAgents.sourceHeaders(s, true));
+        } else if (IptvSource.STALKER.equals(s.type)) {
+            StalkerClient st = stalker(app, s);
+            try {
+                url = st.archiveLink(channel, start, end);
+            } catch (IOException e) {
+                throw new IOException(message(e, s));
+            } finally {
+                saveSession(app, s, st);
+            }
+            IptvHttp.putHeaders(headers, st.streamHeaders());
+            props.remove(StalkerClient.NEEDS_LINK);
+        } else {
+            url = Catchup.url(channel, start, end, System.currentTimeMillis());
+            IptvHttp.putHeaders(headers, UserAgents.sourceHeaders(s, true));
+        }
+        IptvHttp.putHeaders(headers, channel.headers);
+        return new IptvStream(channel, url, headers, props);
     }
 
     /** Worker thread only: the URL and headers to play now (a Stalker portal makes a fresh link). */
     static IptvStream resolve(Context c, IptvChannel channel) throws IOException {
         Context app = c.getApplicationContext();
         installId(app);
-        IptvSource s = stored(app, channel.sourceId);
+        IptvSource s = channel == null ? null : stored(app, channel.sourceId);
         if (s == null) {
             throw new IOException("This channel's source was removed");
+        }
+        OttProvider p = OttProviders.get(s.type);
+        if (p != null) {
+            if (!p.ready()) {
+                throw p.comingSoon();
+            }
+            OttSession session = sessionFor(app, s.id);
+            if (!p.signedIn(s, session)) {
+                throw new IOException("Sign in to " + p.brand() + " in Settings > TV providers");
+            }
+            return p.resolve(s, session, channel);
         }
         Map<String, String> headers = new LinkedHashMap<>();
         IptvHttp.putHeader(headers, "User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
@@ -514,6 +657,221 @@ final class IptvStore {
         }
         IptvHttp.putHeaders(headers, channel.headers);
         return new IptvStream(channel, url, headers, props);
+    }
+
+    // --- TV providers ----------------------------------------------------------------------------
+
+    /** The provider's saved source, or a new one with its id and type set (not saved yet). */
+    static IptvSource providerSource(Context c, OttProvider p) {
+        IptvSource s = source(c, p.type());
+        if (s != null) {
+            return s;
+        }
+        s = new IptvSource();
+        s.id = p.type();
+        s.type = p.type();
+        return s;
+    }
+
+    /** True when the provider works and its saved source is signed in. */
+    static boolean providerUsable(Context c, IptvSource s) {
+        if (s == null) {
+            return false;
+        }
+        OttProvider p = OttProviders.get(s.type);
+        if (p == null || !p.ready()) {
+            return false;
+        }
+        Context app = c.getApplicationContext();
+        return p.signedIn(s, sessionFor(app, s.id));
+    }
+
+    /** One line for Settings: "Coming soon", "Not signed in" or the channel list status. */
+    static String providerStatus(Context c, OttProvider p) {
+        Context app = c.getApplicationContext();
+        if (!p.ready()) {
+            return "Coming soon";
+        }
+        IptvSource s = source(app, p.type());
+        if (s == null || !p.signedIn(s, sessionFor(app, p.type()))) {
+            return "Not signed in";
+        }
+        return status(app, p.type());
+    }
+
+    /** The provider's current device list link, or "" when it sent none. Never saved. */
+    static String providerHelpUrl(Context c, OttProvider p) {
+        String url = sessionFor(c.getApplicationContext(), p.type()).helpUrl;
+        return url == null ? "" : url;
+    }
+
+    /** Saves the account and password (for password sign-ins) and signs in; throws on failure. */
+    static void providerLogin(Context c, OttProvider p, String account, String password) throws IOException {
+        Context app = c.getApplicationContext();
+        String acc = account == null ? "" : account.trim();
+        if (p.accountLabel() != null && acc.isEmpty()) {
+            throw new IOException("Enter the " + p.accountLabel().toLowerCase(Locale.ROOT));
+        }
+        if (password == null || password.isEmpty()) {
+            throw new IOException("Enter the " + p.secretLabel().toLowerCase(Locale.ROOT));
+        }
+        IptvSource existing = source(app, p.type());
+        IptvSource attempt = existing != null ? existing : new IptvSource();
+        attempt.id = p.type();
+        attempt.type = p.type();
+        attempt.username = acc;
+        OttSession session = sessionFor(app, p.type());
+        p.signIn(attempt, session, password);
+        attempt.username = acc;
+        attempt.password = storesPassword(p.signInMethod()) ? password : "";
+        attempt.session = session.snapshot();
+        save(c, attempt);
+        refresh(app, p.type(), null);
+        changed();
+    }
+
+    /** MOBILE_OTP: asks the provider to text a code to account and saves the account. */
+    static void providerSendOtp(Context c, OttProvider p, String account) throws IOException {
+        Context app = c.getApplicationContext();
+        if (p.signInMethod() != OttProvider.SignIn.MOBILE_OTP) {
+            throw new IOException(p.brand() + " doesn't sign in with an OTP");
+        }
+        String acc = account == null ? "" : account.trim();
+        if (acc.isEmpty()) {
+            throw new IOException("Enter the " + p.accountLabel().toLowerCase(Locale.ROOT));
+        }
+        IptvSource existing = source(app, p.type());
+        IptvSource attempt = existing != null ? existing : new IptvSource();
+        attempt.id = p.type();
+        attempt.type = p.type();
+        attempt.username = acc;
+        OttSession session = sessionFor(app, p.type());
+        p.sendOtp(attempt, session);
+        attempt.password = "";
+        attempt.session = session.snapshot();
+        save(c, attempt);
+        changed();
+    }
+
+    /** MOBILE_OTP: verifies the code for the saved account. */
+    static void providerVerifyOtp(Context c, OttProvider p, String code) throws IOException {
+        providerVerifyOtp(c, p, null, code);
+    }
+
+    /** MOBILE_OTP: verifies the code, with account when the caller has it. */
+    static void providerVerifyOtp(Context c, OttProvider p, String account, String code) throws IOException {
+        Context app = c.getApplicationContext();
+        if (p.signInMethod() != OttProvider.SignIn.MOBILE_OTP) {
+            throw new IOException(p.brand() + " doesn't sign in with an OTP");
+        }
+        String acc = account == null ? "" : account.trim();
+        IptvSource existing = source(app, p.type());
+        if (acc.isEmpty() && existing != null) {
+            acc = existing.username.trim();
+        }
+        if (acc.isEmpty()) {
+            throw new IOException("Enter the mobile number and send an OTP first");
+        }
+        String otp = code == null ? "" : code.trim();
+        if (otp.isEmpty()) {
+            throw new IOException("Enter the " + p.secretLabel().toLowerCase(Locale.ROOT));
+        }
+        IptvSource attempt = existing != null ? existing : new IptvSource();
+        attempt.id = p.type();
+        attempt.type = p.type();
+        attempt.username = acc;
+        OttSession session = sessionFor(app, p.type());
+        p.signIn(attempt, session, otp);
+        attempt.username = acc;
+        attempt.password = "";
+        attempt.session = session.snapshot();
+        save(c, attempt);
+        refresh(app, p.type(), null);
+        changed();
+    }
+
+    /** Signs out and forgets the provider's session; keeps its saved account and languages. */
+    static void providerLogout(Context c, OttProvider p) {
+        Context app = c.getApplicationContext();
+        IptvSource s = stored(app, p.type());
+        OttSession session = sessionFor(app, p.type());
+        if (s != null) {
+            try {
+                p.signOut(s, session);
+            } catch (IOException ignored) {
+                // Forget the session locally even when the provider can't be told.
+            }
+        }
+        session.clear();
+        SESSIONS.remove(p.type());
+        changed();
+    }
+
+    /** Saves the provider's account (mobile number or email) without signing in. */
+    static void providerSetAccount(Context c, OttProvider p, String account) {
+        Context app = c.getApplicationContext();
+        IptvSource s = providerSource(c, p);
+        s.username = account == null ? "" : account.trim();
+        save(c, s);
+        changed();
+    }
+
+    /** Saves the provider's channel languages (comma-separated, in order; "" means all). */
+    static void providerSetLanguages(Context c, OttProvider p, String languages) {
+        Context app = c.getApplicationContext();
+        IptvSource s = providerSource(c, p);
+        s.languages = languages == null ? "" : languages.trim();
+        save(c, s);
+        changed();
+    }
+
+    private static boolean storesPassword(OttProvider.SignIn method) {
+        return method == OttProvider.SignIn.EMAIL_PASSWORD || method == OttProvider.SignIn.MOBILE_PASSWORD
+                || method == OttProvider.SignIn.ACCOUNT_PASSWORD;
+    }
+
+    /** "Coming soon" or "Not signed in" for a provider that can't be used yet; null when usable. */
+    private static String providerUnavailable(Context app, IptvSource s) {
+        OttProvider p = OttProviders.get(s.type);
+        if (p == null) {
+            return null;
+        }
+        if (!p.ready()) {
+            return "Coming soon";
+        }
+        if (!p.signedIn(s, sessionFor(app, s.id))) {
+            return "Not signed in";
+        }
+        return null;
+    }
+
+    /** One session per provider source, seeded from the saved source and saved back on change. */
+    private static OttSession sessionFor(Context app, String sourceId) {
+        OttSession existing = SESSIONS.get(sourceId);
+        if (existing != null) {
+            return existing;
+        }
+        IptvSource stored = stored(app, sourceId);
+        Map<String, String> initial = stored == null ? Collections.emptyMap()
+                : new LinkedHashMap<>(stored.session);
+        OttSession created = new OttSession(initial, values -> persistSession(app, sourceId, values));
+        OttSession previous = SESSIONS.putIfAbsent(sourceId, created);
+        return previous != null ? previous : created;
+    }
+
+    /** Runs while the session's lock is held, so only IptvStore.class is taken here. */
+    private static void persistSession(Context app, String sourceId, Map<String, String> values) {
+        synchronized (IptvStore.class) {
+            List<IptvSource> list = new ArrayList<>(loadSources(app));
+            int at = indexOf(list, sourceId);
+            if (at < 0) {
+                return;
+            }
+            IptvSource s = list.get(at);
+            s.session = new LinkedHashMap<>(values);
+            sources = list;
+            writeSources(app, list);
+        }
     }
 
     // --- Favourites and recent -------------------------------------------------------------------
@@ -606,7 +964,7 @@ final class IptvStore {
             return;
         }
         IptvSource source = stored(app, sourceId);
-        if (source != null && source.enabled) {
+        if (source != null && source.enabled && (!source.isProvider() || providerUsable(app, source))) {
             l.autoRefreshAt = now;
             refresh(app, sourceId, null);
         }
@@ -671,6 +1029,19 @@ final class IptvStore {
                     saveSession(app, s, st);
                 }
             default:
+                OttProvider provider = OttProviders.get(s.type);
+                if (provider != null) {
+                    if (!provider.ready()) {
+                        throw provider.comingSoon();
+                    }
+                    OttSession session = sessionFor(app, s.id);
+                    if (!provider.signedIn(s, session)) {
+                        throw new IOException("Sign in to " + provider.brand() + " in Settings > TV providers");
+                    }
+                    List<IptvChannel> list = provider.channels(s, session);
+                    String note = provider.note(s, session);
+                    return new Snapshot(list, now, Collections.emptyList(), note);
+                }
                 boolean getPhp = XtreamClient.isGetPhp(s.url);
                 if (getPhp && s.liveOnly) {
                     // player_api gives proper categories and HLS links and skips the VOD rows; when
@@ -907,6 +1278,7 @@ final class IptvStore {
         o.remove("epgUrl");
         o.remove("player");
         o.remove("enabled");
+        o.remove("session");
         return o.toString();
     }
 
