@@ -403,6 +403,14 @@ public class HomeActivity extends Activity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && resumed) {
+            reloadLive(); // the channel browser's source picker also sets the default source
+        }
+    }
+
+    @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         LogoCache.trimMemory(level);
@@ -930,17 +938,32 @@ public class HomeActivity extends Activity {
         // and calls this again.
         List<Channel> favourites = FavouriteChannels.channelsNow(this);
         List<Channel> iptvFavourites = iptvChannels(this, IptvStore.favourites(this));
-        // The Live TV tile resumes the last channel tuned from TV Home; its name comes from
-        // ChannelStore once Airtel has synced the list. Both are in the key so returning from a
-        // tune rebuilds the row once. Before anything was tuned it would be Airtel's default.
-        String liveDetail = "Watch now";
-        if (!Prefs.recentChannels(this).isEmpty()) {
-            String last = AirtelTv.lastChannel(this);
-            Channel resumed = ChannelStore.peek(last);
-            liveDetail += "  ·  Continue  "
-                    + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
+        // The Live TV tile follows Settings > TV channels > Default source. On Airtel TV it resumes
+        // the last channel tuned from TV Home; its name comes from ChannelStore once Airtel has
+        // synced the list. Before anything was tuned it would be Airtel's default. On an IPTV or
+        // provider source it resumes the last channel played from that source, or opens the
+        // channel browser (on that source) when none was. All of it is in the key, so returning
+        // from a tune rebuilds the row once.
+        String sourceId = ChannelBrowser.defaultSourceId(this);
+        IptvChannel lastIptv = sourceId.isEmpty() ? null : lastPlayed(this, sourceId);
+        String liveKind;
+        String liveDetail;
+        if (sourceId.isEmpty()) {
+            liveKind = "Airtel Xstream";
+            liveDetail = "Watch now";
+            if (!Prefs.recentChannels(this).isEmpty()) {
+                String last = AirtelTv.lastChannel(this);
+                Channel resumed = ChannelStore.peek(last);
+                liveDetail += "  ·  Continue "
+                        + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
+            }
+        } else {
+            liveKind = ChannelBrowser.sourceName(this, sourceId);
+            liveDetail = lastIptv == null ? "Press OK to pick a channel" : "Watch now  ·  Continue "
+                    + (lastIptv.name.isEmpty() ? "Ch " + lastIptv.number : lastIptv.name);
         }
-        StringBuilder shown = new StringBuilder(liveDetail).append('|');
+        StringBuilder shown = new StringBuilder(liveKind).append('|').append(liveDetail).append('|')
+                .append(lastIptv != null ? lastIptv.key() : "").append('|');
         for (Channel channel : favourites) {
             shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl)
                     .append(',');
@@ -955,7 +978,18 @@ public class HomeActivity extends Activity {
         liveShown = shown.toString();
 
         List<View> tiles = new ArrayList<>();
-        tiles.add(liveTile(liveDetail));
+        Runnable watch;
+        if (sourceId.isEmpty()) {
+            watch = () -> AirtelTv.openLiveTv(this);
+        } else if (lastIptv != null) {
+            watch = () -> IptvPlayer.play(this, lastIptv);
+        } else {
+            watch = () -> {
+                dismissTips();
+                ChannelBrowser.show(this, this::reloadLive);
+            };
+        }
+        tiles.add(liveTile(liveKind, liveDetail, watch));
         tiles.add(favouritesTile(favourites.size() + iptvFavourites.size()));
         tiles.add(allChannelsTile());
         for (Channel channel : favourites) {
@@ -971,9 +1005,8 @@ public class HomeActivity extends Activity {
         }
     }
 
-    private TileView liveTile(String detail) {
-        TileView tile = tile("live", liveColors, "Airtel Xstream", "Live TV", detail,
-                () -> AirtelTv.openLiveTv(this));
+    private TileView liveTile(String kind, String detail, Runnable watch) {
+        TileView tile = tile("live", liveColors, kind, "Live TV", detail, watch);
         tile.setGlow(theme.live);
         int onLive = theme.readableOn(theme.live);
         TextView badge = text("LIVE", tsp(12), onLive, Typeface.DEFAULT_BOLD);
@@ -991,7 +1024,7 @@ public class HomeActivity extends Activity {
     private TileView favouritesTile(int count) {
         String detail = count == 0
                 ? "No favourites yet  ·  Hold OK on a channel in All channels to add it"
-                : count + (count == 1 ? " saved channel" : " saved channels") + "  ·  Hold OK on a card to edit";
+                : count + (count == 1 ? " saved channel" : " saved channels") + "  ·  Hold OK on one to remove it";
         TileView tile = tile("favourites", favColors, "Channels", "Favourites", detail, () -> {
             dismissTips();
             ChannelBrowser.show(this, ChannelBrowser.FAVOURITES, this::reloadLive);
@@ -1032,11 +1065,14 @@ public class HomeActivity extends Activity {
         IptvChannel iptv = channel.iptv;
         String title = channel.name.isEmpty() ? "Channel " + number : channel.name;
         String detail;
+        String origin; // the source's name, shown where a name isn't known
         if (iptv != null) {
             IptvSource source = IptvStore.source(this, iptv.sourceId);
-            detail = (source != null ? source.label() + "  ·  " : "") + CHANNEL_DETAIL;
+            origin = source != null ? source.label() : "";
+            detail = (source != null ? origin + "  ·  " : "") + CHANNEL_DETAIL;
         } else {
-            detail = channel.name.isEmpty() ? CHANNEL_DETAIL : "Channel " + number + "  ·  " + CHANNEL_DETAIL;
+            origin = "Airtel TV";
+            detail = (channel.name.isEmpty() ? origin : "Channel " + number) + "  ·  " + CHANNEL_DETAIL;
         }
         int hue = Color.HSVToColor(new float[]{Math.floorMod(title.hashCode(), 360), 0.55f, 0.75f});
         TileView tile = tile(tagPrefix + (iptv != null ? iptv.key() : number), theme.hueFill(hue), kind, title,
@@ -1063,7 +1099,7 @@ public class HomeActivity extends Activity {
         if (showLogos && channel.logoUrl != null) {
             logoAndCaption(tile, channel);
         } else {
-            numberAndName(tile, number, channel.name);
+            numberAndName(tile, number, channel.name, origin);
         }
         return tile;
     }
@@ -1118,13 +1154,16 @@ public class HomeActivity extends Activity {
         });
     }
 
-    /** Without a logo: the number large at the top, the name (when known) at the bottom. */
-    private void numberAndName(TileView tile, String number, String name) {
+    /**
+     * Without a logo: the number large at the top, the name at the bottom; a channel not in its
+     * source's list yet (Airtel's before its first sync) shows the source there as a label.
+     */
+    private void numberAndName(TileView tile, String number, String name, String origin) {
         TextView big = text(number, tsp(24), theme.text, Typeface.DEFAULT_BOLD);
         big.setFontFeatureSettings("tnum");
         TextView small;
         if (name.isEmpty()) {
-            small = caps("Channel", tsp(13), theme.text); // textSecondary fell under 3:1 on some hues
+            small = caps(origin, tsp(13), theme.text); // textSecondary fell under 3:1 on some hues
         } else {
             small = text(name, tsp(14), theme.text, MEDIUM);
             // Two lines ran into the number on short tiles (6 or 7 columns) or with Large text.
@@ -1150,6 +1189,17 @@ public class HomeActivity extends Activity {
             }
         }
         return channels;
+    }
+
+    /** The channel last played from this IPTV or provider source that its loaded list still has, or null. */
+    private static IptvChannel lastPlayed(Context context, String sourceId) {
+        for (String key : IptvStore.recent(context)) {
+            IptvChannel channel = key.startsWith(sourceId + "/") ? IptvStore.find(context, key) : null;
+            if (channel != null) {
+                return channel;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1378,7 +1428,7 @@ public class HomeActivity extends Activity {
     /** My apps with nothing pinned: OK lists the apps to pin. */
     private TileView addAppsTile() {
         TileView tile = tile("pin", surfaceColors, "My apps", "Add apps",
-                "Pick apps for this row  ·  or hold OK on any app", () -> {
+                "Pick apps for this row  ·  Or hold OK on any app to pin it", () -> {
                     dismissTips();
                     AppMenu.showPinApps(this, appStore, this::loadHome);
                 });
