@@ -294,7 +294,8 @@ final class TataPlayClient implements OttProvider {
             state.put("deviceId", device);
             state.put("pendingSid", sid);
             state.put("pendingRmn", blob);
-            state.put("loginId", login);
+            // Not loginId yet: that would make another account's tokens count as this one's until Verify.
+            state.put("pendingLogin", login);
             session.putAll(state);
         }
     }
@@ -310,7 +311,7 @@ final class TataPlayClient implements OttProvider {
             session.helpUrl = null;
             String sid = session.get("pendingSid");
             String rmn = session.get("pendingRmn");
-            String pendingLogin = session.get("loginId");
+            String pendingLogin = session.get("pendingLogin");
             if (sid.isEmpty() || rmn.isEmpty() || (!pendingLogin.isEmpty() && !pendingLogin.equals(login))) {
                 throw new IOException("Request a Tata Play OTP for this number first");
             }
@@ -334,9 +335,11 @@ final class TataPlayClient implements OttProvider {
                 throw apiError(r, "Tata Play refused the sign-in; check the OTP and try again");
             }
             applyLogin(data, session, login, false);
+            tokenCache.clear();
             Map<String, String> clear = new LinkedHashMap<>();
             clear.put("pendingSid", null);
             clear.put("pendingRmn", null);
+            clear.put("pendingLogin", null);
             session.putAll(clear);
         }
     }
@@ -461,11 +464,12 @@ final class TataPlayClient implements OttProvider {
     private void clearTokens(OttSession session) {
         Map<String, String> clear = new LinkedHashMap<>();
         String[] keys = {"accessToken", "refreshToken", "expiresAt", "lastRefresh", "pkgIds",
-                "pendingSid", "pendingRmn", "sid", "sName", "profileId", "subscriberId", "loginId"};
+                "pendingSid", "pendingRmn", "pendingLogin", "sid", "sName", "profileId", "subscriberId", "loginId"};
         for (String k : keys) {
             clear.put(k, null);
         }
         session.putAll(clear);
+        tokenCache.clear(); // playback tokens belong to the account signing out
     }
 
     private static IOException signedOut() {
@@ -1256,8 +1260,7 @@ final class TataPlayClient implements OttProvider {
     }
 
     private static boolean usable(String message) {
-        return message != null && !message.trim().isEmpty() && message.length() <= 160
-                && !message.contains("://");
+        return OttProviders.showable(message);
     }
 
     private static long jwtExpirySeconds(String token) {

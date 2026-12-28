@@ -249,10 +249,7 @@ final class Zee5Client implements OttProvider {
 
     @Override
     public void signOut(IptvSource source, OttSession session) {
-        synchronized (session) {
-            platformToken = "";
-            platformExpiresAt = 0;
-        }
+        invalidatePlatformToken();
     }
 
     /** Renews the account token when it is within 30 minutes of expiry, or when forced. */
@@ -264,7 +261,9 @@ final class Zee5Client implements OttProvider {
                 throw new IOException("Sign in to ZEE5 in Settings > TV providers");
             }
             if (refresh.isEmpty()) {
-                if (!force && !needsRefresh(access, session.get("lastRefresh"))) {
+                // An imported token can't be renewed: use it until it has really expired.
+                long exp = jwtExpirySeconds(access);
+                if (!force && (exp <= 0 || exp * 1000L > System.currentTimeMillis())) {
                     return;
                 }
                 throw new IOException("The ZEE5 token has expired; import a fresh one");
@@ -795,8 +794,7 @@ final class Zee5Client implements OttProvider {
     }
 
     private static boolean usable(String message) {
-        return message != null && !message.trim().isEmpty() && message.length() <= 160
-                && !message.contains("://");
+        return OttProviders.showable(message);
     }
 
     static Identifier normalize(String raw) throws IOException {

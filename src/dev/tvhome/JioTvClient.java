@@ -1417,8 +1417,7 @@ final class JioTvClient implements OttProvider {
     }
 
     private static boolean usable(String message) {
-        return message != null && !message.trim().isEmpty() && message.length() <= 160
-                && !message.contains("://");
+        return OttProviders.showable(message);
     }
 
     private static long jwtExpirySeconds(String token) {

@@ -233,7 +233,8 @@ final class SunNxtClient implements OttProvider {
     private void ensure(IptvSource source, OttSession session) throws IOException {
         synchronized (session) {
             if (!signedIn(source, session)) {
-                if (source.password.isEmpty()) {
+                // A closed session was signed out by the user: never sign in again behind their back.
+                if (source.password.isEmpty() || session.closed()) {
                     throw new AccountError("Sign in to SunNXT in Settings > TV providers");
                 }
                 signIn(source, session, source.password);
@@ -251,6 +252,9 @@ final class SunNxtClient implements OttProvider {
 
     /** After SunNXT refused the client key: sign in again, registering again if it refuses the device too. */
     private void signInAgain(IptvSource source, OttSession session) throws IOException {
+        if (session.closed()) {
+            throw new AccountError("Sign in to SunNXT in Settings > TV providers");
+        }
         if (source.password.isEmpty()) {
             session.put("signedInAt", null);
             throw new AccountError("SunNXT signed this TV out: sign in again in Settings > TV providers");
@@ -632,7 +636,7 @@ final class SunNxtClient implements OttProvider {
             return "SunNXT signed this TV out: sign in again in Settings > TV providers";
         }
         return usable(message) ? "SunNXT: " + message.trim()
-                : "SunNXT can't play this channel now" + (status.isEmpty() ? "" : " (" + status + ")");
+                : "SunNXT can't play this channel now" + (usable(status) ? " (" + status + ")" : "");
     }
 
     /** The best rendition: DASH with DRM first, as the app picks, preferring one that names its licence. */
@@ -757,11 +761,11 @@ final class SunNxtClient implements OttProvider {
             return ": " + message.trim();
         }
         String status = IptvChannel.str(o, "status");
-        return status.isEmpty() ? "" : " (" + status + ")";
+        return usable(status) ? " (" + status + ")" : "";
     }
 
     private static boolean usable(String message) {
-        return message != null && !message.trim().isEmpty() && message.length() <= 160 && !message.contains("://");
+        return OttProviders.showable(message);
     }
 
     // --- Payload encryption, as the app does it ---------------------------------------------------

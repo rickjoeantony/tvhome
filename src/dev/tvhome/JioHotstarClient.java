@@ -540,7 +540,8 @@ final class JioHotstarClient implements OttProvider {
             }
             String inline = extractWidgetInlineError(r.body);
             if (!inline.isEmpty()) {
-                throw new ApiException(r.code, "JioHotstar couldn't send the OTP: " + inline);
+                throw new ApiException(r.code, usable(inline) ? "JioHotstar couldn't send the OTP: " + inline
+                        : "Could not send the JioHotstar OTP");
             }
             String verifyPath = extractBFFVerifyOTPURL(r.body);
             if (verifyPath.isEmpty()) {
@@ -576,7 +577,8 @@ final class JioHotstarClient implements OttProvider {
             }
             String inline = extractWidgetInlineError(r.body);
             if (!inline.isEmpty()) {
-                throw new ApiException(401, "JioHotstar refused the sign-in: " + inline);
+                throw new ApiException(401, usable(inline) ? "JioHotstar refused the sign-in: " + inline
+                        : "JioHotstar refused the sign-in; check the OTP and try again");
             }
             String template = extractWidgetTemplate(r.body);
             String latest = r.token();
@@ -2217,8 +2219,7 @@ final class JioHotstarClient implements OttProvider {
     }
 
     private static boolean usable(String message) {
-        return message != null && !message.trim().isEmpty() && message.length() <= 160
-                && !message.contains("://");
+        return OttProviders.showable(message);
     }
 
     private static JSONObject json(String body) {
