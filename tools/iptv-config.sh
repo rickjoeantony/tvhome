@@ -8,7 +8,7 @@
 #       derive_ids adult languages
 #   tools/iptv-config.sh rm ID | ls | refresh [ID] | uas
 #   tools/iptv-config.sh providers | provider-login NAME ACCOUNT PASSWORD | provider-otp NAME ACCOUNT [CODE]
-#   tools/iptv-config.sh provider-verify NAME CODE | provider-logout NAME
+#   tools/iptv-config.sh provider-verify NAME [ACCOUNT] CODE | provider-logout NAME
 #   tools/iptv-config.sh provider-session NAME ACCOUNT   (JSON session map on stdin, e.g. API-key sign-in)
 #   tools/iptv-config.sh sunnxt-login ACCOUNT PASSWORD | sunnxt-logout   (same as provider-* NAME=SunNXT)
 # OPTIONS: --ua TEMPLATE (uas lists them) or --ua-custom STRING, --referer URL, --origin URL,
@@ -18,7 +18,22 @@ set -euo pipefail
 export ANDROID_SERIAL="${ANDROID_SERIAL:-192.168.1.2:5555}"
 R=dev.tvhome/.IptvConfigReceiver
 
-usage() { sed -n '2,15p' "$0"; exit 1; }
+usage() { sed -n '2,16p' "$0"; exit 1; }
+
+# The session JSON from stdin; typed at a terminal it isn't echoed, since it holds tokens.
+session_json() {
+    if [ -t 0 ]; then
+        echo "Paste the session JSON, then press Ctrl-D (it is not shown):" >&2
+        trap 'stty echo' EXIT
+        stty -echo
+        cat
+        stty echo
+        trap - EXIT
+        echo >&2
+    else
+        cat
+    fi
+}
 
 # Values travel as FIELD_b64, so &, |, ? and quotes in URLs and passwords survive both shells.
 args=()
@@ -112,7 +127,7 @@ case "${1:-}" in
         send --es op provider-logout "${args[@]}" ;;
     provider-session)
         [ $# -eq 3 ] || usage
-        field provider "$2"; field account "$3"; field session "$(cat)"
+        field provider "$2"; field account "$3"; field session "$(session_json)"
         send --es op provider-session "${args[@]}" ;;
     sunnxt-login)
         [ $# -ge 3 ] || usage

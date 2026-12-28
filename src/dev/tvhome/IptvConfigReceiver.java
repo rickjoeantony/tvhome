@@ -32,7 +32,7 @@ import java.util.Map;
  * token sign-in), or sunnxt-login and sunnxt-logout as aliases for the SunNXT provider. A field is a string extra
  * named as in FIELDS, or FIELD_b64 holding UTF-8 in base64, which survives both shells; id may be
  * a source's name too. Answers with what happened. Passwords, OTPs, tokens and provider session
- * values never appear in the answer, and MACs only by their last digits.
+ * values never appear in the answer, and MACs and provider accounts only by their last characters.
  */
 public final class IptvConfigReceiver extends BroadcastReceiver {
 
@@ -71,6 +71,7 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
             case "provider-otp":
             case "provider-verify":
             case "provider-logout":
+            case "provider-session":
             case "sunnxt-login":
             case "sunnxt-logout":
                 return true;
@@ -200,9 +201,13 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
                 if (!p.ready()) {
                     return "error: " + p.brand() + " support is coming soon";
                 }
+                String session = value(intent, "session");
+                if (session == null || session.trim().isEmpty()) {
+                    return "error: no session; pipe its JSON object into provider-session";
+                }
                 try {
                     Map<String, String> values = new LinkedHashMap<>();
-                    JSONObject object = new JSONObject(value(intent, "session"));
+                    JSONObject object = new JSONObject(session);
                     for (Iterator<String> it = object.keys(); it.hasNext(); ) {
                         String key = it.next();
                         Object value = object.opt(key);
@@ -225,7 +230,7 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
                 return providerLogout(c, OttProviders.get(IptvSource.SUNNXT), IptvSource.SUNNXT);
             default:
                 return "error: unknown op " + op + "; use add, update, remove, refresh, list, uas, providers,"
-                        + " provider-login, provider-otp, provider-verify or provider-logout";
+                        + " provider-login, provider-otp, provider-verify, provider-logout or provider-session";
         }
     }
 
@@ -298,6 +303,9 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
         }
         if (message.contains("://")) {
             return "the server could not be reached";
+        }
+        if (OttProviders.personal(message)) {
+            return "the provider refused the request";
         }
         for (String secret : secrets) {
             if (secret != null && !secret.isEmpty() && message.contains(secret)) {
@@ -479,6 +487,16 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
         return mac.length() < 5 ? "••" : "••:" + mac.substring(mac.length() - 5);
     }
 
+    /** ••3210 or a•••@gmail.com: a provider account (phone, subscriber id or email) told apart, not copied. */
+    static String maskedAccount(String account) {
+        String a = account.trim();
+        int at = a.indexOf('@');
+        if (at > 0) {
+            return a.charAt(0) + "•••" + a.substring(at);
+        }
+        return a.length() <= 4 ? "••" : "••" + a.substring(a.length() - 4);
+    }
+
     /** The URL without its query, which often holds a login or token. */
     static String shownUrl(String url) {
         int query = url.indexOf('?');
@@ -552,7 +570,7 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
                 .append(source.enabled ? "on" : "off").append("  ").append(source.label()).append("  ")
                 .append(IptvStore.status(c, source.id));
         if (source.isProvider()) {
-            line.append("\n    account=").append(source.username.isEmpty() ? "(none)" : source.username);
+            line.append("\n    account=").append(source.username.isEmpty() ? "(none)" : maskedAccount(source.username));
             if (!source.password.isEmpty()) {
                 line.append(" password=set");
             }
