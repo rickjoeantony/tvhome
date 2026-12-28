@@ -499,8 +499,16 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
 
     /** The URL without its query, which often holds a login or token. */
     static String shownUrl(String url) {
-        int query = url.indexOf('?');
-        return query < 0 ? url : url.substring(0, query) + "?…";
+        // A user:pass@ login and a #fragment can hold secrets as well.
+        String shown = url.replaceFirst("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#]*@", "$1•••@");
+        int cut = shown.length();
+        for (char c : new char[]{'?', '#'}) {
+            int at = shown.indexOf(c);
+            if (at >= 0 && at < cut) {
+                cut = at;
+            }
+        }
+        return cut == shown.length() ? shown : shown.substring(0, cut) + shown.charAt(cut) + "…";
     }
 
     private static String withScheme(String url) {

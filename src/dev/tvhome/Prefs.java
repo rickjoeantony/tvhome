@@ -56,7 +56,6 @@ final class Prefs {
 
     private static final String KEY_TIPS_SEEN = "tips_seen";
     private static final String KEY_RECENT_CHANNELS = "recent_channels";
-    private static final String KEY_SLEEP_DEADLINE = "sleep_deadline";
     private static final int MAX_RECENT_CHANNELS = 12;
 
     /** SharedPreferences files a backup carries: these settings, AppStore's and the favourite channels. */
@@ -211,15 +210,6 @@ final class Prefs {
             items.add(entry.getKey() + '@' + entry.getValue());
         }
         prefs(context).edit().putString(KEY_RECENT_CHANNELS, String.join(",", items)).apply();
-    }
-
-    /** When the sleep timer fires (System.currentTimeMillis()), or 0 when it's off. */
-    static long sleepDeadline(Context context) {
-        return getLong(prefs(context), KEY_SLEEP_DEADLINE, 0);
-    }
-
-    static void setSleepDeadline(Context context, long deadline) {
-        prefs(context).edit().putLong(KEY_SLEEP_DEADLINE, deadline).apply();
     }
 
     /** "large", "compact" or "hidden". */
