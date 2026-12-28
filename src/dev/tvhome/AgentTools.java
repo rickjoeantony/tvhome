@@ -88,8 +88,9 @@ final class AgentTools {
             + " press), enter, delete, tab, red, green, yellow, blue";
     private static final String[] MEDIA_ACTIONS = {"play", "pause", "play_pause", "stop", "next",
             "previous", "rewind", "fast_forward"};
-    private static final String NO_IPTV = "No IPTV sources are set up. The user adds M3U playlists, Xtream Codes"
-            + " accounts or Stalker portals in TV Home Settings > IPTV sources.";
+    private static final String NO_IPTV = "No IPTV sources or TV providers are set up. The user adds M3U"
+            + " playlists, Xtream Codes accounts or Stalker portals in TV Home Settings > IPTV sources, and"
+            + " signs in to TV providers in Settings > TV providers.";
     /** Channel names and groups come from the provider's playlist, which anyone can write. */
     private static final String IPTV_TEXT = "an IPTV playlist";
     private static final Pattern IPTV_SECRET = Pattern.compile(
@@ -249,8 +250,10 @@ final class AgentTools {
                 "group", param("string", "IPTV group (category), e.g. Tamil or Sports. Optional."),
                 "limit", param("integer", "Most channels to list, 1 to 200. Default 40.")));
         tools.add(tool("list_iptv_sources", "Lists the user's IPTV sources (M3U playlists, Xtream Codes"
-                        + " accounts, Stalker portals) with type, channel count and status. The user adds"
-                        + " and edits them in TV Home Settings > IPTV sources.",
+                        + " accounts, Stalker portals) and TV providers (SunNXT, JioTV, Tata Play, ZEE5,"
+                        + " JioHotstar) with type, channel count and status, never secrets. The user adds"
+                        + " and edits IPTV sources in TV Home Settings > IPTV sources and signs in to TV"
+                        + " providers in Settings > TV providers.",
                 required()));
         tools.add(tool("refresh_iptv", "Loads an IPTV source's channel list again from its server and says"
                         + " how many channels it has or why it failed. Can take a minute.",
@@ -1218,17 +1221,32 @@ final class AgentTools {
     }
 
     private String listIptvSources() {
-        List<IptvSource> sources = IptvStore.sources(context);
-        if (sources.isEmpty()) {
+        List<IptvSource> regular = new ArrayList<>();
+        for (IptvSource s : IptvStore.sources(context)) {
+            if (!s.isProvider()) {
+                regular.add(s);
+            }
+        }
+        int total = regular.size() + OttProviders.ALL.size();
+        if (total == 0) {
             return NO_IPTV;
         }
-        StringBuilder out = new StringBuilder(sources.size() + " IPTV sources\n");
-        for (IptvSource s : sources) {
+        StringBuilder out = new StringBuilder(total + " IPTV sources\n");
+        for (IptvSource s : regular) {
             String status = redact(IptvStore.status(context, s.id), s);
             out.append(sourceName(s)).append(" · ").append(typeName(s.type)).append(" · ")
                     .append(IptvStore.channels(context, s.id).size()).append(" channels")
                     .append(s.enabled ? "" : " · turned off").append(status.isEmpty() ? "" : " · " + status)
                     .append(" · id=").append(s.id).append('\n');
+        }
+        for (OttProvider p : OttProviders.ALL) {
+            IptvSource s = IptvStore.providerSource(context, p);
+            String status = redact(IptvStore.providerStatus(context, p), s);
+            out.append(p.brand()).append(" · TV provider · ")
+                    .append(IptvStore.channels(context, p.type()).size()).append(" channels")
+                    .append(s.enabled ? "" : " · turned off")
+                    .append(status.isEmpty() ? "" : " · " + status)
+                    .append(" · id=").append(p.type()).append('\n');
         }
         return out.toString().trim();
     }
@@ -1280,11 +1298,13 @@ final class AgentTools {
         }
         if (wanted.equalsIgnoreCase("all")) {
             for (IptvSource s : all) {
-                if (s.enabled) {
+                if (s.enabled && (!s.isProvider() || IptvStore.providerUsable(context, s))) {
                     out.add(s);
                 }
             }
-            return out.isEmpty() ? "Every IPTV source is turned off in TV Home Settings > IPTV sources." : null;
+            return out.isEmpty()
+                    ? "Every IPTV source is turned off and every TV provider is signed out; the user manages"
+                            + " them in TV Home Settings > IPTV sources and TV providers." : null;
         }
         IptvSource found = null;
         List<IptvSource> partial = new ArrayList<>();
@@ -1299,10 +1319,26 @@ final class AgentTools {
             found = partial.get(0);
         }
         if (found == null) {
+            OttProvider provider = OttProviders.find(wanted);
+            if (provider != null) {
+                if (!provider.ready()) {
+                    return provider.brand() + " support is coming soon.";
+                }
+                return provider.brand() + " isn't signed in; the user signs in in TV Home Settings > TV providers.";
+            }
             return "Error: no IPTV source \"" + wanted + "\". Sources: " + names(all) + ".";
         }
         if (!found.enabled) {
             return sourceName(found) + " is turned off in TV Home Settings > IPTV sources; the user can turn it on there.";
+        }
+        if (found.isProvider()) {
+            OttProvider provider = OttProviders.get(found.type);
+            if (provider != null && !provider.ready()) {
+                return provider.brand() + " support is coming soon.";
+            }
+            if (!IptvStore.providerUsable(context, found)) {
+                return sourceName(found) + " isn't signed in; the user signs in in TV Home Settings > TV providers.";
+            }
         }
         out.add(found);
         return null;
@@ -1358,6 +1394,9 @@ final class AgentTools {
     }
 
     private static String typeName(String type) {
+        if (OttProviders.get(type) != null) {
+            return "TV provider";
+        }
         return IptvSource.XTREAM.equals(type) ? "Xtream Codes" : IptvSource.STALKER.equals(type) ? "Stalker portal"
                 : "M3U playlist";
     }
@@ -1365,7 +1404,12 @@ final class AgentTools {
     /** IPTV status or error text without URLs, MAC addresses or the source's login: tool results go to the provider. */
     private static String redact(String text, IptvSource source) {
         String clean = IPTV_SECRET.matcher(text == null ? "" : text).replaceAll("(hidden)");
-        for (String secret : new String[]{source.username, source.password, source.mac}) {
+        List<String> secrets = new ArrayList<>();
+        secrets.add(source.username);
+        secrets.add(source.password);
+        secrets.add(source.mac);
+        secrets.addAll(source.session.values());
+        for (String secret : secrets) {
             if (secret != null && secret.length() >= 3) {
                 clean = clean.replace(secret, "(hidden)");
             }

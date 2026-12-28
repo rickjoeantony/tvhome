@@ -9,6 +9,7 @@ import android.util.Base64;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -24,24 +25,57 @@ import java.util.Map;
  *       --es name_b64 ... --es url_b64 ...
  *
  * op is add (a new source from the field extras, then loads its channels), update (id and the
- * fields to change), remove (id), refresh (id, or every enabled source), list or uas (the
- * User-Agent templates). A field is a string extra named as in FIELDS, or FIELD_b64 holding UTF-8
- * in base64, which survives both shells; id may be a source's name too. Answers with what
- * happened. Passwords never appear in the answer and MACs only by their last digits.
+ * fields to change), remove (id), refresh (id, or every enabled source), list, uas (the
+ * User-Agent templates), providers (status of every TV provider), provider-login NAME ACCOUNT
+ * PASSWORD, provider-otp NAME ACCOUNT [CODE], provider-verify NAME CODE, provider-logout NAME, or
+ * sunnxt-login and sunnxt-logout as aliases for the SunNXT provider. A field is a string extra
+ * named as in FIELDS, or FIELD_b64 holding UTF-8 in base64, which survives both shells; id may be
+ * a source's name too. Answers with what happened. Passwords, OTPs, tokens and provider session
+ * values never appear in the answer, and MACs only by their last digits.
  */
 public final class IptvConfigReceiver extends BroadcastReceiver {
 
     /** The fields a source has, as the script's set subcommand and Settings name them. */
     static final String[] FIELDS = {"type", "name", "url", "username", "password", "mac", "serial", "device_id",
             "device_id2", "signature", "ua", "user_agent", "referer", "origin", "headers", "epg_url", "player",
-            "enabled", "live_only", "derive_ids", "adult"};
+            "enabled", "live_only", "derive_ids", "adult", "languages"};
     static final String[] PLAYERS = {IptvSource.PLAYER_AUTO, IptvSource.PLAYER_BUILTIN, IptvSource.PLAYER_VLC,
             IptvSource.PLAYER_KODI};
 
     @Override
     public void onReceive(Context context, Intent intent) {
         String op = value(intent, "op");
-        setResultData(run(context, op == null ? "list" : op, intent));
+        String name = op == null ? "list" : op;
+        if (networkOp(name)) {
+            PendingResult pending = goAsync();
+            Context app = context.getApplicationContext();
+            new Thread(() -> {
+                String answer;
+                try {
+                    answer = run(app, name, intent);
+                } catch (RuntimeException e) {
+                    answer = "error: " + safeMessage(e);
+                }
+                pending.setResultData(answer);
+                pending.finish();
+            }, "iptv-config").start();
+            return;
+        }
+        setResultData(run(context.getApplicationContext(), name, intent));
+    }
+
+    private static boolean networkOp(String op) {
+        switch (op) {
+            case "provider-login":
+            case "provider-otp":
+            case "provider-verify":
+            case "provider-logout":
+            case "sunnxt-login":
+            case "sunnxt-logout":
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static String run(Context c, String op, Intent intent) {
@@ -120,9 +154,129 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
                 }
                 return list.toString();
             }
+            case "providers":
+                return providers(c);
+            case "provider-login": {
+                String provider = value(intent, "provider");
+                return providerLogin(c, OttProviders.find(provider), provider, value(intent, "account"),
+                        value(intent, "password"));
+            }
+            case "provider-otp": {
+                OttProvider p = OttProviders.find(value(intent, "provider"));
+                if (p == null) {
+                    return noProvider(value(intent, "provider"));
+                }
+                if (!p.ready()) {
+                    return "error: " + p.brand() + " support is coming soon";
+                }
+                String account = value(intent, "account");
+                String code = value(intent, "code");
+                if (code != null && !code.trim().isEmpty()) {
+                    return providerVerify(c, p, value(intent, "provider"), account, code);
+                }
+                try {
+                    IptvStore.providerSendOtp(c, p, account);
+                    return p.brand() + ": OTP sent";
+                } catch (IOException | RuntimeException e) {
+                    return "error: " + safeMessage(e, account, code);
+                }
+            }
+            case "provider-verify": {
+                String provider = value(intent, "provider");
+                return providerVerify(c, OttProviders.find(provider), provider, value(intent, "account"),
+                        value(intent, "code"));
+            }
+            case "provider-logout": {
+                String provider = value(intent, "provider");
+                return providerLogout(c, OttProviders.find(provider), provider);
+            }
+            case "sunnxt-login":
+                return providerLogin(c, OttProviders.get(IptvSource.SUNNXT), IptvSource.SUNNXT,
+                        value(intent, "account"), value(intent, "password"));
+            case "sunnxt-logout":
+                return providerLogout(c, OttProviders.get(IptvSource.SUNNXT), IptvSource.SUNNXT);
             default:
-                return "error: unknown op " + op + "; use add, update, remove, refresh, list or uas";
+                return "error: unknown op " + op + "; use add, update, remove, refresh, list, uas, providers,"
+                        + " provider-login, provider-otp, provider-verify or provider-logout";
         }
+    }
+
+    private static String providers(Context c) {
+        StringBuilder out = new StringBuilder();
+        for (OttProvider p : OttProviders.ALL) {
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            IptvSource source = IptvStore.providerSource(c, p);
+            out.append(p.type()).append("  ").append(p.brand()).append("  ")
+                    .append(IptvStore.providerStatus(c, p));
+            if (!source.languages.isEmpty()) {
+                out.append("  languages=").append(source.languages);
+            }
+        }
+        return out.toString();
+    }
+
+    private static String noProvider(String name) {
+        return "error: no TV provider " + name + "; providers lists them";
+    }
+
+    private static String providerLogin(Context c, OttProvider p, String provider, String account, String password) {
+        if (p == null) {
+            return noProvider(provider);
+        }
+        if (!p.ready()) {
+            return "error: " + p.brand() + " support is coming soon";
+        }
+        try {
+            IptvStore.providerLogin(c, p, account, password);
+            return p.brand() + ": signed in; loading channels";
+        } catch (IOException | RuntimeException e) {
+            return "error: " + safeMessage(e, password, account);
+        }
+    }
+
+    private static String providerVerify(Context c, OttProvider p, String provider, String account, String code) {
+        if (p == null) {
+            return noProvider(provider);
+        }
+        if (!p.ready()) {
+            return "error: " + p.brand() + " support is coming soon";
+        }
+        try {
+            IptvStore.providerVerifyOtp(c, p, account, code);
+            return p.brand() + ": signed in; loading channels";
+        } catch (IOException | RuntimeException e) {
+            return "error: " + safeMessage(e, code, account);
+        }
+    }
+
+    private static String providerLogout(Context c, OttProvider p, String provider) {
+        if (p == null) {
+            return noProvider(provider);
+        }
+        if (!p.ready()) {
+            return "error: " + p.brand() + " support is coming soon";
+        }
+        IptvStore.providerLogout(c, p);
+        return p.brand() + ": signed out";
+    }
+
+    /** No URL or secret ever comes back in an error answer. */
+    private static String safeMessage(Throwable e, String... secrets) {
+        String message = e.getMessage();
+        if (message == null || message.trim().isEmpty()) {
+            return e.getClass().getSimpleName();
+        }
+        if (message.contains("://")) {
+            return "the server could not be reached";
+        }
+        for (String secret : secrets) {
+            if (secret != null && !secret.isEmpty() && message.contains(secret)) {
+                return "the provider refused the request";
+            }
+        }
+        return message.trim();
     }
 
     /** Every field extra present, in FIELDS order; the first problem stops it. */
@@ -231,6 +385,23 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
             case "epg_url":
                 source.epgUrl = withScheme(text);
                 return null;
+            case "languages": {
+                OttProvider provider = OttProviders.get(source.type);
+                List<String> allowed = provider == null ? java.util.Collections.emptyList() : provider.languages();
+                Map<String, Boolean> picked = new LinkedHashMap<>();
+                for (String part : text.split(",")) {
+                    String lang = part.trim().toLowerCase(java.util.Locale.ROOT);
+                    if (lang.isEmpty()) {
+                        continue;
+                    }
+                    if (!allowed.isEmpty() && !allowed.contains(lang)) {
+                        return "no language " + lang + "; choose from " + String.join(" ", allowed);
+                    }
+                    picked.put(lang, Boolean.TRUE);
+                }
+                source.languages = String.join(",", picked.keySet());
+                return null;
+            }
             case "player":
                 for (String player : PLAYERS) {
                     if (player.equals(text)) {
@@ -351,8 +522,18 @@ public final class IptvConfigReceiver extends BroadcastReceiver {
     private static String describe(Context c, IptvSource source) {
         StringBuilder line = new StringBuilder(source.id).append("  ").append(source.type).append("  ")
                 .append(source.enabled ? "on" : "off").append("  ").append(source.label()).append("  ")
-                .append(IptvStore.status(c, source.id))
-                .append("\n    url=").append(shownUrl(source.url));
+                .append(IptvStore.status(c, source.id));
+        if (source.isProvider()) {
+            line.append("\n    account=").append(source.username.isEmpty() ? "(none)" : source.username);
+            if (!source.password.isEmpty()) {
+                line.append(" password=set");
+            }
+            if (!source.languages.isEmpty()) {
+                line.append(" languages=").append(source.languages);
+            }
+            return line.toString();
+        }
+        line.append("\n    url=").append(shownUrl(source.url));
         if (!source.username.isEmpty()) {
             line.append(" username=").append(source.username);
         }

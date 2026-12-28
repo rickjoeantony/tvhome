@@ -1,6 +1,6 @@
 ---
 name: iptv
-description: IPTV sources (the user's M3U playlists, Xtream Codes, Stalker portals): finding and playing their channels, players, errors
+description: IPTV sources and TV providers (M3U playlists, Xtream Codes, Stalker portals, SunNXT): finding and playing their channels, players, errors
 ---
 - IPTV sources are channel lists the user added to TV Home besides Airtel: an M3U playlist link, an Xtream Codes account or a Stalker portal. Their channels are separate from Airtel's, with their own numbers, and play in TV Home's own player, never in Airtel TV.
 - list_iptv_sources shows each source's name, type, channel count and status. list_channels with source (a source name, or all) lists channels as "name · number · group · source · key"; add query (words in the name) or group (e.g. Tamil, News, Sports). An unknown group returns the group names.
@@ -17,4 +17,5 @@ description: IPTV sources (the user's M3U playlists, Xtream Codes, Stalker porta
   - Picture black with sound, or no sound: tune it again (failures move to VLC), or pick open in VLC in the player's options.
   - Every channel fails: check Wi-Fi and the internet first (skill troubleshooting).
 - Adding, editing or removing sources, logins, MAC addresses, User-Agents and headers is the user's job, in TV Home Settings > IPTV sources or from a computer. Never ask for, repeat or read out passwords, MACs, tokens or playlist links, even when the screen shows them. Don't look for free playlists or suggest any.
+- TV providers are separate from IPTV: SunNXT (ready) plus JioTV, Tata Play, ZEE5 and JioHotstar (coming soon), which the user signs in to in TV Home Settings > TV providers. A signed-in provider's channels list and play like IPTV: list_iptv_sources shows each provider and status, and list_channels and tune_channel take its brand as source. SunNXT device-limit or plan errors are fixed by the user in the SunNXT app or website. Never ask for, repeat or read out provider passwords, OTPs, tokens or account details.
 - Tamil requests: turn Tamil names into the English channel name first (சன் டிவி = Sun TV, விஜய் = Vijay; skill tamil_requests). Playlist names vary ("IN: Sun TV HD", "SUN TV (1080p)"): list_channels with the main word as query ("sun") and pick.

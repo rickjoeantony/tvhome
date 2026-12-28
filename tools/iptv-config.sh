@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Sets up TV Home's IPTV sources from this computer (no typing URLs and passwords with the remote).
+# Sets up TV Home's IPTV sources and TV provider sign-ins from this computer.
 #   tools/iptv-config.sh add-m3u NAME URL [OPTIONS]
 #   tools/iptv-config.sh add-xtream NAME SERVER USER PASS [OPTIONS]
 #   tools/iptv-config.sh add-stalker NAME PORTAL MAC [--login USER PASS] [OPTIONS]
 #   tools/iptv-config.sh set ID FIELD VALUE   # ID or name; FIELD: name url username password mac serial
-#       device_id device_id2 signature ua user_agent referer origin headers epg_url player enabled live_only derive_ids adult
+#       device_id device_id2 signature ua user_agent referer origin headers epg_url player enabled live_only
+#       derive_ids adult languages
 #   tools/iptv-config.sh rm ID | ls | refresh [ID] | uas
+#   tools/iptv-config.sh providers | provider-login NAME ACCOUNT PASSWORD | provider-otp NAME ACCOUNT [CODE]
+#   tools/iptv-config.sh provider-verify NAME CODE | provider-logout NAME
+#   tools/iptv-config.sh sunnxt-login ACCOUNT PASSWORD | sunnxt-logout   (same as provider-* NAME=SunNXT)
 # OPTIONS: --ua TEMPLATE (uas lists them) or --ua-custom STRING, --referer URL, --origin URL,
 #   --header 'Name: value' (repeat it), --epg URL, --player auto|builtin|vlc|kodi, --all (keep films
 #   and series), --off (add it turned off); Stalker: --serial S --device-id ID --device-id2 ID --signature S
@@ -13,7 +17,7 @@ set -euo pipefail
 export ANDROID_SERIAL="${ANDROID_SERIAL:-192.168.1.2:5555}"
 R=dev.tvhome/.IptvConfigReceiver
 
-usage() { sed -n '2,11p' "$0"; exit 1; }
+usage() { sed -n '2,15p' "$0"; exit 1; }
 
 # Values travel as FIELD_b64, so &, |, ? and quotes in URLs and passwords survive both shells.
 args=()
@@ -86,6 +90,31 @@ case "${1:-}" in
         send --es op refresh ${args[@]+"${args[@]}"} ;;
     uas)
         send --es op uas ;;
+    providers)
+        send --es op providers ;;
+    provider-login)
+        [ $# -ge 4 ] || usage
+        field provider "$2"; field account "$3"; field password "$4"
+        send --es op provider-login "${args[@]}" ;;
+    provider-otp)
+        [ $# -ge 3 ] || usage
+        field provider "$2"; field account "$3"
+        [ -z "${4:-}" ] || field code "$4"
+        send --es op provider-otp "${args[@]}" ;;
+    provider-verify)
+        [ $# -ge 3 ] || usage
+        field provider "$2"
+        if [ $# -ge 4 ]; then field account "$3"; field code "$4"; else field code "$3"; fi
+        send --es op provider-verify "${args[@]}" ;;
+    provider-logout)
+        field provider "${2:?provider-logout NAME}"
+        send --es op provider-logout "${args[@]}" ;;
+    sunnxt-login)
+        [ $# -ge 3 ] || usage
+        field account "$2"; field password "$3"
+        send --es op sunnxt-login "${args[@]}" ;;
+    sunnxt-logout)
+        send --es op sunnxt-logout ;;
     *)
         usage ;;
 esac
