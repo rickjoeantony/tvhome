@@ -1145,7 +1145,10 @@ public class HomeActivity extends Activity {
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         channelNumber.setText(typed);
-        Channel channel = ChannelStore.peek(channelDigits.toString());
+        // Digits follow the default source, as the Live TV tile does.
+        IptvChannel iptv = defaultSourceChannel(channelDigits.toString());
+        Channel channel = iptv != null ? new Channel(iptv)
+                : ChannelBrowser.defaultSourceId(this).isEmpty() ? ChannelStore.peek(channelDigits.toString()) : null;
         String name = channel != null ? channel.name : "";
         channelName.setText(name);
         channelName.setVisibility(name.isEmpty() ? View.GONE : View.VISIBLE);
@@ -1167,9 +1170,36 @@ public class HomeActivity extends Activity {
     private void tuneTypedChannel() {
         String number = channelDigits.toString();
         clearChannelEntry();
-        if (!number.isEmpty()) {
-            AirtelTv.tune(this, ChannelStore.normalize(number)); // "0755" -> "755"
+        if (number.isEmpty()) {
+            return;
         }
+        String sourceId = ChannelBrowser.defaultSourceId(this);
+        if (sourceId.isEmpty()) {
+            AirtelTv.tune(this, ChannelStore.normalize(number)); // "0755" -> "755"
+            return;
+        }
+        IptvChannel channel = defaultSourceChannel(number);
+        if (channel != null) {
+            IptvPlayer.play(this, channel);
+        } else {
+            Toast.makeText(this, "No channel " + ChannelStore.normalize(number) + " in "
+                    + ChannelBrowser.sourceName(this, sourceId), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** The default source's channel with this number; null on Airtel TV or when there's none. */
+    private IptvChannel defaultSourceChannel(String number) {
+        String sourceId = ChannelBrowser.defaultSourceId(this);
+        if (sourceId.isEmpty()) {
+            return null;
+        }
+        String wanted = ChannelStore.normalize(number);
+        for (IptvChannel channel : IptvStore.channels(this, sourceId)) {
+            if (ChannelStore.normalize(channel.number).equals(wanted)) {
+                return channel;
+            }
+        }
+        return null;
     }
 
     private void clearChannelEntry() {
