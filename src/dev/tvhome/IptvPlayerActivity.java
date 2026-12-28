@@ -30,16 +30,20 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import androidx.media3.common.MimeTypes;
+
 import java.io.IOException;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,16 +54,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * The built-in IPTV player: MediaPlayer on a SurfaceView with the source's headers, and the TV
- * controls around it (channel banner, zapping, number entry, channel and group lists, options),
- * all on the D-pad. IptvPlayer.chain() picks the players to try; when MediaPlayer fails before the
- * first frame the stream is checked once (HTTP status, playlist or web page) and the next player in
- * the chain gets it, and a live stream that drops is reconnected a few times. Own task, released on
- * stop, so Home and the Airtel app get the decoder back.
+ * The built-in IPTV player on a SurfaceView: ExoPlayer with MediaPlayer as its fallback, the
+ * source's headers and DRM, and the TV controls around it (channel banner with the current guide
+ * entry, zapping, number entry, channel and group lists, options, a guide with catch-up playback,
+ * seek and pause), all on the D-pad. IptvPlayer.chain() picks the players to try; when the built-in
+ * engines fail before the first frame the stream is checked once (HTTP status, playlist or web
+ * page) and the next player in the chain gets it, and a live stream that drops is reconnected a
+ * few times. Own task, released on stop, so Home and the Airtel app get the decoder back.
  */
-public final class IptvPlayerActivity extends Activity implements SurfaceHolder.Callback {
+public final class IptvPlayerActivity extends Activity implements SurfaceHolder.Callback, Engine.Listener {
+
 
     static final String EXTRA_KEY = "key";
+    static final String EXTRA_CATCHUP_START = "catchup_start";
+    static final String EXTRA_CATCHUP_END = "catchup_end";
+    static final String EXTRA_CATCHUP_TITLE = "catchup_title";
     /** Set once the key was looked up off the main thread, so a missing channel is reported, not retried. */
     private static final String EXTRA_LOOKED_UP = "looked_up";
 
@@ -70,6 +79,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     /** No onPrepared by then is a failure (research-playback.md 1.8). */
     private static final long HLS_PREPARE_MS = 10_000;
     private static final long TS_PREPARE_MS = 12_000;
+    private static final long EXO_PREPARE_MS = 20_000;
+    private static final long CATCHUP_SKIP_MS = 10_000;
+    private static final long CATCHUP_FAST_SKIP_MS = 60_000;
     private static final long FIRST_FRAME_MS = 5000;
     /** A live TS rebuffer waits for 15 s of data before resuming; reconnecting is quicker. */
     private static final long TS_STALL_MS = 5000;
@@ -84,7 +96,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private static final int FIT = 0, FILL = 1, ZOOM = 2;
     private static final String[] ASPECTS = {"Fit", "Fill", "Zoom"};
     private static final String KEY_ASPECT = "aspect";
-    private static final int NONE = 0, CHANNELS = 1, GROUPS = 2, OPTIONS = 3;
+    private static final int NONE = 0, CHANNELS = 1, GROUPS = 2, OPTIONS = 3, GUIDE = 4;
     /** MediaPlayer error extras: status_t values from frameworks/av MediaErrors.h. */
     private static final int ERROR_IO = -1004, ERROR_MALFORMED = -1007, ERROR_UNSUPPORTED = -1010,
             ERROR_TIMED_OUT = -110;
@@ -109,10 +121,17 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private final Runnable endNumber = this::endNumber;
     private final Runnable hideBanner = () -> fadeOut(this.banner);
     private final Runnable hideDigits = () -> this.digitsView.setVisibility(View.GONE);
-    private final Runnable prepareTimeout = () -> builtinFailed(NO_CODE, false, "The stream didn't start in time");
+    private final Runnable prepareTimeout = this::onPrepareTimeout;
     private final Runnable firstFrameTimeout = this::noFirstFrame;
     private final Runnable stallTimeout = this::reconnect;
     private final StringBuilder digits = new StringBuilder();
+    private final Map<String, List<Programme>> programmeCache =
+            new LinkedHashMap<String, List<Programme>>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<Programme>> eldest) {
+                    return size() > 32;
+                }
+            };
 
     private Theme theme;
     private float dp;
@@ -146,7 +165,13 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private LinearLayout panel;
     private TextView panelTitle;
     private TextView panelSubtitle;
+    private LinearLayout guideTabs;
     private ListView list;
+    private LinearLayout catchupBar;
+    private TextView catchupTitle;
+    private TextView catchupTime;
+    private ProgressBar catchupProgress;
+    private TextView bannerBadge;
     private Rows rows;
     private int overlay = NONE;
 
@@ -163,7 +188,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     // Playback of current; generation changes with every tune and stop, so late results are dropped.
     private int generation;
-    private MediaPlayer player;
+    private Engine engine;
     private IptvStream stream;
     private IptvSource source;
     private long resolvedAt;
@@ -173,13 +198,43 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private int step;
     /** The first external player in the chain that isn't installed, for "needs Kodi". */
     private String missing;
-    /** {title, detail} of the built-in player's failure, shown if nothing else can play it. */
-    private String[] failure;
+    /** Why the built-in player failed, shown if nothing else can play it. */
+    private Engine.Failure failure;
+    /** The built-in engines already tried for this stream: ExoPlayer first, MediaPlayer next. */
+    private boolean triedExo;
+    private boolean triedMp;
+    /** The probe found a playlist or manifest at an extensionless URL: hint the engine's MIME type. */
+    private boolean forceHls;
+    private boolean forceDash;
+    private boolean pendingSurfaceRetry;
+    /** Set in catch-up: the programme being played from the guide; null for live TV. */
+    private Programme catchupProgramme;
+    /** Days of catch-up the channel offers, or 0. */
+    private int catchupDays;
+    /** Guide state for the overlay: selected day (0 today), programmes and load state. */
+    private int guideDay;
+    private List<Programme> guideProgrammes = Collections.emptyList();
+    private boolean guideLoading;
+    private String guideError;
+    /** Today's guide for the playing channel, for the banner's now and next and pause restart. */
+    private List<Programme> todayProgrammes = Collections.emptyList();
+    /** Live was paused and the card offers restarting the current programme from catch-up. */
+    private boolean pausedLiveCard;
+    private final Runnable catchupTick = new Runnable() {
+        @Override
+        public void run() {
+            updateCatchupBar();
+            if (catchupBar != null && catchupBar.getVisibility() == View.VISIBLE) {
+                handler.postDelayed(this, 500);
+            }
+        }
+    };
     private boolean deliberate;
     /** The tune that opened the activity: an external player then replaces it. */
     private boolean launchTune;
     private boolean surfaceReady;
     private boolean waitingForSurface;
+    private boolean catchupCapable;
     /** A new surface was asked for because setDisplay failed; failing again gives up. */
     private boolean renewingSurface;
     private boolean prepared;
@@ -309,7 +364,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             zap = new ArrayList<>(zap);
             zap.add(0, channel);
         }
-        tune(channel, true, true);
+        long catchupStart = intent.getLongExtra(EXTRA_CATCHUP_START, -1);
+        if (catchupStart >= 0) {
+            Programme programme = new Programme(intent.getStringExtra(EXTRA_CATCHUP_TITLE), "",
+                    catchupStart, intent.getLongExtra(EXTRA_CATCHUP_END, catchupStart), true, "");
+            beginPlayback(channel, true, true, programme);
+        } else {
+            beginPlayback(channel, true, true, null);
+        }
     }
 
     private List<IptvChannel> groupList(IptvChannel channel) {
@@ -324,12 +386,17 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         tune(channel, deliberate, false);
     }
 
-    /**
-     * Plays channel from the start of its chain. deliberate (a pick from a list, a number, the
-     * launch) opens an external player at once; a zap shows a card and waits for OK instead, so
-     * zapping past a VLC channel doesn't leave TV Home.
-     */
     private void tune(IptvChannel channel, boolean deliberate, boolean launch) {
+        beginPlayback(channel, deliberate, launch, null);
+    }
+
+    /**
+     * Plays channel from the start of its chain, live or (when programme is given) that catch-up
+     * programme. deliberate (a pick from a list, a number, the launch) opens an external player at
+     * once; a zap shows a card and waits for OK instead, so zapping past a VLC channel doesn't
+     * leave TV Home.
+     */
+    private void beginPlayback(IptvChannel channel, boolean deliberate, boolean launch, Programme programme) {
         handler.removeCallbacks(zapTune);
         handler.removeCallbacks(endNumber);
         pendingIndex = -1;
@@ -339,6 +406,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         current = channel;
         this.deliberate = deliberate;
         launchTune = launch;
+        catchupProgramme = programme;
         generation++;
         releasePlayer();
         stream = null;
@@ -353,6 +421,10 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         watched = false;
         probed = false;
         useWrapper = false;
+        forceHls = false;
+        forceDash = false;
+        pendingSurfaceRetry = false;
+        pausedLiveCard = false;
         pendingAction = null;
         handedOff = null;
         videoWidth = 0;
@@ -363,19 +435,33 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         shutter.setVisibility(View.VISIBLE);
         hideCard();
         showStatus("Tuning");
+        try {
+            catchupDays = Math.max(0, IptvStore.catchupDays(this, channel));
+        } catch (RuntimeException e) {
+            catchupDays = 0;
+        }
+        long today = dayStart(0);
+        todayProgrammes = cachedProgrammes(channel, today);
+        if (!todayProgrammes.isEmpty()) {
+            catchupCapable = true;
+        }
+        showCatchupBar(programme != null);
         showBanner(channel);
+        fetchTodayProgrammes(channel, generation, today);
         resolveAndPlay();
     }
 
     private void resolveAndPlay() {
         int gen = generation;
         IptvChannel channel = current;
+        Programme programme = catchupProgramme;
         Context app = getApplicationContext();
         background(() -> {
             IptvStream resolved = null;
             String error = null;
             try {
-                resolved = IptvStore.resolve(app, channel);
+                resolved = programme == null ? IptvStore.resolve(app, channel)
+                        : IptvStore.resolve(app, channel, programme.start, programme.end);
             } catch (IOException | RuntimeException e) {
                 error = e.getMessage();
             }
@@ -401,6 +487,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             chain = IptvPlayer.chain(this, resolved, source);
             step = 0;
         }
+        triedExo = false;
+        triedMp = false;
         playStep();
     }
 
@@ -422,7 +510,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             step++;
         }
         if (failure != null) {
-            fail(failure[0], failure[1] + (missing == null ? ""
+            fail(failure.title, failure.detail + (missing == null ? ""
                     : " " + ExternalPlayers.name(missing) + " may play it, but it is not installed."), true);
             return;
         }
@@ -440,7 +528,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         String name = ExternalPlayers.name(player);
         String reason = IptvPlayer.reason(stream);
-        String detail = reason != null ? "This channel needs " + name + " (" + reason + ")."
+        String detail = failure != null && failure.detail.contains("Widevine") ? failure.detail
+                : reason != null ? "This channel needs " + name + " (" + reason + ")."
                 : failure != null ? "TV Home's player couldn't play it." : "This channel plays best in " + name + ".";
         showCard("Plays in " + name, detail, "OK", "Open in " + name, "▲▼", "Other channels");
         pendingAction = () -> handOff(player);
@@ -457,12 +546,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return;
         }
         IptvChannel channel = current;
+        Programme programme = catchupProgramme;
         Context app = getApplicationContext();
         background(() -> {
             IptvStream resolved = null;
             String error = null;
             try {
-                resolved = IptvStore.resolve(app, channel);
+                resolved = programme == null ? IptvStore.resolve(app, channel)
+                        : IptvStore.resolve(app, channel, programme.start, programme.end);
             } catch (IOException | RuntimeException e) {
                 error = e.getMessage();
             }
@@ -506,6 +597,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     // --- Built-in player -------------------------------------------------------------------------
 
+    /** Starts the built-in player for stream: ExoPlayer first, MediaPlayer when Exo fails on format or decoder. */
     private void startBuiltin() {
         if (surface.getVisibility() != View.VISIBLE) {
             surface.setVisibility(View.VISIBLE);
@@ -516,92 +608,60 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         waitingForSurface = false;
         streamUsed = true;
-        hls = IptvPlayer.isHls(stream) || useWrapper;
-        Map<String, String> headers = playHeaders(stream);
-        String url = stream.url;
-        if (hls) {
-            headers.put("x-hide-urls-from-log", "1"); // HTTPLiveSource drops it; Xtream URLs carry passwords
-            if (!url.toLowerCase(Locale.ROOT).contains("m3u8")) {
-                wrapperUrl = LoopbackServer.wrapHls(stream);
-                if (wrapperUrl == null) {
-                    builtinFailed(ERROR_IO, false, "TV Home couldn't open its local playlist server");
-                    return;
-                }
-                url = wrapperUrl;
-            }
-        }
+        hls = IptvPlayer.isHls(stream) || useWrapper || forceHls;
         requestFocus();
-        MediaPlayer mp = new MediaPlayer();
-        player = mp;
+        boolean mediaPlayerFirst = "mp".equals(IptvPlayer.rememberedEngine(this, current.key()));
+        if (mediaPlayerFirst && !triedMp) {
+            triedMp = true;
+            startMediaPlayer();
+        } else if (!triedExo) {
+            triedExo = true;
+            startExo();
+        } else if (!triedMp) {
+            triedMp = true;
+            startMediaPlayer();
+        } else {
+            startExo();
+        }
+    }
+
+    private void startExo() {
         prepared = false;
-        mp.setAudioAttributes(ATTRIBUTES);
-        mp.setVolume(volume, volume);
-        mp.setOnPreparedListener(this::onPrepared);
-        mp.setOnInfoListener(this::onInfo);
-        mp.setOnErrorListener(this::onError);
-        mp.setOnCompletionListener(this::onCompletion);
-        mp.setOnVideoSizeChangedListener(this::onVideoSize);
-        mp.setOnTimedTextListener((p, text) -> {
-            if (p == player) {
-                subtitleView.setText(text == null ? "" : text.getText());
-            }
-        });
+        String mimeHint = forceDash ? MimeTypes.APPLICATION_MPD
+                : hls ? MimeTypes.APPLICATION_M3U8 : null;
+        ExoEngine exo;
         try {
-            mp.setDataSource(this, Uri.parse(url), headers);
-        } catch (IOException | RuntimeException e) {
-            builtinFailed(ERROR_IO, false, "The stream address is not valid");
-            return;
-        }
-        try {
-            mp.setDisplay(surface.getHolder());
-            renewingSurface = false;
+            exo = new ExoEngine(this, surface, stream, catchupProgramme != null, mimeHint, this);
         } catch (RuntimeException e) {
-            if (renewingSurface) {
-                renewingSurface = false;
-                builtinFailed(ERROR_IO, false, "Android's player couldn't use the screen");
-                return;
-            }
-            // Still tied to a media server that died: hiding the view gives a new surface.
-            renewingSurface = true;
-            player = null;
-            background(mp::release);
-            surface.setVisibility(View.GONE);
-            waitingForSurface = true;
-            handler.postDelayed(() -> surface.setVisibility(View.VISIBLE), 300);
+            builtinFailed(new Engine.Failure("Couldn't play " + title(current),
+                    "TV Home's player couldn't start.", true, false));
             return;
         }
-        try {
-            mp.prepareAsync();
-        } catch (IllegalStateException e) {
-            builtinFailed(ERROR_IO, false, "Android's player wouldn't start");
-            return;
+        engine = exo;
+        exo.setVolume(volume);
+        exo.start();
+        if (engine != exo) {
+            return; // setup failed synchronously and was handled
         }
-        handler.postDelayed(prepareTimeout, hls ? HLS_PREPARE_MS : TS_PREPARE_MS);
+        boolean slow = hls || IptvPlayer.isDash(stream) || IptvPlayer.isDrm(stream);
+        handler.postDelayed(prepareTimeout, slow ? EXO_PREPARE_MS : TS_PREPARE_MS);
         showStatus(played ? "Reconnecting" : "Connecting");
     }
 
-    /** The stream's headers, always with a User-Agent: MediaPlayer's own Dalvik one is often refused. */
-    private static Map<String, String> playHeaders(IptvStream stream) {
-        Map<String, String> headers = new LinkedHashMap<>(stream.headers);
-        if (IptvPlayer.header(headers, "User-Agent") == null) {
-            headers.put("User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
-        }
-        return headers;
+    private void startMediaPlayer() {
+        prepared = false;
+        MpEngine mp = new MpEngine();
+        engine = mp;
+        mp.start();
     }
 
-    private void onPrepared(MediaPlayer mp) {
-        if (mp != player) {
+    @Override
+    public void onEnginePrepared(Engine e) {
+        if (e != engine) {
             return;
         }
         prepared = true;
         handler.removeCallbacks(prepareTimeout);
-        // HLS lists only alternate renditions here, so a missing video track counts for TS and files.
-        if (!hls && !radio && !hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_VIDEO)
-                && hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_AUDIO)) {
-            builtinFailed(NO_CODE, true, "No picture: the video is probably HEVC");
-            return;
-        }
-        mp.start();
         if (radio) {
             started();
         } else {
@@ -609,64 +669,88 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
     }
 
-    private boolean onInfo(MediaPlayer mp, int what, int extra) {
-        if (mp != player) {
-            return false;
+    @Override
+    public void onEngineFirstFrame(Engine e) {
+        if (e != engine) {
+            return;
         }
-        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-            shutter.setVisibility(View.GONE);
-            started();
-        } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START && prepared) {
-            showStatus("Buffering");
-            handler.removeCallbacks(stallTimeout);
-            handler.postDelayed(stallTimeout, hls ? HLS_STALL_MS : TS_STALL_MS);
-        } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+        shutter.setVisibility(View.GONE);
+        started();
+    }
+
+    @Override
+    public void onEngineBuffering(Engine e, boolean buffering) {
+        if (e != engine) {
+            return;
+        }
+        if (buffering) {
+            if (prepared) {
+                showStatus("Buffering");
+                handler.removeCallbacks(stallTimeout);
+                handler.postDelayed(stallTimeout, hls || IptvPlayer.isDash(stream) ? HLS_STALL_MS : TS_STALL_MS);
+            }
+        } else {
             handler.removeCallbacks(stallTimeout);
             if (played) {
                 hideStatus();
             }
         }
-        return false;
     }
 
-    private boolean onError(MediaPlayer mp, int what, int extra) {
-        if (mp != player) {
-            return true;
-        }
-        if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
-            // The surface's buffer queue stays tied to the dead server; the next start makes a new one.
-            surface.setVisibility(View.GONE);
-            if (++serverDeaths >= 2) {
-                releasePlayer();
-                giveUp(NO_CODE, true, "This stream makes Android's media service crash");
-                return true;
-            }
-        }
-        if (played) {
-            reconnect();
-        } else if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
-            builtinFailed(extra, false, "Android's media service restarted");
-        } else {
-            builtinFailed(extra, extra == ERROR_MALFORMED || extra == ERROR_UNSUPPORTED, describe(extra));
-        }
-        return true;
-    }
-
-    private void onCompletion(MediaPlayer mp) {
-        if (mp != player) {
+    @Override
+    public void onEngineError(Engine e, Engine.Failure f) {
+        if (e != engine) {
             return;
         }
-        if (mp.getDuration() <= 0) {
-            reconnect(); // a live stream that ends has dropped
+        if (!played) {
+            if (e instanceof ExoEngine && f.fallback && !triedMp) {
+                triedMp = true;
+                releasePlayer();
+                startMediaPlayer();
+                return;
+            }
+            if (e instanceof MpEngine && f.fallback && !triedExo) {
+                triedExo = true;
+                releasePlayer();
+                startExo();
+                return;
+            }
+            releasePlayer();
+            giveUp(f);
+            return;
+        }
+        reconnect();
+    }
+
+    @Override
+    public void onEngineEnded(Engine e) {
+        if (e != engine) {
+            return;
+        }
+        if (e.isLive() && !isCatchup()) {
+            reconnect();
             return;
         }
         releasePlayer();
-        showCard("Finished", title(current), "OK", "Play again", "▲▼", "Other channels");
-        pendingAction = () -> tune(current, true);
+        hideCatchupBar();
+        if (isCatchup() && catchupProgramme != null) {
+            String programme = catchupProgramme.title.isEmpty() ? title(current) : catchupProgramme.title;
+            showCard("Finished", programme, "OK", "Play again", "▲▼", "Other channels");
+            pendingAction = () -> {
+                Programme replay = catchupProgramme;
+                if (replay != null) {
+                    beginPlayback(current, true, false, replay);
+                }
+            };
+        } else {
+            showCard("Finished", title(current), "OK", "Play again", "▲▼", "Other channels");
+            pendingAction = () -> tune(current, true);
+        }
     }
 
-    private void onVideoSize(MediaPlayer mp, int width, int height) {
-        if (mp != player) {
+    @Override
+    public void onEngineVideoSize(Engine e, int width, int height) {
+        if (e != engine) {
             return;
         }
         videoWidth = width;
@@ -675,6 +759,24 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         if (width > 0 && height > 0) {
             showRadio(false);
         }
+    }
+
+    @Override
+    public void onEngineTracks(Engine e) {
+        if (e != engine) {
+            return;
+        }
+        if (overlay == OPTIONS) {
+            refreshOptions();
+        }
+    }
+
+    @Override
+    public void onEngineSubtitle(Engine e, String text) {
+        if (e != engine) {
+            return;
+        }
+        subtitleView.setText(text == null ? "" : text);
     }
 
     /** The first frame (or, for radio, the start): playback is on. */
@@ -693,38 +795,50 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         if (!played) {
             played = true;
             IptvPlayer.remember(this, current.key(), IptvPlayer.BUILTIN);
+            IptvPlayer.rememberEngine(this, current.key(),
+                    engine instanceof MpEngine ? "mp" : "exo");
             noteWatched();
         }
+        pausedLiveCard = false;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (isCatchup()) {
+            showCatchupBar(true);
+        }
+    }
+
+    /** The stream's headers, always with a User-Agent: MediaPlayer's own Dalvik one is often refused. */
+    private static Map<String, String> playHeaders(IptvStream stream) {
+        Map<String, String> headers = new LinkedHashMap<>(stream.headers);
+        if (IptvPlayer.header(headers, "User-Agent") == null) {
+            headers.put("User-Agent", UserAgents.forTemplate(UserAgents.DEFAULT, null));
+        }
+        return headers;
     }
 
     private void noFirstFrame() {
-        MediaPlayer mp = player;
-        if (mp == null) {
+        Engine e = engine;
+        if (e == null) {
             return;
         }
-        boolean playing;
-        try {
-            playing = mp.isPlaying() && mp.getCurrentPosition() > 0;
-        } catch (IllegalStateException e) {
-            playing = false;
-        }
+        boolean playing = e.isPlaying() && e.position() > 0;
         if (playing && videoWidth == 0) {
             // Sound but no picture: HEVC in TS, or a radio stream not marked as one.
-            builtinFailed(NO_CODE, true, "No picture: the video is probably HEVC");
+            builtinFailed(new Engine.Failure("Couldn't play " + title(current),
+                    "No picture: the video is probably HEVC.", true, false));
         } else {
-            builtinFailed(NO_CODE, false, "No picture in time");
+            builtinFailed(new Engine.Failure("Couldn't play " + title(current),
+                    "No picture in time.", false, false));
         }
     }
 
-    /** MediaPlayer failed: a channel that has played reconnects, one that never started gives up. */
-    private void builtinFailed(int extra, boolean certain, String why) {
+    /** The built-in engine failed: a channel that has played reconnects, one that never started gives up. */
+    private void builtinFailed(Engine.Failure f) {
         releasePlayer();
         if (played) {
             reconnect();
             return;
         }
-        giveUp(extra, certain, why);
+        giveUp(f);
     }
 
     /**
@@ -732,18 +846,18 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
      * HTTP error, a web page, a playlist at a URL without "m3u8", fMP4 or DASH); then the next
      * player in the chain gets it. Stalker links are never fetched twice.
      */
-    private void giveUp(int extra, boolean certain, String why) {
-        failure = new String[]{"Couldn't play " + title(current), why + (extra == NO_CODE ? "." : " (error " + extra + ").")};
-        if (!probed && ExternalPlayers.isHttp(stream.url) && !isStalker()) {
+    private void giveUp(Engine.Failure f) {
+        failure = f;
+        if (!probed && !f.skipProbe && ExternalPlayers.isHttp(stream.url) && !isStalker()) {
             probed = true;
             showStatus("Checking the stream");
-            probe(extra, certain);
+            probe();
             return;
         }
-        next(certain);
+        next(f.certain);
     }
 
-    private void probe(int extra, boolean certain) {
+    private void probe() {
         int gen = generation;
         IptvStream checked = stream;
         background(() -> {
@@ -768,13 +882,13 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             String message = error;
             handler.post(() -> {
                 if (gen == generation) {
-                    onProbe(result, body, message, extra, certain);
+                    onProbe(result, body, message);
                 }
             });
         });
     }
 
-    private void onProbe(LoopbackServer.Fetched fetched, String body, String error, int extra, boolean certain) {
+    private void onProbe(LoopbackServer.Fetched fetched, String body, String error) {
         if (fetched == null) {
             fail("Couldn't reach the server", TextUtils.isEmpty(error) ? "No answer." : error, true);
             return;
@@ -791,24 +905,37 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 chain = Collections.singletonList(IptvPlayer.KODI);
                 step = 0;
                 IptvPlayer.remember(this, current.key(), IptvPlayer.KODI);
-                failure = new String[]{"This channel needs Kodi (DRM)", "Its HLS stream is encrypted with DRM."};
+                failure = new Engine.Failure("This channel needs Kodi (DRM)",
+                        "Its HLS stream is encrypted with DRM.", true, false, true);
                 playStep();
                 return;
             }
-            if (lower.contains("#ext-x-map")) {
-                failure[1] = "Its HLS stream uses fMP4 segments, which Android's player can't read.";
+            if (lower.contains("#ext-x-map") && triedExo && triedMp) {
+                failure = new Engine.Failure("Couldn't play " + title(current),
+                        "Its HLS stream uses fMP4 segments, which Android's player can't read.", true, false, true);
                 next(true);
                 return;
             }
-            if (!hls) {
-                useWrapper = true; // a playlist at a URL without "m3u8": MediaPlayer needs the wrapper
+            if (!hls && !forceHls) {
+                forceHls = true;
+                useWrapper = true;
+                triedExo = false;
+                triedMp = false;
                 startBuiltin();
                 return;
             }
-            next(certain);
+            next(failure.certain);
             return;
         }
         if (lower.contains("<mpd")) {
+            if (!forceDash) {
+                forceDash = true;
+                triedExo = false;
+                triedMp = false;
+                useWrapper = false;
+                startBuiltin();
+                return;
+            }
             chain = Arrays.asList(IptvPlayer.KODI, IptvPlayer.VLC);
             step = 0;
             IptvPlayer.remember(this, current.key(), IptvPlayer.KODI);
@@ -824,7 +951,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             fail("Couldn't play: the server sent nothing", "The channel may be offline.", true);
             return;
         }
-        next(certain);
+        next(failure.certain);
     }
 
     private static String firstVariant(String playlist) {
@@ -869,17 +996,21 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }, 1000L << (reconnects - 1));
     }
 
-    /** Ends the built-in player, if any. release() can block on a stuck connection: off the main thread. */
+    /** Ends the built-in engine, if any. MediaPlayer's release can block on a stuck connection. */
     private void releasePlayer() {
         handler.removeCallbacks(prepareTimeout);
         handler.removeCallbacks(firstFrameTimeout);
         handler.removeCallbacks(stallTimeout);
         waitingForSurface = false;
         prepared = false;
-        MediaPlayer mp = player;
-        player = null;
-        if (mp != null) {
-            background(mp::release);
+        Engine e = engine;
+        engine = null;
+        if (e != null) {
+            if (e.releaseOnMainThread()) {
+                e.release();
+            } else {
+                background(e::release);
+            }
         }
         if (wrapperUrl != null) {
             LoopbackServer.revoke(wrapperUrl);
@@ -890,12 +1021,343 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
     }
 
+    /** MediaPlayer as the built-in fallback engine, with the old play/pause, tracks and timeouts. */
+    private final class MpEngine implements Engine {
+        private MediaPlayer mp;
+        private boolean released;
+        private boolean paused;
+
+        @Override
+        public void start() {
+            Map<String, String> headers = playHeaders(stream);
+            String url = stream.url;
+            if (hls && !url.toLowerCase(Locale.ROOT).contains("m3u8")) {
+                wrapperUrl = LoopbackServer.wrapHls(stream);
+                if (wrapperUrl == null) {
+                    onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                            "TV Home couldn't open its local playlist server.", true, false));
+                    return;
+                }
+                url = wrapperUrl;
+            }
+            MediaPlayer mp = new MediaPlayer();
+            this.mp = mp;
+            prepared = false;
+            mp.setAudioAttributes(ATTRIBUTES);
+            mp.setVolume(volume, volume);
+            mp.setOnPreparedListener(this::onPrepared);
+            mp.setOnInfoListener(this::onInfo);
+            mp.setOnErrorListener(this::onError);
+            mp.setOnCompletionListener(this::onCompletion);
+            mp.setOnVideoSizeChangedListener(this::onVideoSize);
+            mp.setOnTimedTextListener((p, text) -> {
+                if (p == this.mp) {
+                    onEngineSubtitle(MpEngine.this, text == null ? "" : text.getText());
+                }
+            });
+            try {
+                mp.setDataSource(IptvPlayerActivity.this, Uri.parse(url), headers);
+            } catch (IOException | RuntimeException e) {
+                onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                        "The stream address is not valid.", true, false));
+                return;
+            }
+            try {
+                mp.setDisplay(surface.getHolder());
+                renewingSurface = false;
+            } catch (RuntimeException e) {
+                if (renewingSurface) {
+                    renewingSurface = false;
+                    onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                            "Android's player couldn't use the screen.", true, false));
+                    return;
+                }
+                // Still tied to a media server that died: hiding the view gives a new surface.
+                renewingSurface = true;
+                this.mp = null;
+                background(mp::release);
+                surface.setVisibility(View.GONE);
+                waitingForSurface = true;
+                pendingSurfaceRetry = true;
+                if (engine == this) {
+                    engine = null;
+                }
+                handler.postDelayed(() -> surface.setVisibility(View.VISIBLE), 300);
+                return;
+            }
+            try {
+                mp.prepareAsync();
+            } catch (IllegalStateException e) {
+                onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                        "Android's player wouldn't start.", true, false));
+                return;
+            }
+            handler.postDelayed(prepareTimeout, hls ? HLS_PREPARE_MS : TS_PREPARE_MS);
+            showStatus(played ? "Reconnecting" : "Connecting");
+        }
+
+        private void onPrepared(MediaPlayer mp) {
+            if (mp != this.mp) {
+                return;
+            }
+            paused = false;
+            // HLS lists only alternate renditions here, so a missing video track counts for TS and files.
+            if (!hls && !radio && !hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_VIDEO)
+                    && hasTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_AUDIO)) {
+                onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                        "No picture: the video is probably HEVC.", true, true));
+                return;
+            }
+            mp.start();
+            onEnginePrepared(this);
+        }
+
+        private boolean onInfo(MediaPlayer mp, int what, int extra) {
+            if (mp != this.mp) {
+                return false;
+            }
+            if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                onEngineFirstFrame(this);
+            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                onEngineBuffering(this, true);
+            } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                onEngineBuffering(this, false);
+            }
+            return false;
+        }
+
+        private boolean onError(MediaPlayer mp, int what, int extra) {
+            if (mp != this.mp) {
+                return true;
+            }
+            if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
+                // The surface's buffer queue stays tied to the dead server; the next start makes a new one.
+                surface.setVisibility(View.GONE);
+                if (++serverDeaths >= 2) {
+                    onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                            "This stream makes Android's media service crash.", true, false));
+                    return true;
+                }
+            }
+            if (played) {
+                onEngineError(this, new Engine.Failure("Lost " + title(current),
+                        "The stream stopped and didn't come back.", false, false));
+                return true;
+            }
+            if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
+                onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                        "Android's media service restarted (error " + extra + ").", false, false));
+            } else {
+                boolean certain = extra == ERROR_MALFORMED || extra == ERROR_UNSUPPORTED;
+                onEngineError(this, new Engine.Failure("Couldn't play " + title(current),
+                        describe(extra) + " (error " + extra + ").", certain, certain));
+            }
+            return true;
+        }
+
+        private void onCompletion(MediaPlayer mp) {
+            if (mp != this.mp) {
+                return;
+            }
+            onEngineEnded(this);
+        }
+
+        private void onVideoSize(MediaPlayer mp, int width, int height) {
+            if (mp != this.mp) {
+                return;
+            }
+            onEngineVideoSize(this, width, height);
+        }
+
+        @Override
+        public void release() {
+            if (released) {
+                return;
+            }
+            released = true;
+            MediaPlayer mp = this.mp;
+            this.mp = null;
+            if (mp != null) {
+                mp.release();
+            }
+        }
+
+        @Override
+        public boolean releaseOnMainThread() {
+            return false;
+        }
+
+        @Override
+        public void detachSurface() {
+            if (mp != null) {
+                try {
+                    mp.setDisplay(null);
+                } catch (RuntimeException e) {
+                    // its media server is gone
+                }
+            }
+        }
+
+        @Override
+        public void setVolume(float volume) {
+            if (mp != null) {
+                try {
+                    mp.setVolume(volume, volume);
+                } catch (RuntimeException e) {
+                    // released
+                }
+            }
+        }
+
+        @Override
+        public boolean isPlaying() {
+            try {
+                return mp != null && mp.isPlaying();
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+
+        @Override
+        public boolean isPaused() {
+            return paused;
+        }
+
+        @Override
+        public void pause() {
+            paused = true;
+            if (mp != null) {
+                try {
+                    mp.pause();
+                } catch (RuntimeException e) {
+                    // not prepared after all
+                }
+            }
+        }
+
+        @Override
+        public void play() {
+            paused = false;
+            if (mp != null) {
+                try {
+                    mp.start();
+                } catch (RuntimeException e) {
+                    // not prepared after all
+                }
+            }
+        }
+
+        @Override
+        public long position() {
+            try {
+                return mp == null ? 0 : Math.max(0, mp.getCurrentPosition());
+            } catch (RuntimeException e) {
+                return 0;
+            }
+        }
+
+        @Override
+        public long duration() {
+            try {
+                long duration = mp == null ? -1 : mp.getDuration();
+                return duration > 0 ? duration : -1;
+            } catch (RuntimeException e) {
+                return -1;
+            }
+        }
+
+        @Override
+        public boolean isLive() {
+            return duration() <= 0;
+        }
+
+        @Override
+        public void seekTo(long positionMs) {
+            if (mp != null) {
+                try {
+                    mp.seekTo((int) Math.max(0, positionMs));
+                } catch (RuntimeException e) {
+                    // not seekable after all
+                }
+            }
+        }
+
+        @Override
+        public void setSpeed(float speed) {
+            // not used for MediaPlayer
+        }
+
+        @Override
+        public List<Track> tracks(int type) {
+            List<Track> out = new ArrayList<>();
+            MediaPlayer mp = this.mp;
+            if (mp == null) {
+                return out;
+            }
+            int wanted = type == AUDIO ? TrackInfo.MEDIA_TRACK_TYPE_AUDIO : TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT;
+            int selected = -1;
+            try {
+                selected = mp.getSelectedTrack(wanted);
+            } catch (RuntimeException e) {
+                selected = -1;
+            }
+            try {
+                TrackInfo[] infos = mp.getTrackInfo();
+                for (int i = 0; i < infos.length; i++) {
+                    if (infos[i] != null && infos[i].getTrackType() == wanted) {
+                        String language = infos[i].getLanguage();
+                        out.add(new Track(type, language == null ? "" : language, "", i == selected, i));
+                    }
+                }
+            } catch (RuntimeException e) {
+                out.clear();
+            }
+            return out;
+        }
+
+        @Override
+        public void selectTrack(int type, Track track) {
+            MediaPlayer mp = this.mp;
+            if (mp == null) {
+                return;
+            }
+            try {
+                if (type == AUDIO) {
+                    if (track != null) {
+                        mp.selectTrack((Integer) track.tag);
+                    }
+                    return;
+                }
+                int selected = -1;
+                try {
+                    selected = mp.getSelectedTrack(TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT);
+                } catch (RuntimeException e) {
+                    selected = -1;
+                }
+                if (selected >= 0 && (track == null || selected != (Integer) track.tag)) {
+                    mp.deselectTrack(selected);
+                }
+                if (track != null) {
+                    mp.selectTrack((Integer) track.tag);
+                } else {
+                    subtitleView.setText("");
+                }
+            } catch (RuntimeException e) {
+                // the stream changed under us
+            }
+        }
+    }
+
     private void fail(String title, String detail, boolean retry) {
         releasePlayer();
         hideStatus();
+        hideCatchupBar();
+        pausedLiveCard = false;
         if (retry) {
             showCard(title, detail, "OK", "Try again", "▲▼", "Other channels");
-            pendingAction = () -> tune(current, true);
+            pendingAction = catchupProgramme != null
+                    ? () -> beginPlayback(current, true, false, catchupProgramme)
+                    : () -> tune(current, true);
         } else {
             showCard(title, detail, "▲▼", "Other channels", "Back", "Close");
             pendingAction = null;
@@ -990,8 +1452,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         volume = change == AudioManager.AUDIOFOCUS_GAIN ? 1f
                 : change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ? 0.2f : 0f;
-        if (player != null) {
-            player.setVolume(volume, volume);
+        if (engine != null) {
+            engine.setVolume(volume);
         }
     }
 
@@ -1017,7 +1479,13 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     public void surfaceCreated(SurfaceHolder holder) {
         surfaceReady = true;
         if (waitingForSurface && stream != null) {
-            startBuiltin();
+            if (pendingSurfaceRetry) {
+                pendingSurfaceRetry = false;
+                triedMp = true;
+                startMediaPlayer();
+            } else {
+                startBuiltin();
+            }
         }
     }
 
@@ -1028,12 +1496,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
-        if (player != null) {
-            try {
-                player.setDisplay(null);
-            } catch (RuntimeException e) {
-                // its media server is gone
-            }
+        if (engine != null) {
+            engine.detachSurface();
         }
     }
 
@@ -1120,6 +1584,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             }
             return true;
         }
+        if (overlay == NONE && isCatchup()
+                && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            if (down) {
+                long step = event.getRepeatCount() >= 3 ? CATCHUP_FAST_SKIP_MS : CATCHUP_SKIP_MS;
+                seekCatchup(code == KeyEvent.KEYCODE_DPAD_RIGHT ? step : -step);
+            }
+            return true;
+        }
         if (overlay != NONE) {
             return overlayKey(event) || super.dispatchKeyEvent(event);
         }
@@ -1163,6 +1635,10 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return true;
         }
         boolean left = code == KeyEvent.KEYCODE_DPAD_LEFT;
+        if (overlay == GUIDE) {
+            cycleGuideDay(left ? -1 : 1);
+            return true;
+        }
         if (overlay == CHANNELS && left) {
             showGroups();
         } else if (overlay == GROUPS && !left) {
@@ -1199,6 +1675,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             Runnable action = pendingAction;
             pendingAction = null;
             action.run();
+        } else if (isCatchup()) {
+            toggleCatchupPause();
         } else {
             showZapList();
         }
@@ -1223,7 +1701,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         pendingIndex = -1;
         if (at >= 0 && at < zap.size()) {
             IptvChannel next = zap.get(at);
-            if (current != null && next.key().equals(current.key()) && (player != null || handedOff != null)) {
+            if (current != null && next.key().equals(current.key()) && (engine != null || handedOff != null)) {
                 showBanner(current);
                 return;
             }
@@ -1232,22 +1710,58 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     }
 
     private void playPause(int code) {
-        MediaPlayer mp = player;
-        boolean playing = mp != null && prepared && mp.isPlaying();
+        Engine e = engine;
+        boolean playing = e != null && prepared && e.isPlaying();
         boolean play = code == KeyEvent.KEYCODE_MEDIA_PLAY || (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && !playing);
-        if (mp != null && prepared && mp.getDuration() > 0) {
-            if (play) {
-                mp.start();
-            } else {
-                mp.pause();
+        if (isCatchup()) {
+            if (e != null && prepared) {
+                if (play) {
+                    e.play();
+                } else {
+                    e.pause();
+                }
+                updateCatchupBar();
             }
-        } else if (!play && mp != null) {
+            return;
+        }
+        if (e != null && prepared && !e.isLive() && e.duration() > 0) {
+            if (play) {
+                e.play();
+            } else {
+                e.pause();
+                showCard("Paused", title(current), "OK", "Play", "▲▼", "Other channels");
+                pendingAction = () -> {
+                    hideCard();
+                    if (engine != null) {
+                        engine.play();
+                    }
+                };
+            }
+            return;
+        }
+        if (!play && e != null) {
             // Live: pausing would make the server drop the connection, so stop and start again.
+            Programme now = catchupCapable ? currentProgramme() : null;
             generation++;
             releasePlayer();
-            showCard("Stopped", title(current), "OK", "Play", "▲▼", "Other channels");
-            pendingAction = () -> tune(current, true);
-        } else if (play && mp == null && pendingAction != null) {
+            hideCatchupBar();
+            if (now != null) {
+                pausedLiveCard = true;
+                showCard("Paused", now.title.isEmpty() ? title(current) : now.title,
+                        "OK", "Restart this programme", "▲▼", "Other channels", "MENU", "Go live");
+                pendingAction = () -> beginPlayback(current, true, false, now);
+            } else {
+                showCard("Stopped", title(current), "OK", "Play", "▲▼", "Other channels");
+                pendingAction = () -> tune(current, true);
+            }
+            return;
+        }
+        if (play && e == null && pausedLiveCard && current != null) {
+            pausedLiveCard = false;
+            tune(current, true);
+            return;
+        }
+        if (play && e == null && pendingAction != null) {
             ok();
         }
     }
@@ -1316,6 +1830,361 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         return -1;
     }
 
+    // --- Catch-up and guide ---------------------------------------------------------------------
+
+    private boolean isCatchup() {
+        return catchupProgramme != null;
+    }
+
+    private void onPrepareTimeout() {
+        if (engine != null) {
+            builtinFailed(new Engine.Failure("Couldn't play " + title(current),
+                    "The stream didn't start in time.", false, false));
+        }
+    }
+
+    /** Local midnight of the day daysAgo before today. */
+    private static long dayStart(int daysAgo) {
+        Calendar day = Calendar.getInstance();
+        day.set(Calendar.HOUR_OF_DAY, 0);
+        day.set(Calendar.MINUTE, 0);
+        day.set(Calendar.SECOND, 0);
+        day.set(Calendar.MILLISECOND, 0);
+        day.add(Calendar.DAY_OF_YEAR, -daysAgo);
+        return day.getTimeInMillis();
+    }
+
+    private static String dayLabel(int daysAgo) {
+        if (daysAgo == 0) {
+            return "Today";
+        }
+        if (daysAgo == 1) {
+            return "Yesterday";
+        }
+        return daysAgo + " days ago";
+    }
+
+    /** "m:ss" or "h:mm:ss" for a playback position. */
+    private static String clock(long millis) {
+        long total = Math.max(0, millis) / 1000;
+        long hours = total / 3600;
+        long minutes = (total % 3600) / 60;
+        long seconds = total % 60;
+        if (hours > 0) {
+            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds);
+        }
+        return String.format(Locale.ROOT, "%d:%02d", minutes, seconds);
+    }
+
+    private static String timeOfDay(long millis) {
+        Calendar time = Calendar.getInstance();
+        time.setTimeInMillis(millis);
+        return String.format(Locale.ROOT, "%02d:%02d",
+                time.get(Calendar.HOUR_OF_DAY), time.get(Calendar.MINUTE));
+    }
+
+    private static String cacheKey(IptvChannel channel, long dayStart) {
+        return channel.key() + "|" + dayStart;
+    }
+
+    private List<Programme> cachedOrNull(IptvChannel channel, long dayStart) {
+        return programmeCache.get(cacheKey(channel, dayStart));
+    }
+
+    private List<Programme> cachedProgrammes(IptvChannel channel, long dayStart) {
+        List<Programme> cached = cachedOrNull(channel, dayStart);
+        return cached == null ? Collections.emptyList() : cached;
+    }
+
+    private void cacheProgrammes(IptvChannel channel, long dayStart, List<Programme> programmes) {
+        programmeCache.put(cacheKey(channel, dayStart),
+                Collections.unmodifiableList(new ArrayList<>(programmes)));
+    }
+
+    /** Loads today's guide for channel in the background; updates the banner, pause and guide when it lands. */
+    private void fetchTodayProgrammes(IptvChannel channel, int gen, long today) {
+        List<Programme> cached = cachedOrNull(channel, today);
+        if (cached != null) {
+            todayProgrammes = cached;
+            catchupCapable = !cached.isEmpty() || catchupDays > 0;
+            refreshBannerFor(channel);
+            return;
+        }
+        Context app = getApplicationContext();
+        background(() -> {
+            List<Programme> loaded = null;
+            String error = null;
+            try {
+                loaded = IptvStore.programmes(app, channel, today);
+            } catch (IOException | RuntimeException e) {
+                error = e.getMessage();
+            }
+            List<Programme> result = loaded;
+            String message = error;
+            handler.post(() -> {
+                if (gen != generation) {
+                    return;
+                }
+                List<Programme> programmes = result == null
+                        ? Collections.emptyList() : new ArrayList<>(result);
+                if (result != null) {
+                    cacheProgrammes(channel, today, programmes);
+                }
+                todayProgrammes = programmes;
+                catchupCapable = !programmes.isEmpty() || catchupDays > 0;
+                refreshBannerFor(channel);
+                if (overlay == GUIDE && guideDay == 0 && guideLoading) {
+                    guideProgrammes = programmes;
+                    guideLoading = false;
+                    guideError = result == null
+                            ? (TextUtils.isEmpty(message) ? "Couldn't load the guide." : message) : null;
+                    updateGuidePanel();
+                }
+            });
+        });
+    }
+
+    private void refreshBannerFor(IptvChannel channel) {
+        if (channel == null || current == null || !channel.key().equals(current.key())) {
+            return;
+        }
+        if (banner.getVisibility() == View.VISIBLE) {
+            updateBannerBadge(channel);
+            updateBannerDetails(channel);
+        }
+    }
+
+    private Programme currentProgramme() {
+        long now = System.currentTimeMillis();
+        for (Programme p : todayProgrammes) {
+            if (p.live(now)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private Programme nextProgramme() {
+        long now = System.currentTimeMillis();
+        for (Programme p : todayProgrammes) {
+            if (p.start > now) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private void showCatchupBar(boolean show) {
+        if (catchupBar == null) {
+            return;
+        }
+        handler.removeCallbacks(catchupTick);
+        if (!show || !isCatchup() || catchupProgramme == null || overlay != NONE) {
+            catchupBar.setVisibility(View.GONE);
+            return;
+        }
+        String name = catchupProgramme.title.isEmpty() ? title(current) : catchupProgramme.title;
+        catchupTitle.setText(name);
+        catchupBar.setVisibility(View.VISIBLE);
+        updateCatchupBar();
+        handler.postDelayed(catchupTick, 500);
+    }
+
+    private void hideCatchupBar() {
+        handler.removeCallbacks(catchupTick);
+        if (catchupBar != null) {
+            catchupBar.setVisibility(View.GONE);
+        }
+    }
+
+    private void updateCatchupBar() {
+        if (catchupBar == null || catchupProgramme == null || catchupBar.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        long total = catchupDuration();
+        long at = Math.max(0, catchupPosition());
+        if (total > 0) {
+            at = Math.min(at, total);
+        }
+        String paused = engine != null && prepared && engine.isPaused() ? "Paused  ·  " : "";
+        catchupTime.setText(paused + clock(at) + " / " + clock(total));
+        int progress = total > 0 ? (int) Math.min(1000, at * 1000 / total) : 0;
+        catchupProgress.setProgress(progress);
+    }
+
+    private long catchupDuration() {
+        if (catchupProgramme == null) {
+            return 0;
+        }
+        long whole = Math.max(0, catchupProgramme.end - catchupProgramme.start);
+        if (engine != null) {
+            long duration = engine.duration();
+            if (duration > 0) {
+                return duration;
+            }
+        }
+        return whole;
+    }
+
+    private long catchupPosition() {
+        return engine == null ? 0 : Math.max(0, engine.position());
+    }
+
+    private void seekCatchup(long delta) {
+        Engine e = engine;
+        if (e == null || !prepared) {
+            return;
+        }
+        long total = catchupDuration();
+        long target = catchupPosition() + delta;
+        target = Math.max(0, total > 0 ? Math.min(total, target) : target);
+        e.seekTo(target);
+        updateCatchupBar();
+    }
+
+    private void toggleCatchupPause() {
+        Engine e = engine;
+        if (e == null || !prepared) {
+            return;
+        }
+        if (e.isPaused()) {
+            e.play();
+        } else {
+            e.pause();
+        }
+        updateCatchupBar();
+    }
+
+    private void goLive() {
+        if (current == null) {
+            return;
+        }
+        pausedLiveCard = false;
+        closeOverlay();
+        hideCard();
+        beginPlayback(current, true, false, null);
+    }
+
+    private void showGuide() {
+        if (current == null) {
+            return;
+        }
+        overlay = GUIDE;
+        panelTitle.setText(title(current));
+        loadGuide(0);
+        openPanel(Gravity.START, 0);
+    }
+
+    /** Shows the guide for day (0 today, up to catchupDays back), loading it off the main thread. */
+    private void loadGuide(int day) {
+        if (current == null) {
+            return;
+        }
+        guideDay = Math.max(0, Math.min(Math.max(0, catchupDays), day));
+        renderGuideTabs();
+        long start = dayStart(guideDay);
+        List<Programme> cached = cachedOrNull(current, start);
+        if (cached == null && guideDay == 0 && !todayProgrammes.isEmpty()) {
+            cached = todayProgrammes;
+        }
+        if (cached != null) {
+            guideProgrammes = cached;
+            guideLoading = false;
+            guideError = null;
+            updateGuidePanel();
+            return;
+        }
+        guideProgrammes = Collections.emptyList();
+        guideLoading = true;
+        guideError = null;
+        updateGuidePanel();
+        int gen = generation;
+        int dayAt = guideDay;
+        IptvChannel channel = current;
+        Context app = getApplicationContext();
+        background(() -> {
+            List<Programme> loaded = null;
+            String error = null;
+            try {
+                loaded = IptvStore.programmes(app, channel, start);
+            } catch (IOException | RuntimeException e) {
+                error = e.getMessage();
+            }
+            List<Programme> result = loaded;
+            String message = error;
+            handler.post(() -> {
+                if (gen != generation) {
+                    return;
+                }
+                if (result != null) {
+                    cacheProgrammes(channel, start, result);
+                }
+                if (overlay == GUIDE && guideDay == dayAt) {
+                    guideProgrammes = result == null ? Collections.emptyList() : result;
+                    guideLoading = false;
+                    guideError = result == null
+                            ? (TextUtils.isEmpty(message) ? "Couldn't load the guide." : message) : null;
+                    updateGuidePanel();
+                }
+                if (dayAt == 0) {
+                    todayProgrammes = result == null ? Collections.emptyList() : result;
+                    catchupCapable = !todayProgrammes.isEmpty() || catchupDays > 0;
+                    refreshBannerFor(channel);
+                }
+            });
+        });
+    }
+
+    private void updateGuidePanel() {
+        if (overlay != GUIDE) {
+            return;
+        }
+        panelSubtitle.setText(guideSubtitle());
+        rows.notifyDataSetChanged();
+    }
+
+    private String guideSubtitle() {
+        StringBuilder out = new StringBuilder(dayLabel(guideDay));
+        if (guideLoading) {
+            out.append("  ·  Loading…");
+        } else if (guideError != null) {
+            out.append("  ·  ").append(guideError);
+        } else {
+            int count = guideProgrammes.size();
+            out.append("  ·  ").append(count).append(count == 1 ? " programme" : " programmes");
+        }
+        return out.toString();
+    }
+
+    private void renderGuideTabs() {
+        if (guideTabs == null) {
+            return;
+        }
+        guideTabs.removeAllViews();
+        int days = Math.max(0, catchupDays);
+        for (int day = 0; day <= days; day++) {
+            boolean chosen = day == guideDay;
+            TextView tab = text(dayLabel(day), 12, chosen ? theme.onAccent : theme.textSecondary,
+                    chosen ? MEDIUM : Typeface.DEFAULT);
+            tab.setPadding(px(10), px(5), px(10), px(5));
+            if (chosen) {
+                tab.setBackground(rounded(theme.accent, Math.min(theme.cornerRadiusDp, 10)));
+            }
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
+            if (day > 0) {
+                params.leftMargin = px(6);
+            }
+            guideTabs.addView(tab, params);
+        }
+    }
+
+    private void cycleGuideDay(int delta) {
+        int next = Math.max(0, Math.min(Math.max(0, catchupDays), guideDay + delta));
+        if (next != guideDay) {
+            loadGuide(next);
+        }
+    }
+
     // --- Panels ----------------------------------------------------------------------------------
 
     private void showZapList() {
@@ -1369,6 +2238,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     }
 
     private void refreshOptions() {
+        if (overlay != OPTIONS) {
+            return;
+        }
         int at = list.getSelectedItemPosition();
         options = buildOptions();
         panelSubtitle.setText(playingInfo());
@@ -1382,6 +2254,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         panel.setLayoutParams(params);
         handler.removeCallbacks(hideBanner);
         banner.setVisibility(View.GONE);
+        handler.removeCallbacks(catchupTick);
+        catchupBar.setVisibility(View.GONE);
+        guideTabs.setVisibility(overlay == GUIDE ? View.VISIBLE : View.GONE);
         panel.setVisibility(View.VISIBLE);
         list.setAdapter(rows);
         list.requestFocus();
@@ -1393,9 +2268,13 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return;
         }
         overlay = NONE;
+        guideTabs.setVisibility(View.GONE);
         panel.setVisibility(View.GONE);
         list.setAdapter(null);
         root.requestFocus();
+        if (isCatchup()) {
+            showCatchupBar(true);
+        }
     }
 
     private void onListClick(int position) {
@@ -1406,7 +2285,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             IptvChannel picked = listChannels.get(position);
             zap = listChannels;
             closeOverlay();
-            if (picked.key().equals(current.key()) && player != null) {
+            if (picked.key().equals(current.key()) && engine != null) {
                 showBanner(current);
             } else {
                 tune(picked, true);
@@ -1417,6 +2296,29 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                     : IptvStore.inGroup(this, current.sourceId, group), group);
         } else if (overlay == OPTIONS && position < options.size()) {
             options.get(position).action.run();
+        } else if (overlay == GUIDE && current != null) {
+            if (guideProgrammes.isEmpty()) {
+                if (!guideLoading && guideError != null) {
+                    loadGuide(guideDay);
+                }
+                return;
+            }
+            if (position >= guideProgrammes.size()) {
+                return;
+            }
+            Programme p = guideProgrammes.get(position);
+            long now = System.currentTimeMillis();
+            if (p.live(now) && guideDay == 0) {
+                closeOverlay();
+                if (isCatchup()) {
+                    goLive();
+                } else {
+                    showBanner(current);
+                }
+            } else if (p.end <= now && p.catchup) {
+                closeOverlay();
+                beginPlayback(current, true, false, p);
+            }
         }
     }
 
@@ -1435,35 +2337,30 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private List<Option> buildOptions() {
         List<Option> list = new ArrayList<>();
-        MediaPlayer mp = prepared ? player : null;
-        TrackInfo[] tracks = new TrackInfo[0];
-        if (mp != null) {
-            try {
-                tracks = mp.getTrackInfo();
-            } catch (RuntimeException e) {
-                // no tracks to offer
-            }
+        if (current == null) {
+            return list;
         }
-        List<Integer> audioTracks = tracksOf(tracks, TrackInfo.MEDIA_TRACK_TYPE_AUDIO);
+        Engine e = prepared ? engine : null;
+        List<Engine.Track> audioTracks = e == null ? Collections.emptyList() : e.tracks(Engine.AUDIO);
         if (audioTracks.size() > 1) {
-            int selected = audioTracks.indexOf(selectedTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_AUDIO));
+            int selected = selectedTrackIndex(audioTracks);
             int shown = Math.max(0, selected);
-            list.add(new Option("Audio", language(tracks[audioTracks.get(shown)], shown) + "  ("
+            list.add(new Option("Audio", trackLabel(audioTracks.get(shown), shown) + "  ("
                     + (shown + 1) + " of " + audioTracks.size() + ")", () -> {
-                        selectTrack(audioTracks.get((shown + 1) % audioTracks.size()));
+                        if (engine != null) {
+                            engine.selectTrack(Engine.AUDIO, audioTracks.get((shown + 1) % audioTracks.size()));
+                        }
                         refreshOptions();
                     }));
         }
-        List<Integer> textTracks = tracksOf(tracks, TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT);
+        List<Engine.Track> textTracks = e == null ? Collections.emptyList() : e.tracks(Engine.TEXT);
         if (!textTracks.isEmpty()) {
-            int selected = textTracks.indexOf(selectedTrack(mp, TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT));
-            list.add(new Option("Subtitles", selected < 0 ? "Off" : language(tracks[textTracks.get(selected)], selected),
+            int selected = selectedTrackIndex(textTracks);
+            list.add(new Option("Subtitles", selected < 0 ? "Off" : trackLabel(textTracks.get(selected), selected),
                     () -> {
-                        if (selected >= 0) {
-                            deselectTrack(textTracks.get(selected));
-                        }
-                        if (selected + 1 < textTracks.size()) {
-                            selectTrack(textTracks.get(selected + 1));
+                        if (engine != null) {
+                            int next = selected < 0 ? 0 : selected + 1 < textTracks.size() ? selected + 1 : -1;
+                            engine.selectTrack(Engine.TEXT, next < 0 ? null : textTracks.get(next));
                         }
                         refreshOptions();
                     }));
@@ -1474,6 +2371,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             applyAspect();
             refreshOptions();
         }));
+        if (current != null && (isCatchup() || pausedLiveCard)) {
+            list.add(new Option("Go live", "Live TV", this::goLive));
+        }
+        if (current != null && (catchupCapable || catchupDays > 0 || !todayProgrammes.isEmpty())) {
+            list.add(new Option("Guide and catch-up", isCatchup() ? "Catch-up" : "", this::showGuide));
+        }
         for (String player : new String[]{IptvPlayer.VLC, IptvPlayer.KODI}) {
             String name = ExternalPlayers.name(player);
             boolean installed = ExternalPlayers.installed(this, player);
@@ -1496,52 +2399,28 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         return list;
     }
 
-    private static List<Integer> tracksOf(TrackInfo[] tracks, int type) {
-        List<Integer> indices = new ArrayList<>();
-        for (int i = 0; i < tracks.length; i++) {
-            if (tracks[i] != null && tracks[i].getTrackType() == type) {
-                indices.add(i);
+    private static int selectedTrackIndex(List<Engine.Track> tracks) {
+        for (int i = 0; i < tracks.size(); i++) {
+            if (tracks.get(i).selected) {
+                return i;
             }
         }
-        return indices;
+        return -1;
     }
 
-    private static int selectedTrack(MediaPlayer mp, int type) {
-        try {
-            return mp == null ? -1 : mp.getSelectedTrack(type);
-        } catch (RuntimeException e) {
-            return -1;
-        }
-    }
-
-    private void selectTrack(int index) {
-        try {
-            if (player != null) {
-                player.selectTrack(index);
-            }
-        } catch (RuntimeException e) {
-            // the stream changed under us
-        }
-    }
-
-    private void deselectTrack(int index) {
-        try {
-            if (player != null) {
-                player.deselectTrack(index);
-            }
-        } catch (RuntimeException e) {
-            // not selected after all
-        }
-        subtitleView.setText("");
-    }
-
-    private static String language(TrackInfo track, int position) {
-        String code = track.getLanguage();
-        if (code == null || code.isEmpty() || code.equals("und")) {
-            return "Track " + (position + 1);
+    private static String trackLabel(Engine.Track track, int position) {
+        String code = track.language;
+        if (code == null || code.isEmpty() || code.equalsIgnoreCase("und")) {
+            return track.label.isEmpty() ? "Track " + (position + 1) : track.label;
         }
         String name = new Locale(code).getDisplayLanguage(Locale.ENGLISH);
-        return name.isEmpty() || name.equalsIgnoreCase(code) ? code.toUpperCase(Locale.ROOT) : name;
+        if (name.isEmpty() || name.equalsIgnoreCase(code)) {
+            name = code.toUpperCase(Locale.ROOT);
+        }
+        if (!track.label.isEmpty() && !track.label.equalsIgnoreCase(name)) {
+            return name + " (" + track.label + ")";
+        }
+        return name;
     }
 
     /** "1280×720 · HLS" for the options panel. */
@@ -1567,7 +2446,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         @Override
         public int getCount() {
             return overlay == CHANNELS ? listChannels.size() : overlay == GROUPS ? groupNames.size()
-                    : overlay == OPTIONS ? options.size() : 0;
+                    : overlay == OPTIONS ? options.size()
+                    : overlay == GUIDE ? Math.max(1, guideProgrammes.size()) : 0;
         }
 
         @Override
@@ -1602,6 +2482,10 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             TextView number = (TextView) row.getChildAt(0);
             TextView name = (TextView) row.getChildAt(1);
             TextView value = (TextView) row.getChildAt(2);
+            number.setTextColor(theme.textSecondary);
+            name.setTextColor(theme.text);
+            value.setTextColor(theme.accentText);
+            number.setVisibility(overlay == CHANNELS || overlay == GUIDE ? View.VISIBLE : View.GONE);
             String numberText = "";
             String nameText;
             String valueText;
@@ -1615,12 +2499,40 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             } else if (overlay == GROUPS) {
                 nameText = groupNames.get(position);
                 valueText = current != null && nameText.equals(current.group) ? "▶" : "";
+            } else if (overlay == GUIDE) {
+                nameText = "";
+                valueText = "";
+                if (guideProgrammes.isEmpty()) {
+                    name.setVisibility(View.VISIBLE);
+                    nameText = guideLoading ? "Loading guide…" : "No guide for this day";
+                    valueText = !guideLoading && guideError != null ? "Retry" : "";
+                    name.setTextColor(theme.textSecondary);
+                    value.setTextColor(theme.textSecondary);
+                } else {
+                    Programme p = guideProgrammes.get(position);
+                    long now = System.currentTimeMillis();
+                    numberText = timeOfDay(p.start);
+                    nameText = p.title.isEmpty() ? "No title" : p.title;
+                    if (guideDay == 0 && p.live(now)) {
+                        valueText = "Now";
+                        value.setTextColor(theme.accentText);
+                    } else if (p.end <= now && p.catchup) {
+                        valueText = "Catch-up";
+                    } else if (p.end <= now) {
+                        valueText = "Ended";
+                        name.setTextColor(theme.textSecondary);
+                        value.setTextColor(theme.textSecondary);
+                    } else {
+                        valueText = "Upcoming";
+                        name.setTextColor(theme.textSecondary);
+                        value.setTextColor(theme.textSecondary);
+                    }
+                }
             } else {
                 Option option = options.get(position);
                 nameText = option.label;
                 valueText = option.value;
             }
-            number.setVisibility(overlay == CHANNELS ? View.VISIBLE : View.GONE);
             number.setText(numberText);
             name.setText(nameText);
             value.setText(valueText.trim());
@@ -1642,19 +2554,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         bannerNumber.setVisibility(channel.number.isEmpty() ? View.GONE : View.VISIBLE);
         boolean favourite = IptvStore.isFavourite(this, channel.key());
         bannerName.setText((favourite ? "★  " : "") + title(channel));
-        List<String> details = new ArrayList<>();
-        if (!channel.group.isEmpty()) {
-            details.add(channel.group);
-        }
-        IptvSource from = IptvStore.source(this, channel.sourceId);
-        if (from != null) {
-            details.add(from.label());
-        }
-        if (channel.radio) {
-            details.add("Radio");
-        }
-        bannerDetails.setText(TextUtils.join("  ·  ", details));
-        bannerDetails.setVisibility(details.isEmpty() ? View.GONE : View.VISIBLE);
+        updateBannerBadge(channel);
+        updateBannerDetails(channel);
         banner.animate().cancel();
         banner.setAlpha(1f);
         banner.setVisibility(View.VISIBLE);
@@ -1664,6 +2565,58 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         } else {
             handler.removeCallbacks(hideBanner);
         }
+    }
+
+    private void updateBannerBadge(IptvChannel channel) {
+        boolean replay = channel != null && current != null && channel.key().equals(current.key())
+                && isCatchup();
+        bannerBadge.setText(replay ? "Catch-up" : "Live");
+        bannerBadge.setTextColor(replay ? theme.onAccent : theme.onLive);
+        bannerBadge.setBackground(rounded(replay ? theme.accent : theme.live,
+                Math.min(theme.cornerRadiusDp, 6)));
+    }
+
+    private void updateBannerDetails(IptvChannel channel) {
+        if (channel == null) {
+            return;
+        }
+        List<String> meta = new ArrayList<>();
+        if (!channel.group.isEmpty()) {
+            meta.add(channel.group);
+        }
+        IptvSource from = IptvStore.source(this, channel.sourceId);
+        if (from != null) {
+            meta.add(from.label());
+        }
+        if (channel.radio) {
+            meta.add("Radio");
+        }
+        List<String> extra = new ArrayList<>();
+        if (current != null && channel.key().equals(current.key())) {
+            if (isCatchup() && catchupProgramme != null) {
+                String name = catchupProgramme.title.isEmpty() ? title(channel) : catchupProgramme.title;
+                extra.add(name + "  ·  " + timeOfDay(catchupProgramme.start) + " - "
+                        + timeOfDay(catchupProgramme.end));
+            } else if (!todayProgrammes.isEmpty()) {
+                Programme now = currentProgramme();
+                Programme next = nextProgramme();
+                if (now != null) {
+                    extra.add("Now: " + (now.title.isEmpty() ? title(channel) : now.title));
+                }
+                if (next != null) {
+                    extra.add("Next: " + (next.title.isEmpty() ? "Untitled" : next.title));
+                }
+            }
+        }
+        StringBuilder out = new StringBuilder(TextUtils.join("  ·  ", meta));
+        if (!extra.isEmpty()) {
+            if (out.length() > 0) {
+                out.append('\n');
+            }
+            out.append(TextUtils.join("  ·  ", extra));
+        }
+        bannerDetails.setText(out);
+        bannerDetails.setVisibility(out.length() == 0 ? View.GONE : View.VISIBLE);
     }
 
     private void armBanner() {
@@ -1806,6 +2759,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         root.addView(card, new FrameLayout.LayoutParams(px(620), WRAP, Gravity.CENTER));
 
         root.addView(buildBanner(), bannerParams());
+        root.addView(buildCatchupBar(), catchupBarParams());
 
         digitsView = text("", 44, theme.text, LIGHT);
         digitsView.setFontFeatureSettings("tnum");
@@ -1847,10 +2801,23 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout nameRow = new LinearLayout(this);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        bannerBadge = text("Live", 13, theme.onLive, MEDIUM);
+        bannerBadge.setAllCaps(true);
+        bannerBadge.setLetterSpacing(0.08f);
+        bannerBadge.setPadding(px(8), px(3), px(8), px(3));
+        bannerBadge.setBackground(rounded(theme.live, Math.min(theme.cornerRadiusDp, 6)));
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        badgeParams.rightMargin = px(10);
+        nameRow.addView(bannerBadge, badgeParams);
         bannerName = text("", 30, theme.text, MEDIUM);
         bannerName.setEllipsize(TextUtils.TruncateAt.END);
-        titles.addView(bannerName);
+        nameRow.addView(bannerName, new LinearLayout.LayoutParams(0, WRAP, 1));
+        titles.addView(nameRow, new LinearLayout.LayoutParams(MATCH, WRAP));
         bannerDetails = text("", 17, theme.textSecondary, Typeface.DEFAULT);
+        bannerDetails.setSingleLine(false);
+        bannerDetails.setMaxLines(2);
         bannerDetails.setEllipsize(TextUtils.TruncateAt.END);
         bannerDetails.setPadding(0, px(2), 0, 0);
         titles.addView(bannerDetails);
@@ -1866,6 +2833,43 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         banner.addView(hints, hintParams);
         banner.setVisibility(View.GONE);
         return banner;
+    }
+
+    private View buildCatchupBar() {
+        catchupBar = new LinearLayout(this);
+        catchupBar.setOrientation(LinearLayout.VERTICAL);
+        catchupBar.setPadding(px(18), px(12), px(18), px(12));
+        GradientDrawable fill = rounded(overlayFill(), Math.min(theme.cornerRadiusDp, 16));
+        fill.setStroke(px(1), theme.outline);
+        catchupBar.setBackground(fill);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        catchupTitle = text("", 18, theme.text, MEDIUM);
+        catchupTitle.setEllipsize(TextUtils.TruncateAt.END);
+        top.addView(catchupTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
+        catchupTime = text("", 16, theme.accentText, MEDIUM);
+        catchupTime.setFontFeatureSettings("tnum");
+        catchupTime.setPadding(px(14), 0, 0, 0);
+        top.addView(catchupTime, new LinearLayout.LayoutParams(WRAP, WRAP));
+        catchupBar.addView(top);
+        catchupProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        catchupProgress.setMax(1000);
+        catchupProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(theme.accent));
+        catchupProgress.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(theme.mutedFill));
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(MATCH, px(4));
+        progressParams.topMargin = px(8);
+        catchupBar.addView(catchupProgress, progressParams);
+        catchupBar.setVisibility(View.GONE);
+        return catchupBar;
+    }
+
+    private FrameLayout.LayoutParams catchupBarParams() {
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(px(560), WRAP,
+                Gravity.TOP | Gravity.START);
+        params.leftMargin = px(48);
+        params.topMargin = px(32);
+        return params;
     }
 
     private FrameLayout.LayoutParams bannerParams() {
@@ -1889,6 +2893,16 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         panelSubtitle.setEllipsize(TextUtils.TruncateAt.END);
         panelSubtitle.setPadding(px(16), px(4), px(16), px(16));
         panel.addView(panelSubtitle);
+        HorizontalScrollView guideScroll = new HorizontalScrollView(this);
+        guideScroll.setHorizontalScrollBarEnabled(false);
+        guideScroll.setVerticalScrollBarEnabled(false);
+        guideTabs = new LinearLayout(this);
+        guideTabs.setOrientation(LinearLayout.HORIZONTAL);
+        guideTabs.setGravity(Gravity.CENTER_VERTICAL);
+        guideTabs.setPadding(px(16), 0, px(16), px(12));
+        guideTabs.setVisibility(View.GONE);
+        guideScroll.addView(guideTabs, new ViewGroup.LayoutParams(WRAP, WRAP));
+        panel.addView(guideScroll, new LinearLayout.LayoutParams(MATCH, WRAP));
         list = new ListView(this);
         list.setDivider(null);
         list.setDividerHeight(px(2));

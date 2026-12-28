@@ -4,7 +4,10 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.MediaDrm;
 import android.net.Uri;
+
+import java.util.UUID;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -15,10 +18,11 @@ import java.util.Map;
 
 /**
  * Plays IPTV channels: the entry point the channel browser, Home and the assistant call. The
- * built-in player takes what Android's MediaPlayer can play with the source's headers; other
- * streams go to VLC or Kodi. chain() holds the rules for which player gets a stream (DASH and DRM
- * to Kodi, UDP and RTMP to VLC, the rest built in with VLC and Kodi behind it), and the player
- * remembers per channel when the built-in one could not play it, so the next tune goes straight on.
+ * built-in player uses ExoPlayer (HLS, DASH, progressive and Widevine/ClearKey) with MediaPlayer as
+ * its fallback; other streams go to VLC or Kodi. chain() holds the rules for which player gets a
+ * stream (DASH and supported DRM first built in with Kodi behind it, Smooth Streaming to Kodi, UDP
+ * and RTMP to VLC), and the player remembers per channel when the built-in one could not play it,
+ * so the next tune goes straight on. It also opens catch-up programmes from the guide.
  */
 final class IptvPlayer {
 
@@ -60,6 +64,23 @@ final class IptvPlayer {
         c.startActivity(intent);
     }
 
+    /** Opens channel playing programme from the guide (its start and end in milliseconds). */
+    static void playCatchup(Context c, IptvChannel channel, Programme programme) {
+        synchronized (IptvPlayer.class) {
+            zapList = null;
+            zapKey = null;
+        }
+        Intent intent = new Intent(c, IptvPlayerActivity.class)
+                .putExtra(IptvPlayerActivity.EXTRA_KEY, channel.key())
+                .putExtra(IptvPlayerActivity.EXTRA_CATCHUP_START, programme.start)
+                .putExtra(IptvPlayerActivity.EXTRA_CATCHUP_END, programme.end)
+                .putExtra(IptvPlayerActivity.EXTRA_CATCHUP_TITLE, programme.title);
+        if (!(c instanceof Activity)) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        c.startActivity(intent);
+    }
+
     /** The list play() was given for key, once; null when there was none or after process death. */
     static synchronized List<IptvChannel> takeZapList(String key) {
         List<IptvChannel> list = key.equals(zapKey) ? zapList : null;
@@ -73,12 +94,13 @@ final class IptvPlayer {
     /**
      * The players to try for stream, in order: the built-in one fails over to the next, an external
      * one is the last stop when it's installed. Follows the source's player setting, except that
-     * DRM always goes to Kodi and the built-in setting can't keep a stream MediaPlayer can't open.
+     * Kodi and VLC as a forced player always win, and a forced built-in only applies when the
+     * built-in player can take the stream at all.
      */
     static List<String> chain(Context c, IptvStream stream, IptvSource source) {
         List<String> auto = autoChain(stream);
         String forced = source == null ? IptvSource.PLAYER_AUTO : source.player;
-        if (isDrm(stream) || KODI.equals(forced)) {
+        if (KODI.equals(forced)) {
             return Collections.singletonList(KODI);
         }
         if (VLC.equals(forced)) {
@@ -97,18 +119,21 @@ final class IptvPlayer {
 
     private static List<String> autoChain(IptvStream stream) {
         if (isDrm(stream)) {
-            return Collections.singletonList(KODI);
+            // ExoPlayer plays Widevine and ClearKey; other DRM systems only Kodi knows.
+            return drmKind(stream) != null && drmSupported(stream)
+                    ? Arrays.asList(BUILTIN, KODI, VLC)
+                    : Arrays.asList(KODI, BUILTIN, VLC);
         }
-        if (isDash(stream) || isSmooth(stream)) {
+        if (isSmooth(stream)) {
             return Arrays.asList(KODI, VLC);
+        }
+        if (isDash(stream)) {
+            return Arrays.asList(BUILTIN, KODI, VLC);
         }
         if (EXTERNAL_SCHEMES.contains(scheme(stream.url))) {
             return Arrays.asList(VLC, KODI);
         }
-        if (wantsInputstream(stream)) {
-            return Arrays.asList(KODI, BUILTIN, VLC);
-        }
-        return needsKodiHeaders(stream) ? Arrays.asList(BUILTIN, KODI, VLC) : Arrays.asList(BUILTIN, VLC, KODI);
+        return Arrays.asList(BUILTIN, VLC, KODI);
     }
 
     /** Why a stream needs an external player, for "This channel needs Kodi (DRM)"; null if it doesn't. */
@@ -129,6 +154,22 @@ final class IptvPlayer {
     /** The player that worked for this channel after the built-in one could not, or null. */
     static String remembered(Context c, String key) {
         return prefs(c).getString(key, null);
+    }
+
+    /** The built-in engine that worked last for this channel ("mp" after ExoPlayer fell back), or null. */
+    static String rememberedEngine(Context c, String key) {
+        return prefs(c).getString("engine:" + key, null);
+    }
+
+    /** Remembers the built-in engine for the channel; "exo" (or null) clears the MediaPlayer hint. */
+    static void rememberEngine(Context c, String key, String engine) {
+        SharedPreferences.Editor editor = prefs(c).edit();
+        if (engine == null || "exo".equals(engine)) {
+            editor.remove("engine:" + key);
+        } else {
+            editor.putString("engine:" + key, engine);
+        }
+        editor.apply();
     }
 
     /** Remembers player for the channel; the built-in player clears it. */
@@ -161,6 +202,70 @@ final class IptvPlayer {
                 || prop(props, "inputstream.adaptive.drm_legacy") != null
                 || prop(props, "inputstream.adaptive.drm") != null;
     }
+
+    /**
+     * "widevine" for Widevine, "clearkey" for ClearKey, null for DRM this player doesn't know
+     * (PlayReady, Kodi's drm JSON, or nothing recognisable). Only ExoPlayer-backed systems count.
+     */
+    static String drmKind(IptvStream stream) {
+        Map<String, String> props = stream.props;
+        String legacy = prop(props, "inputstream.adaptive.drm_legacy");
+        String type = prop(props, "inputstream.adaptive.license_type");
+        if (type == null) {
+            type = prop(props, "drmscheme");
+        }
+        String key = prop(props, "inputstream.adaptive.license_key");
+        if (key == null) {
+            key = prop(props, "drmlicense");
+        }
+        if (key != null && (key.equalsIgnoreCase("null") || key.equalsIgnoreCase("null:null"))) {
+            key = null;
+        }
+        if (legacy != null) {
+            String[] parts = legacy.split("\\|", -1);
+            if (type == null && parts.length > 0) {
+                type = parts[0];
+            }
+            if (key == null && parts.length > 1) {
+                key = parts[1];
+            }
+        }
+        if (prop(props, "inputstream.adaptive.drm") != null) {
+            return null;
+        }
+        String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
+        if (t.contains("widevine")) {
+            return "widevine";
+        }
+        if (t.contains("clearkey")) {
+            return "clearkey";
+        }
+        if (!t.isEmpty()) {
+            return null;
+        }
+        if (key == null || scheme(key).equals("http") || scheme(key).equals("https")) {
+            return key == null ? null : "widevine";
+        }
+        return "clearkey";
+    }
+
+    /** True when this TV has the MediaDrm plugin for the stream's DRM (Widevine or ClearKey). */
+    static boolean drmSupported(IptvStream stream) {
+        String kind = drmKind(stream);
+        if (kind == null) {
+            return false;
+        }
+        try {
+            return MediaDrm.isCryptoSchemeSupported("widevine".equals(kind)
+                    ? C_WIDEVINE : C_CLEARKEY);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static final UUID C_WIDEVINE = new UUID(0xedef8ba979d64aceL,
+            0xa3c827dcd51d21edL);
+    private static final UUID C_CLEARKEY = new UUID(0x1077efecc0b24d02L, 0xace33c1e52e2fb4bL);
 
     static boolean isDash(IptvStream stream) {
         String path = path(stream.url);
