@@ -158,12 +158,20 @@ final class Zee5Client implements OttProvider {
 
     @Override
     public boolean signedIn(IptvSource source, OttSession session) {
-        if (session.get("accessToken").isEmpty() || session.get("refreshToken").isEmpty()) {
+        String access = accessToken(session);
+        if (access.isEmpty()) {
             return false;
         }
         String saved = session.get("loginId");
         if (saved.isEmpty()) {
             return false;
+        }
+        if (session.get("refreshToken").isEmpty()) {
+            long exp = jwtExpirySeconds(access);
+            if (exp > 0 && exp * 1000L <= System.currentTimeMillis()) {
+                return false;
+            }
+            return saved.equals(source.username == null ? "" : source.username.trim());
         }
         try {
             return saved.equals(normalize(source.username).value);
@@ -250,10 +258,16 @@ final class Zee5Client implements OttProvider {
     /** Renews the account token when it is within 30 minutes of expiry, or when forced. */
     private void ensureFresh(OttSession session, boolean force) throws IOException {
         synchronized (session) {
-            String access = session.get("accessToken");
+            String access = accessToken(session);
             String refresh = session.get("refreshToken");
-            if (access.isEmpty() || refresh.isEmpty()) {
+            if (access.isEmpty()) {
                 throw new IOException("Sign in to ZEE5 in Settings > TV providers");
+            }
+            if (refresh.isEmpty()) {
+                if (!force && !needsRefresh(access, session.get("lastRefresh"))) {
+                    return;
+                }
+                throw new IOException("The ZEE5 token has expired; import a fresh one");
             }
             if (!force && !needsRefresh(access, session.get("lastRefresh"))) {
                 return;
@@ -440,7 +454,7 @@ final class Zee5Client implements OttProvider {
         if (rawId.isEmpty()) {
             throw new IOException("This ZEE5 channel has no id");
         }
-        if (!session.get("refreshToken").isEmpty()) {
+        if (!accessToken(session).isEmpty()) {
             ensureFresh(session, false);
         }
         String streamUrl = playbackUrl(rawId, session, 0);
@@ -455,7 +469,7 @@ final class Zee5Client implements OttProvider {
     private String playbackUrl(String rawId, OttSession session, int attempt) throws IOException {
         String platform = platformToken(false);
         String device = deviceId(session);
-        String access = session.get("accessToken");
+        String access = accessToken(session);
         String userType = access.isEmpty() ? "guest" : userType(access);
 
         JSONObject capabilities = capabilities(device);
@@ -815,6 +829,14 @@ final class Zee5Client implements OttProvider {
             throw new IOException("Enter a 10-digit mobile number or email for ZEE5");
         }
         return new Identifier("phoneno", clean);
+    }
+
+    private static String accessToken(OttSession session) {
+        String value = session.get("accessToken").trim();
+        if (value.regionMatches(true, 0, "bearer ", 0, 7)) {
+            value = value.substring(7).trim();
+        }
+        return value;
     }
 
     private static String deviceId(OttSession session) {
