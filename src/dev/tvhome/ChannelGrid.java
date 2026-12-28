@@ -18,9 +18,11 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -30,7 +32,8 @@ import java.util.function.Consumer;
  * Scrolling hands the row that left the screen to the one coming in, so 650 channels cost about
  * 35 cards and only the new row's logos load. The grid moves focus itself, one card per key, and
  * offers only the focused card to the framework's focus search: focus comes back to the card it
- * left, and UP from the top row leaves the grid for whatever is above.
+ * left, and UP from the top row goes to the view set with setAbove (the framework's nearest view
+ * is often the wrong one: the tab strip's centre is far from a card at the side).
  */
 final class ChannelGrid extends FrameLayout {
 
@@ -42,6 +45,10 @@ final class ChannelGrid extends FrameLayout {
     /** Above the first row and below the last full one: a focused card's zoom and ring. */
     private static final int RING_ROOM_DP = 22;
     private static final long SCROLL_MS = 180;
+    /** A logo that isn't in memory gets this long to arrive before the monogram shows instead. */
+    private static final long LOGO_WAIT_MS = 400;
+    /** Name words a monogram skips: "Velvet HD" is V, not VH. */
+    private static final Set<String> PLAIN_WORDS = new HashSet<>(Arrays.asList("hd", "sd", "uhd", "4k", "tv"));
     private static final int UNBOUND = Integer.MIN_VALUE;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final Interpolator EASE = new PathInterpolator(0f, 0f, 0.2f, 1f);
@@ -68,8 +75,10 @@ final class ChannelGrid extends FrameLayout {
     private Set<String> favourites;
     /** IPTV favourites by IptvChannel.key(). */
     private Set<String> iptvFavourites;
-    /** Search results: IPTV cards name their source in the logo band. */
+    /** Search results from several sources: each card names its source in the logo band. */
     private boolean showSources;
+    /** Where UP from the top row goes, or null for the framework's focus search. */
+    private View above;
     /** The focused card, or the one focus returns to. */
     private int index;
     /** The grid row at the top of the screen. */
@@ -153,8 +162,21 @@ final class ChannelGrid extends FrameLayout {
         }
     }
 
+    /** Tags each card with its source, from the next setChannels on. */
     void setShowSources(boolean show) {
+        if (show == showSources) {
+            return;
+        }
         showSources = show;
+        for (Row row : rows) {
+            for (Card card : row.cards) {
+                card.channel = null; // rebinds even the same channel
+            }
+        }
+    }
+
+    void setAbove(View view) {
+        above = view;
     }
 
     private boolean isFavourite(Channel channel) {
@@ -177,6 +199,9 @@ final class ChannelGrid extends FrameLayout {
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
                 if (index < COLUMNS) {
+                    if (above != null && above.isShown() && above.requestFocus()) {
+                        return true;
+                    }
                     return super.dispatchKeyEvent(event); // unhandled: focus search leaves the grid
                 }
                 moveTo(index - COLUMNS);
@@ -282,9 +307,9 @@ final class ChannelGrid extends FrameLayout {
 
     private void bind(Card card, int i) {
         if (i < 0 || i >= channels.size()) {
+            card.view.setVisibility(INVISIBLE);
             if (card.channel != null) {
                 card.channel = null;
-                card.view.setVisibility(INVISIBLE);
                 LogoCache.into(card.logo, null);
             }
             return;
@@ -296,25 +321,63 @@ final class ChannelGrid extends FrameLayout {
             return;
         }
         card.channel = channel;
-        String source = showSources && channel.iptv != null ? sourceLabel(channel.iptv.sourceId) : null;
+        String source = showSources ? sourceLabel(channel) : null;
         card.source.setText(source);
         card.source.setVisibility(source != null ? VISIBLE : GONE);
+        card.logo.setPadding(px(12), px(source != null ? 26 : 8), px(12), px(source != null ? 4 : 8)); // clear of the tag
         card.view.setContentDescription(channel.number + " " + channel.name + (source != null ? ", " + source : ""));
-        card.placeholder.setText(channel.number);
-        card.placeholder.setVisibility(VISIBLE);
+        boolean named = !channel.name.isEmpty();
         card.badge.setText(channel.number);
-        card.name.setText(channel.name.isEmpty() ? "Channel" : channel.name);
+        card.badge.setVisibility(named ? VISIBLE : GONE);
+        card.name.setText(named ? channel.name : "Channel " + channel.number);
+        // The caption already shows the number, so a card without a logo wears the name's initials.
+        card.placeholder.setText(named ? monogram(channel.name) : channel.number);
         // A hint of the channel's own hue in the logo band reads as a family of related cards
         // without fighting the theme; a missing logo still has some colour to sit on.
-        String key = channel.name.isEmpty() ? channel.number : channel.name;
+        String key = named ? channel.name : channel.number;
         int hue = Color.HSVToColor(new float[]{Math.floorMod(key.hashCode(), 360), 0.42f, 0.72f});
         card.band.setColor(Theme.blend(logoFill, hue, theme.light ? 0.12f : 0.20f));
-        LogoCache.into(card.logo, logos ? channel.logoUrl : null, card.hidePlaceholder);
+        String logo = logos && channel.logoUrl != null && !channel.logoUrl.isEmpty() ? channel.logoUrl : null;
+        card.placeholder.removeCallbacks(card.showPlaceholder);
+        card.placeholder.setVisibility(logo == null ? VISIBLE : INVISIBLE);
+        LogoCache.into(card.logo, logo, card.hidePlaceholder);
+        if (logo != null && card.logo.getDrawable() == null) {
+            // Not in memory: the logo usually lands first and fades in alone, with no monogram flash.
+            card.placeholder.postDelayed(card.showPlaceholder, LOGO_WAIT_MS);
+        }
     }
 
-    private String sourceLabel(String sourceId) {
-        IptvSource source = IptvStore.source(getContext(), sourceId);
+    private String sourceLabel(Channel channel) {
+        if (channel.iptv == null) {
+            return "Airtel TV";
+        }
+        IptvSource source = IptvStore.source(getContext(), channel.iptv.sourceId);
         return source != null ? source.label() : "IPTV";
+    }
+
+    /** Initials of the first two words that aren't HD, TV and the like: "Aurora News HD" is AN. */
+    static String monogram(String name) {
+        StringBuilder letters = new StringBuilder();
+        int count = 0;
+        String first = null;
+        for (String word : name.split("[^\\p{L}\\p{M}\\p{N}]+")) { // Tamil vowel signs are marks
+            if (word.isEmpty()) {
+                continue;
+            }
+            if (first == null) {
+                first = word;
+            }
+            if (!PLAIN_WORDS.contains(word.toLowerCase(Locale.ROOT))) {
+                letters.appendCodePoint(word.codePointAt(0));
+                if (++count == 2) {
+                    break;
+                }
+            }
+        }
+        if (count == 0 && first != null) {
+            letters.appendCodePoint(first.codePointAt(0)); // "HD TV" still gets a letter
+        }
+        return letters.length() > 0 ? letters.toString().toUpperCase(Locale.ROOT) : name;
     }
 
     private Row rowShowing(int r) {
@@ -361,14 +424,15 @@ final class ChannelGrid extends FrameLayout {
         final TileView view;
         final GradientDrawable band;
         final ImageView logo;
-        /** The number, large, until the logo arrives (or for good, offline or without one). */
+        /** The name's initials (the number without a name) for a card with no logo, or one that's late. */
         final TextView placeholder;
         final TextView star;
-        /** The IPTV source's name, top left, in search results. */
+        /** The channel's source, top left, in search results from several sources. */
         final TextView source;
         final TextView badge;
         final TextView name;
         final Runnable hidePlaceholder;
+        final Runnable showPlaceholder;
         Channel channel;
 
         Card(Context context, Row row) {
@@ -399,11 +463,17 @@ final class ChannelGrid extends FrameLayout {
             view.setArt(logo);
             view.addView(logo, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(LOGO_HEIGHT_DP), Gravity.TOP));
 
-            placeholder = text(24, theme.text, BOLD); // textSecondary fell under 3:1 on the hued band
+            placeholder = text(26, theme.text, BOLD); // textSecondary fell under 3:1 on the hued band
             placeholder.setGravity(Gravity.CENTER);
+            placeholder.setPadding(px(12), 0, px(12), 0);
             view.addView(placeholder, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(LOGO_HEIGHT_DP),
                     Gravity.TOP));
-            hidePlaceholder = () -> placeholder.setVisibility(GONE);
+            // INVISIBLE rather than GONE: showing or hiding it then needs no layout pass.
+            showPlaceholder = () -> placeholder.setVisibility(VISIBLE);
+            hidePlaceholder = () -> {
+                placeholder.removeCallbacks(showPlaceholder);
+                placeholder.setVisibility(INVISIBLE);
+            };
 
             GradientDrawable dot = new GradientDrawable();
             dot.setShape(GradientDrawable.OVAL);

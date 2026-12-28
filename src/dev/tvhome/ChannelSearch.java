@@ -2,9 +2,12 @@ package dev.tvhome;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -23,16 +26,20 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
  * The channel browser's Search tab: a themed search field that opens the system TV keyboard
  * (the default leanback IME chosen in Android settings), with live matches shown as the same
- * logo cards as the rest of the channel grid: Airtel's first, then every enabled IPTV source's,
- * each tagged with its source. Typing filters as you go; Search/Done or DOWN
- * moves into the cards, where OK watches and holding OK toggles a favourite. UP from the first
- * row returns to the field, and BACK with the keyboard closed clears the query, then leaves.
+ * logo cards as the rest of the channel grid. It searches the source the browser shows; the
+ * scope chips beside the field (RIGHT from the field) widen it to every usable source, the shown
+ * source's matches first, and cards then name their source when the matches come from more than
+ * one. Typing filters as you go; Search/Done or DOWN moves into the cards, where OK watches and
+ * holding OK toggles a favourite. UP from the first row returns to the field, and BACK with the
+ * keyboard closed clears the query, then leaves.
  */
 final class ChannelSearch {
 
@@ -45,62 +52,100 @@ final class ChannelSearch {
 
     private final Activity activity;
     private final Theme theme;
-    private final Consumer<Channel> onTune;
-    private final Consumer<Channel> onToggleFavourite;
     private final Runnable onTabs;
-    private final Consumer<String> onSubtitle;
+    private final Runnable onChanged;
     private final float dp;
 
     final LinearLayout root;
     private LinearLayout pill;
     private ImageView icon;
     private EditText edit;
+    private LinearLayout scopes;
+    private TextView scopeSource;
+    private TextView scopeAll;
     private final ChannelGrid grid;
+    private final LinearLayout emptyBox;
     private final TextView emptyView;
+    private final TextView widenButton;
     private final List<Channel> results = new ArrayList<>();
 
     /** Query currently reflected in the results, without surrounding spaces. */
     private String query = "";
+    /** The source the browser shows, or null for Airtel TV. */
+    private IptvSource source;
+    private String sourceName = "Airtel TV";
+    /** Every usable source rather than only the one shown. */
+    private boolean allSources;
+    /** Whether there is a usable source besides the one shown. */
+    private boolean otherSources;
 
+    /** onChanged runs whenever the matches or the scope change, so the browser's header can follow. */
     ChannelSearch(Activity activity, Theme theme, Consumer<Channel> onTune,
-            Consumer<Channel> onToggleFavourite, Runnable onTabs, Consumer<String> onSubtitle) {
+            Consumer<Channel> onToggleFavourite, Runnable onTabs, Runnable onChanged) {
         this.activity = activity;
         this.theme = theme;
-        this.onTune = onTune;
-        this.onToggleFavourite = onToggleFavourite;
         this.onTabs = onTabs;
-        this.onSubtitle = onSubtitle;
+        this.onChanged = onChanged;
         dp = activity.getResources().getDisplayMetrics().density;
 
         root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(0, px(2), 0, px(4));
 
-        root.addView(pillHolder(), new LinearLayout.LayoutParams(MATCH, WRAP));
+        root.addView(fieldRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         FrameLayout resultsFrame = new FrameLayout(activity);
         grid = new ChannelGrid(activity, onTune, onToggleFavourite);
-        grid.setShowSources(true);
+        grid.setAbove(edit);
         resultsFrame.addView(grid, new FrameLayout.LayoutParams(MATCH, MATCH));
 
+        emptyBox = new LinearLayout(activity);
+        emptyBox.setOrientation(LinearLayout.VERTICAL);
+        // Near the top, so the message stays visible above the floating system TV keyboard.
+        emptyBox.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        emptyBox.setPadding(px(48), px(24), px(48), 0);
         emptyView = new TextView(activity);
         emptyView.setTextSize(15);
         emptyView.setTextColor(theme.textSecondary);
-        // Near the top, so the message stays visible above the floating system TV keyboard.
-        emptyView.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        emptyView.setPadding(px(48), px(24), px(48), 0);
+        emptyView.setGravity(Gravity.CENTER_HORIZONTAL);
         emptyView.setLineSpacing(px(3), 1f);
-        emptyView.setFocusable(false);
-        resultsFrame.addView(emptyView, new FrameLayout.LayoutParams(MATCH, MATCH));
+        emptyBox.addView(emptyView, new LinearLayout.LayoutParams(WRAP, WRAP));
+        widenButton = new TextView(activity);
+        widenButton.setText("Search all sources");
+        widenButton.setTextSize(16);
+        widenButton.setTextColor(theme.text);
+        widenButton.setTypeface(MEDIUM);
+        widenButton.setGravity(Gravity.CENTER);
+        widenButton.setPadding(px(22), 0, px(22), 0);
+        widenButton.setFocusable(true);
+        widenButton.setClickable(true);
+        widenButton.setDefaultFocusHighlightEnabled(false);
+        widenButton.setBackground(chipBackground(false));
+        widenButton.setOnClickListener(v -> setAllSources(true));
+        widenButton.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                focusEdit();
+                return true;
+            }
+            // Nothing beside or below it: LEFT and RIGHT would otherwise reach the tab row.
+            return keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+        });
+        LinearLayout.LayoutParams widenParams = new LinearLayout.LayoutParams(WRAP, px(44));
+        widenParams.topMargin = px(16);
+        emptyBox.addView(widenButton, widenParams);
+        resultsFrame.addView(emptyBox, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         LinearLayout.LayoutParams resultsParams = new LinearLayout.LayoutParams(MATCH, 0, 1);
         resultsParams.topMargin = px(4);
         resultsParams.bottomMargin = px(8);
         root.addView(resultsFrame, resultsParams);
-        update();
     }
 
-    // --- Query -----------------------------------------------------------------------------------
+    // --- Query and scope -------------------------------------------------------------------------
 
     boolean hasQuery() {
         return !query.isEmpty();
@@ -112,16 +157,46 @@ final class ChannelSearch {
         }
     }
 
-    /** Count line for the browser header under "Channels". */
-    String subtitle() {
+    /** Follows the browser: searches this source (null for Airtel TV), named name, from the next activate(). */
+    void setSource(IptvSource source, String name) {
+        this.source = source;
+        sourceName = name;
+        scopeSource.setText(name);
+    }
+
+    /** What is searched: the shown source's name, or "All sources". */
+    String scopeName() {
+        return allSources && otherSources ? "All sources" : sourceName;
+    }
+
+    /** The header's detail line: what to type, or how many matches. */
+    String countLine() {
         if (query.isEmpty()) {
-            return "Search  ·  type a channel name or number";
+            return otherSources ? "Type a channel name or number  ·  RIGHT picks where to search"
+                    : "Type a channel name or number";
         }
         int count = results.size();
         if (count == 0) {
-            return "Search  ·  no matches for “" + query + "”";
+            return "No matches for “" + query + "”";
         }
-        return "Search  ·  " + count + (count == 1 ? " match" : " matches") + " for “" + query + "”";
+        return count + (count == 1 ? " match" : " matches") + " for “" + query + "”";
+    }
+
+    /** The focused result, or null when focus isn't on the results. */
+    Channel focusedChannel() {
+        return grid.hasFocus() ? grid.current() : null;
+    }
+
+    /** Whether the matches come from more than one source, so cards and the header name theirs. */
+    boolean spansSources() {
+        Set<String> seen = new HashSet<>();
+        for (Channel channel : results) {
+            seen.add(channel.iptv != null ? channel.iptv.sourceId : "");
+            if (seen.size() > 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Re-enters the Search tab: rebuilds matches for the current query. */
@@ -134,39 +209,106 @@ final class ChannelSearch {
         hideKeyboard();
     }
 
-    /** Rebuilds the matches for the current query and refreshes the grid and empty message. */
+    private void setAllSources(boolean all) {
+        boolean fromButton = widenButton.hasFocus();
+        if (fromButton) {
+            scopeAll.requestFocus(); // before the button goes away, so focus doesn't fall to the top
+        }
+        allSources = all;
+        update();
+        if (fromButton) {
+            grid.focusCurrent(); // the new matches, when there are any
+        }
+    }
+
+    /**
+     * Rebuilds the matches for the current query and scope, and refreshes the grid and empty
+     * message. Focus on the matches stays on the same channel (a favourite toggled, a list reloaded).
+     */
     private void update() {
         boolean gridHadFocus = grid.hasFocus();
+        Channel focused = gridHadFocus ? grid.current() : null;
+        otherSources = countOtherSources();
+        boolean all = allSources && otherSources;
         results.clear();
-        results.addAll(ChannelStore.search(activity, query));
         if (!query.isEmpty()) {
-            List<IptvChannel> iptv = IptvStore.search(activity, query);
-            for (int i = 0; i < Math.min(iptv.size(), MAX_IPTV); i++) {
-                results.add(new Channel(iptv.get(i)));
+            List<Channel> elsewhere = new ArrayList<>();
+            List<Channel> airtel = source == null || all ? ChannelStore.search(activity, query) : null;
+            if (source == null) {
+                results.addAll(airtel);
+            }
+            if (source != null || all) {
+                // IptvStore ranks every usable source together; the shown one's matches go first.
+                int shown = 0;
+                for (IptvChannel channel : IptvStore.search(activity, query)) {
+                    boolean mine = source != null && channel.sourceId.equals(source.id);
+                    if (mine && shown < MAX_IPTV) {
+                        results.add(new Channel(channel));
+                        shown++;
+                    } else if (!mine && all && elsewhere.size() < MAX_IPTV) {
+                        elsewhere.add(new Channel(channel));
+                    }
+                }
+            }
+            results.addAll(elsewhere);
+            if (source != null && all) {
+                results.addAll(airtel);
             }
         }
-        grid.setChannels(results, 0);
+        grid.setShowSources(spansSources());
+        grid.setChannels(results, Math.max(0, ChannelBrowser.indexOfChannel(results, focused)));
+        boolean widen = false;
+        int total = total(all);
+        String where = all ? "all sources" : sourceName;
         if (query.isEmpty()) {
-            emptyView.setText("Search " + total() + " channels by name or number.\n"
-                    + "Start typing on the TV keyboard.");
+            if (total == 0 && !all) {
+                emptyView.setText(sourceName + " has no channels to search yet."
+                        + (otherSources ? "\nSearch all sources, or pick another source with Menu." : ""));
+                widen = otherSources;
+            } else {
+                emptyView.setText("Search the " + total + (total == 1 ? " channel" : " channels") + " in "
+                        + where + " by name or number.\nStart typing on the TV keyboard.");
+            }
         } else if (results.isEmpty()) {
-            emptyView.setText("No channels match “" + query + "”.\nTry a shorter name or a channel number.");
+            widen = !all && otherSources;
+            emptyView.setText("No channels in " + where + " match “" + query + "”.\n"
+                    + (widen ? "Search all sources, or try a shorter name or a channel number."
+                            : "Try a shorter name or a channel number."));
         }
+        edit.setHint("Search " + where + " by name or number");
         boolean hasResults = !results.isEmpty();
-        emptyView.setVisibility(hasResults ? View.GONE : View.VISIBLE);
+        emptyBox.setVisibility(hasResults ? View.GONE : View.VISIBLE);
+        widenButton.setVisibility(widen ? View.VISIBLE : View.GONE);
         grid.setVisibility(hasResults ? View.VISIBLE : View.GONE);
+        styleScopes();
         if (!hasResults && gridHadFocus) {
             focusEdit();
         }
-        onSubtitle.accept(subtitle());
+        onChanged.run();
     }
 
-    /** Airtel's channels and every enabled IPTV source's loaded ones. */
-    private int total() {
+    /** Usable sources besides the one shown: Airtel TV counts once it lists channels. */
+    private boolean countOtherSources() {
+        if (source != null && !ChannelStore.all(activity).isEmpty()) {
+            return true;
+        }
+        for (IptvSource candidate : IptvStore.sources(activity)) {
+            if (ChannelBrowser.usable(activity, candidate) && (source == null || !candidate.id.equals(source.id))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Channels searched: the shown source's, or Airtel's and every usable source's loaded ones. */
+    private int total(boolean all) {
+        if (!all) {
+            return source == null ? ChannelStore.all(activity).size() : IptvStore.channels(activity, source.id).size();
+        }
         int total = ChannelStore.all(activity).size();
-        for (IptvSource source : IptvStore.sources(activity)) {
-            if (source.enabled) {
-                total += IptvStore.channels(activity, source.id).size();
+        for (IptvSource candidate : IptvStore.sources(activity)) {
+            if (ChannelBrowser.usable(activity, candidate)) {
+                total += IptvStore.channels(activity, candidate.id).size();
             }
         }
         return total;
@@ -200,12 +342,16 @@ final class ChannelSearch {
         showKeyboard();
     }
 
-    private void focusResults() {
-        if (results.isEmpty()) {
-            return;
-        }
-        if (!grid.focusCurrent()) {
-            grid.post(grid::focusCurrent);
+    /** DOWN from the field or the scope chips: the first match, else the empty message's button. */
+    private void focusBelow() {
+        if (!results.isEmpty()) {
+            hideKeyboard();
+            if (!grid.focusCurrent()) {
+                grid.post(grid::focusCurrent);
+            }
+        } else if (widenButton.getVisibility() == View.VISIBLE) {
+            hideKeyboard();
+            widenButton.requestFocus();
         }
     }
 
@@ -235,18 +381,18 @@ final class ChannelSearch {
         if (results.isEmpty()) {
             return;
         }
-        hideKeyboard();
-        focusResults();
+        focusBelow();
     }
 
-    // --- Search pill -----------------------------------------------------------------------------
+    // --- Field and scope chips -------------------------------------------------------------------
 
-    /** A compact pill like the system search field: a magnifier, the query, an accent ring on focus. */
-    private View pillHolder() {
-        FrameLayout holder = new FrameLayout(activity);
-        holder.setPadding(px(48), px(8), px(48), px(4));
-        // Centred over the grid, like the system search bar.
-
+    /** The pill like the system search field (a magnifier, the query, an accent ring on focus), then the scope chips. */
+    private View fieldRow() {
+        LinearLayout row = new LinearLayout(activity);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(48), px(8), px(48), px(4));
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
 
         pill = new LinearLayout(activity);
         pill.setGravity(Gravity.CENTER_VERTICAL);
@@ -257,7 +403,7 @@ final class ChannelSearch {
         icon.setColorFilter(theme.textSecondary, PorterDuff.Mode.SRC_IN);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(px(24), px(24));
-        iconParams.leftMargin = px(22);
+        iconParams.leftMargin = px(20);
         iconParams.rightMargin = px(12);
         pill.addView(icon, iconParams);
 
@@ -265,15 +411,15 @@ final class ChannelSearch {
         edit.setBackground(null);
         edit.setPadding(0, 0, 0, 0);
         edit.setSingleLine(true);
-        edit.setTextSize(19);
+        edit.setTextSize(18);
         edit.setTextColor(theme.text);
-        edit.setHint("Search channels by name or number");
         edit.setHintTextColor(theme.textSecondary);
         edit.setTypeface(MEDIUM);
         edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         edit.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
         edit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MAX_QUERY)});
+        edit.setEllipsize(TextUtils.TruncateAt.END);
         edit.setShowSoftInputOnFocus(true);
         edit.setSelectAllOnFocus(false);
         edit.setHighlightColor(theme.accentSoft);
@@ -325,15 +471,20 @@ final class ChannelSearch {
             }
             switch (keyCode) {
                 case KeyEvent.KEYCODE_DPAD_DOWN:
-                    if (!results.isEmpty()) {
-                        hideKeyboard();
-                        focusResults();
-                    }
+                    focusBelow();
                     return true;
                 case KeyEvent.KEYCODE_DPAD_UP:
                     hideKeyboard();
                     onTabs.run();
                     return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    // Past the end of the text, on to the scope chips.
+                    if (scopes.getVisibility() == View.VISIBLE && edit.getSelectionEnd() == edit.length()) {
+                        hideKeyboard();
+                        (allSources ? scopeAll : scopeSource).requestFocus();
+                        return true;
+                    }
+                    return false;
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                     showKeyboard();
                     return true;
@@ -344,20 +495,99 @@ final class ChannelSearch {
         LinearLayout.LayoutParams editParams = new LinearLayout.LayoutParams(0, WRAP, 1);
         editParams.rightMargin = px(20);
         pill.addView(edit, editParams);
+        row.addView(pill, new LinearLayout.LayoutParams(0, px(52), 1));
 
-        int width = Math.min(px(600), activity.getResources().getDisplayMetrics().widthPixels - px(96));
-        FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(width, px(56));
-        pillParams.gravity = Gravity.CENTER_HORIZONTAL;
-        holder.addView(pill, pillParams);
-        return holder;
+        scopes = new LinearLayout(activity);
+        scopes.setGravity(Gravity.CENTER_VERTICAL);
+        scopes.setClipChildren(false);
+        scopeSource = scopeChip(sourceName, false);
+        scopeAll = scopeChip("All sources", true);
+        scopes.addView(scopeSource, scopeParams(16));
+        scopes.addView(scopeAll, scopeParams(8));
+        row.addView(scopes, new LinearLayout.LayoutParams(WRAP, WRAP));
+        return row;
+    }
+
+    /** A chip that picks where to search: OK picks it; UP goes to the tabs, DOWN to the matches. */
+    private TextView scopeChip(String label, boolean all) {
+        TextView chip = text(16, theme.textSecondary, MEDIUM);
+        chip.setText(label);
+        chip.setMaxWidth(px(200));
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(px(18), 0, px(18), 0);
+        chip.setFocusable(true);
+        chip.setClickable(true);
+        chip.setDefaultFocusHighlightEnabled(false);
+        chip.setOnClickListener(v -> setAllSources(all));
+        chip.setOnFocusChangeListener((v, hasFocus) -> colourScopes());
+        chip.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    onTabs.run();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    focusBelow();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    return all; // the last chip: nothing further right
+                default:
+                    return false;
+            }
+        });
+        return chip;
+    }
+
+    private LinearLayout.LayoutParams scopeParams(int leftMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, px(44));
+        params.leftMargin = px(leftMarginDp);
+        return params;
+    }
+
+    /** The chosen scope wears a tick and a soft fill; the focused chip gets the accent ring. */
+    private void styleScopes() {
+        scopes.setVisibility(otherSources ? View.VISIBLE : View.GONE);
+        boolean all = allSources && otherSources;
+        for (TextView chip : new TextView[]{scopeSource, scopeAll}) {
+            boolean chosen = (chip == scopeAll) == all;
+            String label = chip == scopeAll ? "All sources" : sourceName;
+            chip.setText(chosen ? "✓  " + label : label);
+            chip.setSelected(chosen);
+            chip.setBackground(chipBackground(chosen));
+            chip.setContentDescription((chip == scopeAll ? "Search all sources" : "Search " + sourceName)
+                    + (chosen ? ", selected" : ""));
+        }
+        colourScopes();
+    }
+
+    /** Only the text colour follows focus, so moving between the chips needs no layout pass. */
+    private void colourScopes() {
+        for (TextView chip : new TextView[]{scopeSource, scopeAll}) {
+            chip.setTextColor(chip.isSelected() || chip.isFocused() ? theme.text : theme.textSecondary);
+        }
     }
 
     /** Fill lifts slightly and gains a thin focus ring while the field is focused. */
     private GradientDrawable pillBackground(boolean focused) {
         GradientDrawable background = rounded(Theme.blend(theme.surface, theme.text,
-                focused ? 0.10f : 0.08f), 28);
+                focused ? 0.10f : 0.08f), 26);
         background.setStroke(px(focused ? 2 : 1), focused ? theme.focusRing : theme.outline);
         return background;
+    }
+
+    /** Scope chips and the widen button: a soft fill when chosen, the accent ring while focused. */
+    private Drawable chipBackground(boolean chosen) {
+        int radius = Math.min(theme.cornerRadiusDp, 22);
+        GradientDrawable focused = rounded(theme.tint(theme.surface, theme.accent, 0.16f), radius);
+        focused.setStroke(px(2), theme.focusRing);
+        GradientDrawable normal = rounded(chosen ? theme.mutedFill : Color.TRANSPARENT, radius);
+        normal.setStroke(px(1), theme.outline);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[0], normal);
+        return states;
     }
 
     // --- Views -----------------------------------------------------------------------------------
