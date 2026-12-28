@@ -822,8 +822,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
         pausedLiveCard = false;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (isCatchup()) {
+        if (isSeekable()) {
             showCatchupBar(true);
+        }
+        if (current != null && banner.getVisibility() == View.VISIBLE) {
+            updateBannerBadge(current);
         }
     }
 
@@ -1605,7 +1608,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             }
             return true;
         }
-        if (overlay == NONE && isCatchup()
+        if (overlay == NONE && isSeekable()
                 && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
             if (down) {
                 long step = event.getRepeatCount() >= 3 ? CATCHUP_FAST_SKIP_MS : CATCHUP_SKIP_MS;
@@ -1696,7 +1699,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             Runnable action = pendingAction;
             pendingAction = null;
             action.run();
-        } else if (isCatchup()) {
+        } else if (isSeekable()) {
             toggleCatchupPause();
         } else {
             showZapList();
@@ -1734,7 +1737,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         Engine e = engine;
         boolean playing = e != null && prepared && e.isPlaying();
         boolean play = code == KeyEvent.KEYCODE_MEDIA_PLAY || (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && !playing);
-        if (isCatchup()) {
+        if (isSeekable()) {
             if (e != null && prepared) {
                 if (play) {
                     e.play();
@@ -1742,21 +1745,6 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                     e.pause();
                 }
                 updateCatchupBar();
-            }
-            return;
-        }
-        if (e != null && prepared && !e.isLive() && e.duration() > 0) {
-            if (play) {
-                e.play();
-            } else {
-                e.pause();
-                showCard("Paused", title(current), "OK", "Play", "▲▼", "Other channels");
-                pendingAction = () -> {
-                    hideCard();
-                    if (engine != null) {
-                        engine.play();
-                    }
-                };
             }
             return;
         }
@@ -1855,6 +1843,17 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private boolean isCatchup() {
         return catchupProgramme != null;
+    }
+
+    /** A VOD stream: not catch-up, with a known duration and not live. */
+    private boolean isVod() {
+        Engine e = engine;
+        return !isCatchup() && e != null && !e.isLive() && e.duration() > 0;
+    }
+
+    /** Catch-up programmes and VOD can pause, seek and skip. */
+    private boolean isSeekable() {
+        return isCatchup() || isVod();
     }
 
     private void onPrepareTimeout() {
@@ -2000,11 +1999,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return;
         }
         handler.removeCallbacks(catchupTick);
-        if (!show || !isCatchup() || catchupProgramme == null || overlay != NONE) {
+        if (!show || !isSeekable() || overlay != NONE) {
             catchupBar.setVisibility(View.GONE);
             return;
         }
-        String name = catchupProgramme.title.isEmpty() ? title(current) : catchupProgramme.title;
+        String name = isCatchup() && catchupProgramme != null && !catchupProgramme.title.isEmpty()
+                ? catchupProgramme.title : title(current);
         catchupTitle.setText(name);
         catchupBar.setVisibility(View.VISIBLE);
         updateCatchupBar();
@@ -2019,7 +2019,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     }
 
     private void updateCatchupBar() {
-        if (catchupBar == null || catchupProgramme == null || catchupBar.getVisibility() != View.VISIBLE) {
+        if (catchupBar == null || !isSeekable() || catchupBar.getVisibility() != View.VISIBLE) {
             return;
         }
         long total = catchupDuration();
@@ -2034,17 +2034,16 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     }
 
     private long catchupDuration() {
-        if (catchupProgramme == null) {
-            return 0;
-        }
-        long whole = Math.max(0, catchupProgramme.end - catchupProgramme.start);
         if (engine != null) {
             long duration = engine.duration();
             if (duration > 0) {
                 return duration;
             }
         }
-        return whole;
+        if (catchupProgramme == null) {
+            return 0;
+        }
+        return Math.max(0, catchupProgramme.end - catchupProgramme.start);
     }
 
     private long catchupPosition() {
@@ -2053,7 +2052,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private void seekCatchup(long delta) {
         Engine e = engine;
-        if (e == null || !prepared) {
+        if (e == null || !prepared || !isSeekable()) {
             return;
         }
         long total = catchupDuration();
@@ -2293,7 +2292,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         panel.setVisibility(View.GONE);
         list.setAdapter(null);
         root.requestFocus();
-        if (isCatchup()) {
+        if (isSeekable()) {
             showCatchupBar(true);
         }
     }
@@ -2601,11 +2600,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     }
 
     private void updateBannerBadge(IptvChannel channel) {
-        boolean replay = channel != null && current != null && channel.key().equals(current.key())
-                && isCatchup();
-        bannerBadge.setText(replay ? "Catch-up" : "Live");
-        bannerBadge.setTextColor(replay ? theme.onAccent : theme.onLive);
-        bannerBadge.setBackground(rounded(replay ? theme.accent : theme.live,
+        boolean mine = channel != null && current != null && channel.key().equals(current.key());
+        boolean replay = mine && isCatchup();
+        boolean vod = mine && isVod();
+        bannerBadge.setText(replay ? "Catch-up" : vod ? "VOD" : "Live");
+        bannerBadge.setTextColor(replay || vod ? theme.onAccent : theme.onLive);
+        bannerBadge.setBackground(rounded(replay || vod ? theme.accent : theme.live,
                 Math.min(theme.cornerRadiusDp, 6)));
     }
 

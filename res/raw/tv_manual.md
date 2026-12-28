@@ -564,10 +564,12 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: versionName 2.22, versionCode 24. It adds the user's own IPTV sources (M3U, Xtream
+- Current build: versionName 2.24, versionCode 26. It adds the user's own IPTV sources (M3U, Xtream
   Codes, Stalker) and TV providers (SunNXT, JioTV, Tata Play, ZEE5, JioHotstar) as sources next to
   Airtel TV, an ExoPlayer and MediaPlayer built-in player with Widevine and ClearKey DRM, the
-  day-tabbed player guide and catch-up, and per-channel remembered players. 2.21 was code 23
+  day-tabbed player guide and catch-up, and per-channel remembered players. 2.23 was code 25 (CDN
+  cookie jar for Widevine playback, video quality and audio track options, one-time player hint
+  reset); 2.24 is code 26 (VOD transport bar and pause/seek/skip controls). 2.21 was code 23
   (assistant skills, run budgets, update_plan and ask_user, shell allowlist, scheduler, reply voice
   by script with Sarvam, listening mute, Continue row and suggestion chips, Scheduled and Test voice
   pages); 2.20 was code 22 (Kilo Code, OpenCode, extra voice-key fallback, Assistant key bindings,
@@ -1212,7 +1214,8 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
   and body/response format from Kodi `inputstream.adaptive.license_key` (`URL|headers|body|response`,
   `R{SSM}` raw challenge, `B`/`J`/`JB` response, provision support). No key extraction, `.wvd`, CDM
   emulation, decryption, downloading or recording is involved. Unsupported DRM says so and offers
-  Kodi. A provider resolves DASH or HLS with Widevine by returning the manifest plus that
+  Kodi. Widevine L1 video runs in the protected video path: screencap and screenrecord show it
+  black, and downloaded encrypted catch-up segments would not play outside the CDM. A provider resolves DASH or HLS with Widevine by returning the manifest plus that
   `license_key` property, so it plays in the same built-in player.
 - Handoff: VLC gets the User-Agent and Referer only; Kodi gets every header (pipe headers, or
   inputstream.adaptive headers and license properties for DASH and DRM). A source that needs
@@ -1229,7 +1232,9 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
   returns to live; a bar shows title, position and total time. M3U catch-up attributes or templates,
   Xtream archive, Stalker archive, JioTV (up to 7 days on catch-up channels) and Tata Play (8 days)
   supply catch-up; other sources show the guide where they have one but cannot replay past
-  programmes.
+  programmes. VOD streams (M3U/Xtream entries kept with Live only off) show the same bar with the
+  channel title; OK or play/pause pauses, LEFT/RIGHT skip 10 s (60 s when held), and MENU/INFO
+  still opens the options.
 - Where it shows [U]: TV Home Settings > IPTV sources (list with a status line per source such as
   "649 channels, updated 5 min ago" or the last error; add and edit pages for type, link, login,
   User-Agent template, headers, player; refresh; remove); the channel browser and search list IPTV
