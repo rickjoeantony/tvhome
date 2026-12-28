@@ -397,8 +397,10 @@ public class HomeActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && resumed) {
-            reloadLive(); // the channel browser's source picker also sets the default source
+        // The channel browser's source picker also sets the default source. Before the first rows,
+        // onResume's wait for loadHome stands.
+        if (hasFocus && resumed && scroll.getVisibility() == View.VISIBLE) {
+            reloadLive();
         }
     }
 
