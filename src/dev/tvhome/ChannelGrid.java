@@ -356,7 +356,7 @@ final class ChannelGrid extends FrameLayout {
     }
 
     /** Initials of the first two words that aren't HD, TV and the like: "Aurora News HD" is AN. */
-    static String monogram(String name) {
+    private static String monogram(String name) {
         StringBuilder letters = new StringBuilder();
         int count = 0;
         String first = null;
