@@ -145,7 +145,7 @@ final class AppMenu {
                 onChanged.run();
             });
         }
-        showList(activity, title, null, new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
+        showList(activity, title, "Airtel TV", new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
     }
 
     /** Lists hidden apps so one can be shown again. */
