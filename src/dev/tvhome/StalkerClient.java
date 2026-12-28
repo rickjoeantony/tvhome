@@ -779,10 +779,12 @@ final class StalkerClient {
             JSONArray rows = array(js);
             if (rows == null && js instanceof JSONObject) {
                 JSONObject o = (JSONObject) js;
+                // Ministra answers {data: {"<ch_id>": [...]}}, every channel keyed by its id.
+                JSONObject byChannel = o.optJSONObject("data");
+                rows = byChannel == null ? null : byChannel.optJSONArray(ch.id);
                 for (String key : new String[]{"epg", "epg_listings", "items"}) {
-                    rows = o.optJSONArray(key);
-                    if (rows != null) {
-                        break;
+                    if (rows == null) {
+                        rows = o.optJSONArray(key);
                     }
                 }
             }
@@ -799,8 +801,15 @@ final class StalkerClient {
                 if (item == null) {
                     continue;
                 }
-                long start = XtreamClient.epochMs(item.has("time") ? item.opt("time") : item.opt("start"));
-                long end = XtreamClient.epochMs(item.has("time_to") ? item.opt("time_to") : item.opt("end"));
+                // The unix timestamps first: "time" is in the portal's clock, which may not be the TV's.
+                long start = XtreamClient.epochMs(item.opt("start_timestamp"));
+                if (start <= 0) {
+                    start = XtreamClient.epochMs(item.has("time") ? item.opt("time") : item.opt("start"));
+                }
+                long end = XtreamClient.epochMs(item.opt("stop_timestamp"));
+                if (end <= 0) {
+                    end = XtreamClient.epochMs(item.has("time_to") ? item.opt("time_to") : item.opt("end"));
+                }
                 if (start <= 0 || end <= start || end <= dayStart || start >= dayEnd) {
                     continue;
                 }
@@ -812,7 +821,8 @@ final class StalkerClient {
                 if (description.isEmpty()) {
                     description = stripHtml(IptvChannel.str(item, "description").trim());
                 }
-                boolean catchup = days > 0 && start < now && end >= windowStart;
+                boolean archived = !item.has("mark_archive") || XtreamClient.number(item.opt("mark_archive")) != 0;
+                boolean catchup = archived && days > 0 && start < now && end >= windowStart;
                 out.add(new Programme(title, description, start, end, catchup, IptvChannel.str(item, "id")));
             }
             out.sort((a, b) -> Long.compare(a.start, b.start));
