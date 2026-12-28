@@ -251,7 +251,7 @@ CloudStream, VLC menus, TV Settings are native Android views and dump well.
 | RemoteControlService | `com.technicolor.android.remotecontrolservice` | `.DeviceListActivity` (launcher only) | IR setup for TV/soundbar |
 | OBA App | `com.technicolor.oba` | `.MainActivity` (launcher only) | vendor tool, purpose unknown |
 | AmStreamingInputSource | `com.droidlogic.streaming.inputsource` | `.setup.TvInputSetupActivity` (launcher only) | Amlogic test input |
-| TV Home | `dev.tvhome` (2.21) | none; `.HomeActivity` is HOME only | section 8 |
+| TV Home | `dev.tvhome` (2.22) | none; `.HomeActivity` is HOME only | section 8 |
 
 ### 4.2 Not launchable, or uninstalled
 
@@ -564,22 +564,23 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: versionName 2.21, versionCode 23. It adds the assistant's skills (a small core
-  prompt plus built-in, user and learned skills loaded on demand; see Skills below), run budgets,
-  retries and loop detection, update_plan and ask_user, a shell allowlist (ShellPolicy) and API keys
-  bound to their server, the scheduler (sleep timer, reminders, timed requests), new tools
-  (focus_element, wait_for, now_playing, schedule), reply voice by script with Sarvam played piece by
-  piece, a self-healing listening mute, the Continue row and assistant suggestion chips on Home, and
-  the Scheduled and Test voice pages. 2.20 was code 22 (Kilo Code, OpenCode, extra voice-key
-  fallback, Assistant key bindings, hotkey capture, TTS voice preload, segmented long dictation,
-  selectable speech recognizer with Groq/Gemini/Sarvam speech models, always-on bubble, reading-time
-  reply hold, reply voice picker, Sarvam Bulbul cloud voice with system fallback, Gemini
-  thought-signature round-trip, contextual spoken progress, screen-verified complex TV tasks scoped
-  away from casual chat, New chat, Live conversation and JARVIS style); 2.19 was code 21, 2.18 code
-  20, 2.17 code 19, 2.16 code 18, 2.15 code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14, 2.11 code
-  13, 2.10 code 12, 2.9 code 11, 2.8 code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3
-  code 5, 2.2 code 4, 2.1 code 3 [V 2.20 with `dumpsys package dev.tvhome`; 2.21 verified on the
-  emulator only, not yet on the TV].
+- Current build: versionName 2.22, versionCode 24. It adds the user's own IPTV sources (M3U, Xtream
+  Codes, Stalker) and TV providers (SunNXT, JioTV, Tata Play, ZEE5, JioHotstar) as sources next to
+  Airtel TV, an ExoPlayer and MediaPlayer built-in player with Widevine and ClearKey DRM, the
+  day-tabbed player guide and catch-up, and per-channel remembered players. 2.21 was code 23
+  (assistant skills, run budgets, update_plan and ask_user, shell allowlist, scheduler, reply voice
+  by script with Sarvam, listening mute, Continue row and suggestion chips, Scheduled and Test voice
+  pages); 2.20 was code 22 (Kilo Code, OpenCode, extra voice-key fallback, Assistant key bindings,
+  hotkey capture, TTS voice preload, segmented long dictation, selectable speech recognizer with
+  Groq/Gemini/Sarvam speech models, always-on bubble, reading-time reply hold, reply voice picker,
+  Sarvam Bulbul cloud voice with system fallback, Gemini thought-signature round-trip, contextual
+  spoken progress, screen-verified complex TV tasks scoped away from casual chat, New chat, Live
+  conversation and JARVIS style); 2.19 was code 21, 2.18 code 20, 2.17 code 19, 2.16 code 18, 2.15
+  code 17, 2.14 code 16, 2.13 code 15, 2.12 code 14, 2.11 code 13, 2.10 code 12, 2.9 code 11, 2.8
+  code 10, 2.7 code 9, 2.6 code 8, 2.5 code 7, 2.4 code 6, 2.3 code 5, 2.2 code 4, 2.1 code 3
+  [V 2.20 with `dumpsys package dev.tvhome`; 2.21 verified on the emulator only; 2.22 provider
+  clients pass JVM mock harnesses and its provider pages render on the emulator, not yet run on
+  the TV].
 - 2.21 manifest additions: RECEIVE_BOOT_COMPLETED, USE_EXACT_ALARM (SCHEDULE_EXACT_ALARM up to API
   32) and the unexported `.ScheduleReceiver` (Scheduler's alarms, BOOT_COMPLETED,
   MY_PACKAGE_REPLACED). AgentService now listens to window state events only.
@@ -1113,7 +1114,8 @@ came in 2.18 [U at runtime, from source]:
   "seven hundred and fifty five") when it is in the channel list, or when the list is unavailable and
   the user said a verb or "channel"; a channel by a name that matches exactly one channel (the HD twin
   unless "SD" was said); an app by alias (youtube, hotstar, xstream, vlc, kodi, cloudstream, firefox or
-  browser) or exact label with a verb such as open or launch.
+  browser) or exact label with a verb such as open or launch; since 2.22, with a channel verb, an IPTV
+  channel whose name equals the words when no Airtel channel name contains them (see IPTV sources).
 - On Airtel live TV (2.21), "next" and "previous" become channel up and down (Airtel's player has
   no media session); play, pause, stop, rewind and fast forward there go to the model.
 - While the assistant waits for an answer (an ask_user question, or its last reply ended with
@@ -1146,7 +1148,8 @@ Built-in skills, `res/raw/skill_<name>.md`, each with front matter (`name`, `des
 `live_tv`, `apps_and_search`, `youtube_and_music`, `playback_and_volume`, `settings_pages`,
 `screen_navigation`, `device_tasks` (the read, act, verify loop and the Termux example),
 `troubleshooting`, `tamil_requests`, `live_facts` (scores, news, weather: show them, never guess),
-`power_and_sleep`, `files_and_casting`, `tv_home` (TV Home and the assistant's own settings). They
+`power_and_sleep`, `files_and_casting`, `tv_home` (TV Home and the assistant's own settings), `iptv`
+(2.22: IPTV sources, players and their errors). They
 are read by a fixed name list in `Skills.java`, so a missing file only drops that skill.
 
 User and learned skills are markdown files in TV Home's private storage (`files/skills/<name>.md`,
@@ -1168,7 +1171,142 @@ front matter `name`, `description`, `source: user|learned`). Names are lower cas
   TV"); OK on one shows its description and text, one focusable line per paragraph so the D-pad
   scrolls through it. [V renders, emulator 2026-12-27]
 
-### 8.15 The TV's manual
+### 8.15 IPTV sources (2.22)
+
+TV Home 2.22 (code 24) adds the user's own IPTV sources next to Airtel's live TV [U: built and
+JVM-tested with mock servers; not yet run on the emulator or the TV].
+
+- Source types: an M3U playlist (a link; gzip and odd charsets are sniffed, VOD and series entries
+  are dropped while "Live only" is on), an Xtream Codes account (server, username, password; the
+  panel's live categories and streams), and a Stalker/Ministra portal (portal link and MAC
+  `00:1A:79:XX:XX:XX`, optional login, and optional serial, device ids and signature, left empty
+  unless the provider gave them, since portals lock to the first ones they see).
+- Each source also has a name, on/off, Live only, an EPG (XMLTV) link (empty uses the playlist's
+  `x-tvg-url`), a player choice (Auto, Built-in, VLC, Kodi) and its HTTP identity: a User-Agent
+  template or a custom string, Referer, Origin and extra headers (Cookie, X-Forwarded-For...).
+- Storage: SharedPreferences `iptv`, not `Prefs`, so sources never go into a Settings backup;
+  channel lists are cached under `files/iptv/` per source and load in the background. Passwords,
+  MACs and tokenised links are credentials: TV Home never logs them.
+- Header precedence, low to high: TV Home's default User-Agent < the source's template or custom
+  UA, Referer, Origin and extra headers < the channel's own headers (`#EXTHTTP` < `#EXTVLCOPT` <
+  `|pipe` headers on the URL). Per-channel values win because Indian lists often need their own UA
+  per channel.
+- User-Agent templates (`UserAgents.java`): TV Home (default, `TVHome/2.22 (Linux; Android 14)`),
+  TiviMate, OTT Navigator, Sparkle TV, AuthoIPTV, Kodi, NS Player, VLC, IPTV Smarters, ExoPlayer,
+  MAG box (for Stalker portals), Chrome, JioTV, Custom. Providers often allow only the apps they
+  support, so a 403 usually means "try another template".
+- Stalker play links expire within seconds: each play asks the portal for a fresh one
+  (`create_link`) right before starting, never from a cache.
+- Which player (first match wins): DRM for Widevine or ClearKey that the TV's MediaDrm supports
+  goes to the built-in ExoPlayer, then Kodi, VLC; other DRM systems (PlayReady, Kodi's newer DRM
+  JSON) go to Kodi, then built-in, VLC; Smooth Streaming (`.ism`, `.isml`, `sstr`) goes to Kodi, VLC;
+  DASH (`.mpd`) goes to the built-in player, then Kodi, VLC; `udp`, `rtp`, `rtmp`, `rtmps`, `rtmpe`,
+  `rtmpt`, `rtmpte`, `mms`, `mmsh`, `mmst` and `srt` links go to VLC, Kodi; HLS and progressive TS,
+  MP4 or MKV go to the built-in player, then VLC, Kodi. The built-in player tries ExoPlayer (Media3
+  1.11.2, plus Android MediaPlayer as fallback and for streams ExoPlayer can't open), with the
+  stream's headers. If it fails (error before the first frame, a stall, no video track, as with
+  HEVC in TS) the channel moves to the next player, and the working player and built-in engine are
+  remembered per channel. A source's player setting overrides Auto, except that a forced built-in
+  only applies when the built-in player can take the stream at all.
+- DRM: ExoPlayer uses only the TV's own Widevine or ClearKey CDM, taking the license URL, headers
+  and body/response format from Kodi `inputstream.adaptive.license_key` (`URL|headers|body|response`,
+  `R{SSM}` raw challenge, `B`/`J`/`JB` response, provision support). No key extraction, `.wvd`, CDM
+  emulation, decryption, downloading or recording is involved. Unsupported DRM says so and offers
+  Kodi. A provider resolves DASH or HLS with Widevine by returning the manifest plus that
+  `license_key` property, so it plays in the same built-in player.
+- Handoff: VLC gets the User-Agent and Referer only; Kodi gets every header (pipe headers, or
+  inputstream.adaptive headers and license properties for DASH and DRM). A source that needs
+  Cookie, Origin or custom headers therefore falls back to Kodi rather than VLC.
+- Built-in player keys [U]: up/down and CH+/- change channel within the source and group (the tune
+  waits until zapping stops); OK opens the channel list; LEFT the groups; RIGHT, INFO or MENU the
+  options (audio and subtitle tracks, picture aspect, Guide and catch-up, Go live while replaying,
+  open in VLC or Kodi, favourites); digits enter a number; BACK stops and closes. It releases the
+  decoder when it closes, so Airtel TV gets it back. The GUIDE key opens the channel list.
+- Guide and catch-up [U]: Options > Guide and catch-up lists the channel's programmes for today and
+  up to the source's catch-up days, one day tab per day; LEFT and RIGHT switch days, UP/DOWN move
+  through programmes, OK on a past programme plays catch-up and OK on a live one returns to live.
+  During catch-up LEFT/RIGHT seek (faster when held), OK or play/pause pauses, and Options > Go live
+  returns to live; a bar shows title, position and total time. M3U catch-up attributes or templates,
+  Xtream archive, Stalker archive, JioTV (up to 7 days on catch-up channels) and Tata Play (8 days)
+  supply catch-up; other sources show the guide where they have one but cannot replay past
+  programmes.
+- Where it shows [U]: TV Home Settings > IPTV sources (list with a status line per source such as
+  "649 channels, updated 5 min ago" or the last error; add and edit pages for type, link, login,
+  User-Agent template, headers, player; refresh; remove); the channel browser and search list IPTV
+  channels by source and group; the Live TV row on Home. IPTV favourites are kept by channel key
+  (`sourceId/id`) apart from Airtel favourites (numbers).
+- Assistant: `list_channels` takes `source` (airtel by default, a source's name or id, or `all`)
+  and `group`, and lists IPTV channels as `name · number · group · source · key=...`;
+  `tune_channel` takes `source` and `key` and plays through `IptvPlayer.play`; a name Airtel lacks
+  falls back to IPTV and the result says which source played it. `list_iptv_sources` (name, type,
+  channel count, on/off, status, id) and `refresh_iptv` (one source or all, waits up to 60 s).
+  `now_playing` names the IPTV channel while `IptvPlayerActivity` is in front (the newest
+  `IptvStore.recent` key). Tool results never carry links, passwords, MACs or tokens: statuses and
+  errors are scrubbed of URLs, MAC addresses and the source's own login before the model sees
+  them, and playlist text marks the chat untrusted like a web page (risky shell commands and other
+  links ask first). Instant commands play an IPTV channel only when Airtel has no channel with
+  those words and an IPTV name matches exactly ("Playing BBC World News HD from Home list.").
+  Skill `iptv` carries the model's side.
+
+### 8.16 TV providers (2.22)
+
+TV Home 2.22 (code 24) adds OTT TV providers as separate sources next to Airtel TV and the IPTV
+sources [V emulator 2026-12-28: the five providers are ready and open their sign-in pages; U on the
+TV; client logic passes JVM mock harnesses].
+
+- Providers are plain Java clients behind one interface (`OttProvider`: metadata, sign-in method,
+  `sendOtp`/`signIn`/`signOut`, `signedIn`, `channels`, `resolve` for live and catch-up,
+  `catchupDays`, `programmes`, `note`) plus `OttSession` and one `OttProviders.ALL` entry each, so
+  Settings, the channel browser, the config receiver and the assistant draw their pages from the
+  metadata. Each provider is one `IptvSource` with `id = type` (`sunnxt`, `jiotv`, `tataplay`,
+  `zee5`, `jiohotstar`), its account in username/password, chosen channel languages in `languages`
+  and sign-in state in `session` (saved inside the `iptv` prefs entry, never in `Prefs` or a
+  backup).
+- SunNXT is ready: mobile number or email and password (`ACCOUNT_PASSWORD`), register-this-TV plus
+  sign-in with SunNXT's app AES payloads, client key renewal before expiry, one live channel list
+  request per language (Tamil first, or the user's picked languages), per-language EPG in IST and
+  playback through the TV's own Widevine CDM (`inputstream.adaptive` `license_key`
+  `URL|headers|R{SSM}|`, manifest with SunNXT's app User-Agent). It never enters the TV as
+  another device or evicts one: past the device limit it shows "SunNXT allows N devices; remove one
+  in the SunNXT app or website" and any device-management link SunNXT returned (shown in Settings
+  only, never saved). No content-key extraction, CDM emulation or downloading is involved; the
+  TV's own DRM plays the stream.
+- JioTV is ready: Jio mobile number and OTP (`MOBILE_OTP`), channel list and per-channel catch-up
+  flag, up to 7 days of catch-up (programme id `srno` recovered from the EPG; saved access,
+  refresh and SSO tokens in `OttSession`), live and catch-up streams through the built-in player.
+- Tata Play is ready: mobile number or 10-digit subscriber ID and OTP (`MOBILE_OTP`), the channels
+  in the account's pack, encrypted stream addresses decoded with the app AES constant, DASH
+  playback with Widevine, 8 days of catch-up and EPG; account tokens stay in `OttSession`.
+- ZEE5 is ready: mobile number or email and OTP (`MOBILE_OTP`), live channel discovery and HLS
+  playback, plus the channel guide today; most channels need a ZEE5 plan. No catch-up.
+- JioHotstar is ready: mobile number and OTP (`MOBILE_OTP`), guest and user BFF sessions with
+  cookies in `OttSession`, live channel discovery from the news sitemap, the live news page and
+  known linear channels, language filters, direct HLS or Widevine DASH playback with prefetched CDN
+  cookie and a `license_key` for Widevine, and the guide today. No catch-up; live TV channels need a
+  JioHotstar plan. Device-limit, sign-in and paywall errors explain what to do and never evict a
+  device or sign out by themselves.
+- Catch-up: providers supply it through `OttProvider`; M3U uses the parser's catchup attributes
+  (`catchup`, `catchup-source`, `catchup-days`, `catchup-correction`) and templates (`${start}`,
+  `${end}`, `${timestamp}`, `${duration}`, `{utc}`, `{lutc}`, `{Y}{m}{d}{H}{M}{S}`, Kodi/Java
+  date formats, append/shift/flussonic/xc/timeshift modes); Xtream uses `tv_archive` and
+  `tv_archive_duration` with `/timeshift/USER/PASS/MINUTES/YYYY-MM-DD:HH-MM/ID.ts` and
+  `get_simple_data_table` for the guide; Stalker reads the `tv_archive` flag and uses
+  `create_link` with archive parameters and `get_epg_info` best-effort. Playlist channels without
+  EPG return an empty programme list.
+- UI: ChannelBrowser's "Channel source" picker has sections Airtel TV; TV providers (SunNXT,
+  JioTV, Tata Play, ZEE5, JioHotstar: signed in selects it, else "<brand>: sign in" opens its
+  Settings page); IPTV sources under the IPTV heading; Manifest sources. The browser title shows the provider brand. Settings > TV channels lists
+  Airtel TV (info) and TV providers; each provider's page is driven by metadata: account and
+  password or OTP or token, Sign in/Sign out, status, language multi-select (or comma list) and
+  Refresh channels. Secrets stay in memory until sign-in succeeds and are masked; a hint suggests
+  signing in from a computer; no provider network call runs on the main thread. Failed sign-in
+  never overwrites the saved account and password.
+- Assistant: `list_iptv_sources` includes every provider (type, channel count, on/off, status,
+  languages, id) without account details, passwords, tokens or session values; provider channels
+  list and tune by brand like IPTV. `res/raw/skill_iptv.md` has a short TV providers paragraph and
+  `res/raw/tv_skill.md`'s core lines mention providers.
+
+### 8.17 The TV's manual
 
 - `res/raw/tv_manual.md`: this skill (SKILL.md body plus the references, without
   the developer notes on the laptop and without `<!-- laptop-only -->` blocks), read one section at a time by
@@ -1226,4 +1364,19 @@ front matter `name`, `description`, `source: user|learned`). Names are lower cas
 | The assistant ignores a skill or makes up a step | the model only sees each skill's one-line description until it calls `load_skill`; a learned skill may be out of date: delete it in Settings > Assistant > Personalise > Skills |
 | Shell tool says it is off | Settings > Assistant > Allow shell commands |
 | BACK did nothing once | with the panel closed and a reply speaking, the first BACK only stops the speech (2.21); press it again |
+
+### 9.3 IPTV sources (2.22)
+
+| Symptom | Check / fix |
+| --- | --- |
+| A source shows 0 channels or "Loading..." for long | refresh it in TV Home Settings > IPTV sources (or ask the assistant to refresh IPTV); a big playlist takes a minute; the status line shows the last error |
+| 403, "Access denied" or "server refused" | the provider allows only certain apps: pick another User-Agent template for the source (TiviMate, OTT Navigator, VLC, Kodi, MAG box), or set the Referer or Origin the provider documents |
+| Stalker portal says the MAC is blocked, or the handshake fails | the provider has to allow this MAC; use the MAC the subscription is for; leave serial and device ids empty unless the provider gave them |
+| Xtream "account expired", "auth failed" or 401 | the subscription ended or the login is wrong; only the provider can fix it |
+| Plays for a few seconds then stops | the account's connection limit (stop it on other devices); a Stalker link expired: play it again for a fresh one |
+| Channel opens Kodi, or says it needs Kodi | DASH or DRM channel: only Kodi with inputstream.adaptive plays it; install or enable Kodi |
+| Channel opens VLC | a udp or rtmp link, fMP4 HLS, or the built-in player failed on it (no video track, as with HEVC in TS) |
+| Picture black but sound plays in the built-in player | HEVC in TS, which MediaPlayer can't show: open it in VLC from the player's options, or set the source's player to VLC |
+| The assistant played an IPTV channel, not Airtel's | it uses IPTV only when Airtel has no channel by that name; say the Airtel number or "on Airtel" |
+| The assistant says a source is turned off or there are none | sources are switched on and added only in TV Home Settings > IPTV sources; the assistant can't add or edit them |
 

@@ -2031,7 +2031,7 @@ final class SettingsDialog {
                 signed.add(p.brand());
             }
         }
-        return signed.isEmpty() ? "SunNXT and more: sign in with your own subscriptions"
+        return signed.isEmpty() ? "Sign in with your own subscriptions"
                 : String.join(", ", signed) + " signed in";
     }
 
@@ -2059,8 +2059,8 @@ final class SettingsDialog {
                     : IptvStore.providerUsable(activity, source) ? "Signed in" : "Sign in";
             link(rows, p.brand(), status, value, () -> openProviderPage(p));
         }
-        rows.addView(line("SunNXT plays your own subscription's channels through the TV's own DRM. Other"
-                + " providers are coming soon.", 14, theme.textSecondary));
+        rows.addView(line("Each provider plays your own subscription's channels through TV Home's player,"
+                + " with the TV's own DRM where the provider uses it.", 14, theme.textSecondary));
         rows.addView(line(IPTV_EASIER + " providers lists them, provider-login NAME ACCOUNT PASSWORD signs in,"
                 + " provider-otp and provider-verify handle OTP codes, and provider-logout signs out.", 14,
                 theme.textSecondary));
