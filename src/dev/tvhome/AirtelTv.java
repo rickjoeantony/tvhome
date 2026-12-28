@@ -49,9 +49,10 @@ final class AirtelTv {
     }
 
     static void tune(Context context, String channelNumber) {
-        prefs(context).edit().putString(KEY_LAST_CHANNEL, channelNumber).apply();
-        Prefs.addRecentChannel(context, channelNumber);
-        open(context, LIVE_TV + "&channelNo=" + channelNumber);
+        if (open(context, LIVE_TV + "&channelNo=" + channelNumber)) { // a failed tune isn't one to resume
+            prefs(context).edit().putString(KEY_LAST_CHANNEL, channelNumber).apply();
+            Prefs.addRecentChannel(context, channelNumber);
+        }
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -70,7 +71,8 @@ final class AirtelTv {
         return names;
     }
 
-    private static void open(Context context, String link) {
+    /** Whether Airtel's app took the link. */
+    private static boolean open(Context context, String link) {
         Intent intent = new Intent()
                 .setComponent(new ComponentName(PACKAGE, MAIN))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -78,8 +80,10 @@ final class AirtelTv {
                 .putExtra("DeepLinkURL", link);
         try {
             context.startActivity(intent);
+            return true;
         } catch (ActivityNotFoundException | SecurityException e) {
             Toast.makeText(context, "Airtel TV is not available", Toast.LENGTH_SHORT).show();
+            return false;
         }
     }
 }
