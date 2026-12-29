@@ -23,6 +23,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,41 +112,50 @@ final class AppMenu {
         showList(activity, app.label, null, new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
     }
 
-    /** The menu for a channel tile on Home; onChanged runs after it is added, moved or removed. */
+    /** The menu for an Airtel channel tile on Home; onChanged runs after it is added, moved or removed. */
     static void showChannel(Activity activity, String number, String title, Runnable onChanged) {
+        showFavourite(activity, number, title, "Airtel TV", () -> AirtelTv.tune(activity, number), onChanged);
+    }
+
+    /**
+     * The menu for a channel tile on Home, item being its number or IPTV key: watch it, move it
+     * along the first of the user's lists (the Live TV row, which mixes Airtel and IPTV channels),
+     * or add or remove it there.
+     */
+    static void showFavourite(Activity activity, String item, String title, String note, Runnable watch,
+            Runnable onChanged) {
+        FavouriteLists.ChannelList first = FavouriteLists.first(activity);
+        List<String> order = new ArrayList<>(first.items);
+        int at = order.indexOf(item);
+        String list = first.name;
         Map<String, Runnable> items = new LinkedHashMap<>();
-        items.put("Watch", () -> AirtelTv.tune(activity, number));
-        if (FavouriteChannels.canMove(activity, number, -1)) {
+        items.put("Watch", watch);
+        if (at > 0) {
             items.put("Move to start", () -> {
-                List<String> favourites = FavouriteChannels.numbers(activity);
-                favourites.remove(number);
-                favourites.add(0, number);
-                FavouriteChannels.set(activity, favourites);
+                order.remove(item);
+                order.add(0, item);
+                FavouriteLists.setItems(activity, first.id, order);
                 onChanged.run();
             });
             items.put("Move left", () -> {
-                FavouriteChannels.move(activity, number, -1);
+                Collections.swap(order, at, at - 1);
+                FavouriteLists.setItems(activity, first.id, order);
                 onChanged.run();
             });
         }
-        if (FavouriteChannels.canMove(activity, number, 1)) {
+        if (at >= 0 && at < order.size() - 1) {
             items.put("Move right", () -> {
-                FavouriteChannels.move(activity, number, 1);
+                Collections.swap(order, at, at + 1);
+                FavouriteLists.setItems(activity, first.id, order);
                 onChanged.run();
             });
         }
-        if (FavouriteChannels.contains(activity, number)) {
-            items.put("Remove from favourites", () -> {
-                FavouriteChannels.toggle(activity, number);
-                onChanged.run();
-            });
-        } else {
-            items.put("Add to favourites", () -> { // from Continue on Home
-                FavouriteChannels.toggle(activity, number);
-                onChanged.run();
-            });
-        }
-        showList(activity, title, "Airtel TV", new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
+        // From Continue on Home it may not be a favourite yet.
+        items.put(at >= 0 ? "Remove from " + list : "Add to " + list, () -> {
+            FavouriteLists.toggle(activity, first.id, item);
+            onChanged.run();
+        });
+        showList(activity, title, note, new ArrayList<>(items.keySet()), new ArrayList<>(items.values()));
     }
 
     /** Lists hidden apps so one can be shown again. */
