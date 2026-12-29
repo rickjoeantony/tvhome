@@ -30,11 +30,11 @@ y≈386    │ [Sun TV ][YouTube][  453  ][Netflix][Hotstar]            │
 y≈500    │ My apps          [ bottom fade scrim, 56 dp ]            │
 ```
 
-Sections, in the user's order (Settings > Home layout > Sections, each can be hidden or moved):
+Sections, in the user's order (Settings > Home > Sections, each can be hidden or moved):
 
 | Section | What it shows |
 |---|---|
-| Live TV | Live TV (resumes the last channel tuned from TV Home; "Watch now" until there is one), Favourites, All channels, then the favourite channels. One row that slides |
+| Live TV | Live TV, which follows Settings > TV channels > Default source: on Airtel TV it resumes the last channel tuned from TV Home ("Watch now" until there is one); on an IPTV or provider source it resumes the last channel played from it, or says "Press OK to pick a channel" and opens the channel browser on it. Its kind line names the source. Then Favourites, All channels and the favourite channels; a favourite without a name shows "Channel N" and its source. One row that slides |
 | Assistant suggestions | An Ask chip (opens the assistant listening), then 3 or 4 requests ("Put on" the first named favourite, "What's on now?", "Play Tamil songs on YouTube", "Sleep in 30 minutes"). OK opens `AssistantActivity` with a String extra `request`. Chips are tiles 40 dp tall, zoom capped at 1.05 |
 | Continue | One row, newest first: channels tuned from TV Home (`Prefs.recentChannelTimes`) mixed with apps used from anywhere (`UsageStatsManager`, falling back to Home's own launch records). Airtel's own app is left out; its channels stand for it |
 | My apps | Pinned apps. Empty, it shows one Add apps tile that lists apps to pin |
@@ -100,7 +100,7 @@ Stock Android 14 ships **variable Roboto**. The families available are `sans-ser
 | LIVE badge, counts, kickers, key caps | 12 | 500–700, CAPS, letterSpacing 0.08–0.16 | onLive / accentText / text | labelSmall |
 | Details, hints, captions | 14 | 400–500 | textSecondary | bodyMedium |
 
-Use weights below 300 only at 28 sp and above. Minimums: **12 sp** for caps labels and badges, **14 sp** for any sentence (details, hints, captions). Tile text scales with the tile and the UI scale setting but stays at 12 sp or more. The miniatures in Settings (Appearance preview, theme cards) are pictures of Home and may go to 10 sp.
+Use weights below 300 only at 28 sp and above. Minimums: **12 sp** for caps labels and badges, **14 sp** for any sentence (details, hints, captions). Tile text scales with the tile and the UI scale setting but stays at 12 sp or more. The miniatures in Settings (Look & feel preview, theme cards) are pictures of Home and may go to 10 sp.
 
 ## 5. Colour tokens
 
@@ -164,7 +164,7 @@ Notes:
    - Show the channel number large in tabular digits, with the name below.
    - Tint each tile with a gradient whose hue comes from `name.hashCode()` (saturation and value fixed per theme), so channels are easy to tell apart.
    - Add a LIVE pill. Its dot pulses (alpha 1→0.4, 1.2 s) only on the focused tile.
-6. **Idle dim** (tvOS: "after a period of inactivity, out-of-focus content dims", [HIG Images](https://developer.apple.com/design/human-interface-guidelines/images)): after 30 s with no key press, fade unfocused rows to 0.4 and raise the glow. Any key restores them in 150 ms. *Not built.* Built instead, off by default: the **idle clock** (Settings > Home layout). After 5, 10 or 30 minutes on Home with no key, Home dims under 85 % black with a 96 sp clock and the date, placed a little differently each time; the next key only wakes it.
+6. **Idle dim** (tvOS: "after a period of inactivity, out-of-focus content dims", [HIG Images](https://developer.apple.com/design/human-interface-guidelines/images)): after 30 s with no key press, fade unfocused rows to 0.4 and raise the glow. Any key restores them in 150 ms. *Not built.* Built instead, off by default: the **idle clock** (Settings > Home > Idle clock). After 5, 10 or 30 minutes on Home with no key, Home dims under 85 % black with a 96 sp clock and the date, placed a little differently each time; the next key only wakes it.
 7. **Theme picker with live preview** using a flavour + accent model, as in Catppuccin ports:
    - Swatch cards render a miniature home: background, three tiles and the ring.
    - The second step picks an accent from the theme's own palette.
@@ -201,7 +201,7 @@ Wolf Launcher was not reviewed because its listing was unavailable.
   - "Banners" with an aspect ratio below 1.4 are rejected, since square ones blur when cropped (CleanYourTV `isBannerShaped`).
 - Grid: `LinearLayout` rows. The package scan is shared and kept until a package broadcast or 5 minutes. Each resume compares the new lists with what is shown and rebuilds only a section that changed.
 - Focus: rebuilt rows refocus the tile with the same tag. Home recreated after Settings refocuses the tile focused before. A section above the focus that changes height scrolls the focused tile back into view. The Home key from inside an app keeps the focus; pressed on Home, it goes back to the top row. *Not built:* per-row focus memory (override `addFocusables` on each row; when `!hasFocus()` and the direction is up or down, add only the last-focused child). UP and DOWN land on the nearest tile.
-- Wallpaper: patterns and pictures are drawn once at screen size. In Settings they are drawn on a background thread, only for the latest change. The Appearance preview scales the window's wallpaper rather than drawing another.
+- Wallpaper: patterns and pictures are drawn once at screen size. In Settings they are drawn on a background thread, only for the latest change. The Look & feel preview scales the window's wallpaper rather than drawing another.
 - Clock: `TextClock`, which ticks once a minute itself.
 
 ## 8. Do / Don't
@@ -223,3 +223,36 @@ Wolf Launcher was not reviewed because its listing was unavailable.
 - Use 300/500 ms Material timings on key repeat.
 - Move focus without user input.
 - Show more than three stacked panels or rows' worth of chrome on screen, which overloads the viewer ([layouts](https://developer.android.com/design/ui/tv/guides/styles/layouts)).
+
+## 9. Channel browser
+
+Full-screen dialog over Home (`ChannelBrowser`, `ChannelSearch`, `ChannelGrid`), same safe margins, wallpaper and 56 dp bottom scrim.
+
+| Item | Value |
+|---|---|
+| Header | 24 dp top padding. Left: a shelf like Home's naming what has focus: kicker 12 sp caps `accentText` (number and group, or the source), title 28 sp, detail 15 sp `textSecondary` (catch-up days, favourite hint, channel count, key hint). Fixed-size single lines, so a new focus only redraws them |
+| On now panel | Right of the shelf, 300 dp wide, 24 dp gap: "On now" 12 sp caps, programme 17 sp, a 3 dp progress bar (`mutedFill` track, `accent` fill), then "25 min left · Next 21:30 Title" 14 sp. Looked up on one worker thread 350 ms after focus rests, 64 channels cached; hidden without a programme now. Typed digits take its place as "CH 75_" at 34 sp light |
+| Tab row | 48 dp tall, 8 dp under the header. Source chip first ("Demo TV ▾", 40 dp, max 260 dp, `raised` fill with a 1 dp `outline`; focused: `accent` fill, `onAccent` text, zoom 1.05), a 1×24 dp divider, then the strip: Search (18 dp magnifier), Favourites, Recent, a divider, All and the groups (first 24 as chips, then "More groups ▾") |
+| Tab chips | 40 dp, 16 sp, 16 dp padding, 8 dp apart, max 260 dp, radius `min(theme, 20)`. Selected: `mutedFill` with an 18×3 dp `accent` bar 5 dp above the bottom. While the strip has focus the selected chip turns `accent` with `onAccent` text and zooms 1.05 (150 ms, 90 ms on key repeat). Only drawable states change: no layout pass |
+| Search row | 52 dp pill field (radius 26, fill `surface`+`text` 8 %, 10 % and a 2 dp ring focused). Scope chips to its right, 44 dp, 16 sp, max 200 dp: "<source>" and "All sources"; the chosen one has a tick and `mutedFill`; hidden when no other usable source exists |
+| Cards | 5 columns, **160×108 dp** (72 dp logo band over a 36 dp caption), 16 dp gaps, 22 dp of ring room above the first row. The band is `logoBand` tinted 20 % (12 % on light themes) with a hue from the name's hash. Caption: number pill 12 sp bold tnum on `accentSoft`, name 14 sp. Favourites get a 22 dp star badge; results from several sources get a 12 sp source tag |
+| Monogram | A card without a logo shows the name's initials, 26 sp bold `text`: the first letters of the first two words, skipping HD, SD, UHD, 4K and TV ("Aurora News HD" is AN). A logo not in memory gets 400 ms to arrive before the initials show, so they don't flash. A nameless channel shows its number once |
+| Empty state | Centred in the grid's area: 36 dp icon (`textSecondary`), 12 dp, title 20 sp, 6 dp, explanation 15 sp (max 600 dp, 3 lines), 20 dp, up to two buttons 44 dp tall (16 sp, 22 dp padding, `mutedFill` and a 1 dp `outline`; focused: 16 % accent tint and a 2 dp ring) |
+
+Focus: the browser opens on the first card (or the empty list's first button). The tab strip is one focusable: LEFT/RIGHT move the selection, LEFT from the first tab reaches the source chip, DOWN enters the list. UP from the first card row lands on the selected tab, never the nearest chip. Empty-state buttons go UP to the tabs and nowhere else. When a list loads or empties under focus, focus moves to the cards or the button before the old views go, so it never drops to the top. BACK clears the query, then the number list, then closes.
+
+## 10. Settings
+
+Full-screen dialog (`SettingsDialog`) with two panes inside the 48/24 dp margins.
+
+| Item | Value |
+|---|---|
+| Rail | 216 dp wide, 24 dp gap to the panel. Heading block: "Settings" 24 sp over "TV Home <version>" 14 sp. Then one item per category, 48 dp tall, 4 dp apart, 17 sp medium, 16/12 dp padding: Look & feel, Home, TV channels, Assistant, System, Backup & about |
+| Rail item states | Unselected: `textSecondary` on nothing. Selected (its page is on screen): `surface` fill, `text`. Focused: `Theme.tint(surface, accent, 12 %)` with a 2 dp `focusRing`. Radius `min(theme, 12)` |
+| Page heading | Kicker 12 sp caps `accentText` (the breadcrumb, "TV channels  ›  SunNXT"), title 24 sp, hint 14 sp `textSecondary`, each one line; 14 dp to the panel |
+| Panel | `surface`, radius `min(theme, 16)`, 1 dp `outline`, 8 dp padding that focused rows may draw into; it scrolls inside, without fading edges |
+| Rows | **56 dp**, **68 dp** with a detail line, 82 dp with a 112×63 dp wallpaper thumbnail; 2 dp apart. Label 17 sp medium, detail 14 sp `textSecondary`, value at the right: "Value ›" opens a page, "‹ Normal ›" steps (15 sp, min 128 dp so the arrows line up), a tick marks a pick list's choice. Group labels 12 sp caps, 16 dp above (6 dp for the first) |
+| Focused row | `Theme.tint(surface, accent, 12 %)` with a 2 dp `focusRing`, radius `min(theme, 12)`. Rows don't zoom |
+| Grids | Theme: 2 columns of 124 dp cards. Accent colour: 4 columns of 86 dp swatches |
+
+Keys: UP/DOWN on the rail switch category; the page is drawn 60 ms after the rail stops, so a held key draws only the last one. RIGHT or OK enters the panel on the row last focused there (else the page's own pick, such as the next sign-in step). LEFT at the panel's edge returns to the rail; on a value row a fresh LEFT at its first value does too, while a held LEFT stops there. BACK goes up a page, then to the rail, then closes. Focus memory is per page, by row label and then position, so a status line that comes and goes doesn't shift it; a page never moves focus without a key press. Settings reopen on the last category. The page fades in over 200 ms with a 12 dp rise, unless motion is reduced.
