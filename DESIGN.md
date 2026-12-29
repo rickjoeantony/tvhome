@@ -208,7 +208,7 @@ Wolf Launcher was not reviewed because its listing was unavailable.
 
 **Do**
 - Keep text and tiles inside the 48/24 dp safe area. Let the background, glow and bleeding rows reach the screen edge.
-- Give every focus ring at least 3:1 contrast against the background, text at least 4.5:1 and secondary text at least 3:1, on every theme and accent (THEME_AUDIT.md). Draw with the derived tokens in §5 rather than mixing colours in screen code.
+- Give every focus ring at least 3:1 contrast against the background, text at least 4.5:1 and secondary text at least 3:1, on every theme and accent. Draw with the derived tokens in §5 rather than mixing colours in screen code.
 - Draw rings and glow only on the focused view, and use a single ambient glow View recoloured through its paint.
 - Follow the Corner radius setting everywhere with `Math.min(theme.cornerRadiusDp, n)`. Only pill shapes (search field, theme pill, toggles) stay round.
 - Shorten animations to 90 ms or less during key repeat.

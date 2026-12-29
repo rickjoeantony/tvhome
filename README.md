@@ -153,5 +153,5 @@ BUILD_DIR=build-test ./build.sh   # a separate output directory
 - `res/`: drawables, strings, the accessibility and assistant service configs, and `res/raw/` with the assistant's skills and the TV manual.
 - `AndroidManifest.xml`, `build.sh`: manifest and build script. The signing key `tvhome.keystore` stays local (git ignores it); `build.sh` creates one on first run.
 - `tools/`: `fetch-libs.sh`, `assistant-setup.sh`, `assistant-config.sh`, `iptv-config.sh` and `sync-manual.sh`.
-- `DESIGN.md`: layout grid, focus, motion, typography, colour and the channel browser and Settings specs. `THEME_AUDIT.md`: contrast for every theme. `AGENT_SPEC.md`: how the assistant is built.
+- `DESIGN.md`: layout grid, focus, motion, typography, colour and the channel browser and Settings specs.
 - `media/`: demo video and screenshots.

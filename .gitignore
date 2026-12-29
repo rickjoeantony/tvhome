@@ -2,3 +2,6 @@ build*/
 tvhome.keystore
 *.apk
 libs/
+# Internal notes, kept on this laptop only
+THEME_AUDIT.md
+AGENT_SPEC.md
