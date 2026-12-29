@@ -130,7 +130,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private final Runnable zapTune = this::zapNow;
     private final Runnable endNumber = this::endNumber;
     private final Runnable hideBanner = () -> fadeOut(this.banner);
-    private final Runnable hideDigits = () -> this.digitsView.setVisibility(View.GONE);
+    private final Runnable hideDigits = () -> this.digitsBox.setVisibility(View.GONE);
+    private final Runnable autoTuneTick = this::autoTuneTick;
     private final Runnable prepareTimeout = this::onPrepareTimeout;
     private final Runnable firstFrameTimeout = this::noFirstFrame;
     private final Runnable stallTimeout = this::reconnect;
@@ -177,7 +178,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private TextView bannerNowText;
     private ProgressBar bannerNowProgress;
     private TextView bannerNext;
+    /** The typed number, and under it the auto-tune countdown (Prefs.autoTuneNumbers). */
+    private LinearLayout digitsBox;
     private TextView digitsView;
+    private TextView digitsHint;
+    /** With auto-tune, when the typed number tunes (uptime). */
+    private long autoTuneAt;
     private TextView subtitleView;
     private LinearLayout panel;
     private TextView panelTitle;
@@ -436,7 +442,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
      */
     private void beginPlayback(IptvChannel channel, boolean deliberate, boolean launch, Programme programme) {
         handler.removeCallbacks(zapTune);
-        handler.removeCallbacks(endNumber);
+        clearNumber(); // a number being typed would tune over this channel, or stay on screen
         pendingIndex = -1;
         current = channel;
         this.deliberate = deliberate;
@@ -1739,9 +1745,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private void back() {
         if (digits.length() > 0) {
-            handler.removeCallbacks(endNumber);
-            digits.setLength(0);
-            digitsView.setVisibility(View.GONE);
+            clearNumber();
         } else if (overlay != NONE) {
             closeOverlay();
         } else if (pendingIndex >= 0) {
@@ -1867,7 +1871,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         digits.append(digit);
         handler.removeCallbacks(hideDigits);
         handler.removeCallbacks(endNumber);
-        handler.postDelayed(endNumber, DIGIT_PAUSE_MS);
+        handler.removeCallbacks(autoTuneTick);
+        if (Prefs.autoTuneNumbers(this)) {
+            autoTuneAt = SystemClock.uptimeMillis() + Prefs.AUTO_TUNE_MS;
+            autoTuneTick();
+        } else {
+            digitsHint.setVisibility(View.GONE);
+            handler.postDelayed(endNumber, DIGIT_PAUSE_MS);
+        }
         SpannableStringBuilder text = new SpannableStringBuilder("CH ");
         text.setSpan(new RelativeSizeSpan(0.4f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.setSpan(new ForegroundColorSpan(theme.accentText), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -1877,11 +1888,34 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         digitsView.setText(text);
-        digitsView.setVisibility(View.VISIBLE);
+        digitsBox.setVisibility(View.VISIBLE);
+    }
+
+    /** Auto-tune: counts the seconds down under the number, then tunes it. */
+    private void autoTuneTick() {
+        long left = autoTuneAt - SystemClock.uptimeMillis();
+        if (left <= 0) {
+            endNumber();
+            return;
+        }
+        long seconds = (left + 999) / 1000;
+        digitsHint.setText("Tuning in " + seconds + " s  ·  Back cancels");
+        digitsHint.setVisibility(View.VISIBLE);
+        handler.postDelayed(autoTuneTick, left - (seconds - 1) * 1000);
+    }
+
+    /** Drops a number being typed, and its countdown. */
+    private void clearNumber() {
+        handler.removeCallbacks(endNumber);
+        handler.removeCallbacks(autoTuneTick);
+        digits.setLength(0);
+        digitsBox.setVisibility(View.GONE);
     }
 
     private void endNumber() {
         handler.removeCallbacks(endNumber);
+        handler.removeCallbacks(autoTuneTick);
+        digitsHint.setVisibility(View.GONE);
         String number = digits.toString();
         digits.setLength(0);
         if (number.isEmpty()) {
@@ -1904,7 +1938,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             handler.postDelayed(hideDigits, 1500);
             return;
         }
-        digitsView.setVisibility(View.GONE);
+        digitsBox.setVisibility(View.GONE);
         tune(found, true);
     }
 
@@ -3046,15 +3080,22 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         root.addView(buildBanner(), bannerParams());
         root.addView(buildCatchupBar(), catchupBarParams());
 
+        digitsBox = new LinearLayout(this);
+        digitsBox.setOrientation(LinearLayout.VERTICAL);
+        digitsBox.setPadding(px(24), px(10), px(24), px(12));
+        digitsBox.setBackground(rounded(overlayFill(), Math.min(theme.cornerRadiusDp, 16)));
         digitsView = text("", 44, theme.text, LIGHT);
         digitsView.setFontFeatureSettings("tnum");
-        digitsView.setPadding(px(24), px(10), px(24), px(12));
-        digitsView.setBackground(rounded(overlayFill(), Math.min(theme.cornerRadiusDp, 16)));
-        digitsView.setVisibility(View.GONE);
+        digitsBox.addView(digitsView);
+        digitsHint = text("", 15, theme.textSecondary, Typeface.DEFAULT);
+        digitsHint.setFontFeatureSettings("tnum");
+        digitsHint.setVisibility(View.GONE);
+        digitsBox.addView(digitsHint);
+        digitsBox.setVisibility(View.GONE);
         FrameLayout.LayoutParams digitParams = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END);
         digitParams.topMargin = px(32);
         digitParams.rightMargin = px(48);
-        root.addView(digitsView, digitParams);
+        root.addView(digitsBox, digitParams);
 
         root.addView(buildPanel(), new FrameLayout.LayoutParams(px(440), MATCH, Gravity.START | Gravity.TOP));
     }

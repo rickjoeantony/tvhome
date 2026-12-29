@@ -74,6 +74,7 @@ public class HomeActivity extends Activity {
     static final String EXTRA_OPEN_SETTINGS = "open_settings";
     private static final int MAX_CHANNEL_DIGITS = 4;
     private static final long CHANNEL_ENTRY_TIMEOUT_MS = 2000;
+    private static final String ENTRY_HINT = "OK to tune  ·  Back to cancel";
     private static final String APP_DETAIL = "Press OK to open  ·  Hold OK for options";
     private static final String CHANNEL_DETAIL = "Press OK to watch  ·  Hold OK for options";
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -102,6 +103,7 @@ public class HomeActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final StringBuilder channelDigits = new StringBuilder();
     private final Runnable entryTimeout = this::clearChannelEntry;
+    private final Runnable autoTuneTick = this::autoTuneTick;
     private final Runnable cacheRows = this::cacheRows;
     private final Runnable firstRows = () -> {
         reloadLive();
@@ -177,6 +179,9 @@ public class HomeActivity extends Activity {
     private TextView channelNumber;
     private ImageView channelLogo;
     private TextView channelName;
+    private TextView channelHint;
+    /** With Prefs.autoTuneNumbers, when the typed number tunes (uptime). */
+    private long autoTuneAt;
     private View tips;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver packageReceiver;
@@ -1208,7 +1213,26 @@ public class HomeActivity extends Activity {
             }
         }
         handler.removeCallbacks(entryTimeout);
-        handler.postDelayed(entryTimeout, CHANNEL_ENTRY_TIMEOUT_MS);
+        handler.removeCallbacks(autoTuneTick);
+        if (Prefs.autoTuneNumbers(this)) {
+            autoTuneAt = SystemClock.uptimeMillis() + Prefs.AUTO_TUNE_MS;
+            autoTuneTick();
+        } else {
+            channelHint.setText(ENTRY_HINT);
+            handler.postDelayed(entryTimeout, CHANNEL_ENTRY_TIMEOUT_MS);
+        }
+    }
+
+    /** Auto-tune: counts the seconds down in the number box, then tunes the number. */
+    private void autoTuneTick() {
+        long left = autoTuneAt - SystemClock.uptimeMillis();
+        if (left <= 0) {
+            tuneTypedChannel();
+            return;
+        }
+        long seconds = (left + 999) / 1000;
+        channelHint.setText("Tuning in " + seconds + " s  ·  Back cancels");
+        handler.postDelayed(autoTuneTick, left - (seconds - 1) * 1000);
     }
 
     private void tuneTypedChannel() {
@@ -1258,6 +1282,7 @@ public class HomeActivity extends Activity {
 
     private void clearChannelEntry() {
         handler.removeCallbacks(entryTimeout);
+        handler.removeCallbacks(autoTuneTick);
         channelDigits.setLength(0);
         channelEntry.setVisibility(View.GONE);
     }
@@ -1862,15 +1887,16 @@ public class HomeActivity extends Activity {
         channelLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         channelName = text("", 18, theme.text, MEDIUM);
         channelName.setMaxWidth(px(320));
-        TextView hint = text("OK to tune  ·  Back to cancel", 14, theme.textSecondary, Typeface.DEFAULT);
-        hint.setPadding(0, px(4), 0, 0);
+        channelHint = text(ENTRY_HINT, 14, theme.textSecondary, Typeface.DEFAULT);
+        channelHint.setFontFeatureSettings("tnum"); // the countdown's digit keeps its width
+        channelHint.setPadding(0, px(4), 0, 0);
         card.addView(channelNumber);
         LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(MATCH, px(44));
         logoParams.setMargins(0, px(2), 0, px(4));
         card.addView(channelLogo, logoParams);
         card.addView(channelName);
-        card.addView(hint);
-        for (TextView line : new TextView[]{channelNumber, channelName, hint}) {
+        card.addView(channelHint);
+        for (TextView line : new TextView[]{channelNumber, channelName, channelHint}) {
             line.setGravity(Gravity.CENTER);
         }
         card.setVisibility(View.GONE);
