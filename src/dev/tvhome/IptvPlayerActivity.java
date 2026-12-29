@@ -1719,9 +1719,24 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
     }
 
-    /** LEFT and RIGHT in a panel: back a level or close; the list keeps UP, DOWN and OK. */
+    /**
+     * LEFT and RIGHT in a panel: back a level or close; the list keeps UP, DOWN and OK. The
+     * channel and group lists wrap: UP on the first row goes to the last, DOWN on the last to
+     * the first, on a fresh press (held, the list stops at the end).
+     */
     private boolean overlayKey(KeyEvent event) {
         int code = event.getKeyCode();
+        if ((overlay == CHANNELS || overlay == GROUPS)
+                && (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            boolean down = code == KeyEvent.KEYCODE_DPAD_DOWN;
+            int last = list.getCount() - 1;
+            if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() > 0 || last < 1
+                    || list.getSelectedItemPosition() != (down ? last : 0)) {
+                return false;
+            }
+            list.setSelection(down ? 0 : last);
+            return true;
+        }
         if (code != KeyEvent.KEYCODE_DPAD_LEFT && code != KeyEvent.KEYCODE_DPAD_RIGHT) {
             return false;
         }
