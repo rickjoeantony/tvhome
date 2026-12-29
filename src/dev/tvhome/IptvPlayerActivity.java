@@ -90,6 +90,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private static final long CATCHUP_SKIP_MS = 10_000;
     private static final long CATCHUP_FAST_SKIP_MS = 60_000;
     private static final long FIRST_FRAME_MS = 5000;
+    /**
+     * A DRM stream's first picture waits for its licence and the secure decoder, and Tata Play's
+     * live streams change period (and licence) every few seconds while they start.
+     */
+    private static final long FIRST_FRAME_DRM_MS = 15000;
     /** A live TS rebuffer waits for 15 s of data before resuming; reconnecting is quicker. */
     private static final long TS_STALL_MS = 5000;
     private static final long HLS_STALL_MS = 12_000;
@@ -281,6 +286,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     /** A new surface was asked for because setDisplay failed; failing again gives up. */
     private boolean renewingSurface;
     private boolean prepared;
+    /** When the engine started now must have shown its first picture (uptime); 0 before READY. */
+    private long firstFrameDeadline;
     private boolean played;
     private boolean watched;
     private boolean probed;
@@ -681,6 +688,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private void startExo() {
         prepared = false;
+        firstFrameDeadline = 0;
         String mimeHint = forceDash ? MimeTypes.APPLICATION_MPD
                 : hls ? MimeTypes.APPLICATION_M3U8 : null;
         ExoEngine exo;
@@ -705,6 +713,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private void startMediaPlayer() {
         prepared = false;
+        firstFrameDeadline = 0;
         MpEngine mp = new MpEngine();
         engine = mp;
         mp.start();
@@ -730,7 +739,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         if (radio) {
             started();
         } else {
-            handler.postDelayed(firstFrameTimeout, FIRST_FRAME_MS);
+            handler.removeCallbacks(firstFrameTimeout); // READY again after buffering keeps the first deadline
+            if (firstFrameDeadline == 0) {
+                firstFrameDeadline = SystemClock.uptimeMillis()
+                        + (IptvPlayer.isDrm(stream) ? FIRST_FRAME_DRM_MS : FIRST_FRAME_MS);
+            }
+            handler.postAtTime(firstFrameTimeout, firstFrameDeadline);
         }
     }
 
@@ -892,6 +906,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             return;
         }
         boolean playing = e.isPlaying() && e.position() > 0;
+        Log.w(TAG, "no first frame: drm=" + IptvPlayer.isDrm(stream) + " playing=" + playing + " video="
+                + videoWidth + "x" + videoHeight + " position=" + e.position());
         if (playing && videoWidth == 0) {
             // Sound but no picture: HEVC in TS, or a radio stream not marked as one.
             builtinFailed(new Engine.Failure("Couldn't play " + title(current),

@@ -125,6 +125,12 @@ final class IptvPlayer {
         if (BUILTIN.equals(forced) && auto.contains(BUILTIN)) {
             return Collections.singletonList(BUILTIN);
         }
+        if (source != null && source.isProvider() && auto.contains(BUILTIN)) {
+            // A TV provider's stream needs its session: CDN cookies (Tata Play), licence headers and
+            // tokens that only the built-in player carries, so Kodi and VLC would open it and fail.
+            // Options still offers them by hand; a remembered one from an earlier failure is ignored.
+            return Collections.singletonList(BUILTIN);
+        }
         String known = remembered(c, stream.channel.key());
         List<String> chain = new ArrayList<>(auto);
         if (known != null && chain.remove(known)) {
