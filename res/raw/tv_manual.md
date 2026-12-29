@@ -573,7 +573,13 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: TV Home 2.1, versionCode 28, the first public release on GitHub
+- Current build: TV Home 2.2, versionCode 29 (GitHub issue #2, the channel picker): favourite
+  lists (create, rename, delete, move; channels in several lists; move mode in a list's grid),
+  channel-number range tabs for Airtel (`ChannelStore.RANGES`), a wrap-around channel grid, dial
+  and search that jump within the full list, Auto-tune typed numbers (Settings > TV channels),
+  long-press BACK for the previous channel (TV Home's player, Home and Airtel's player), Home
+  keeping its focus when it comes back over another app, lists in Export/Import.
+- TV Home 2.1, versionCode 28, the first public release on GitHub
   (`rickjoeantony/tvhome`) since v2.0 (code 2). The internal builds in between were numbered 2.1
   to 2.25 (codes 3 to 27) and never published; the version notes in this skill keep their numbers,
   and "2.1" alone means the public release (code 28). It brings two-pane Settings with a category
@@ -624,6 +630,11 @@ are enabled again now.
   need it) and TV Home still stays in front: HomeKeyService brings it back after Airtel's home, and
   TV Home holds the HOME and ASSISTANT roles. Raw HOME resolution (`cmd package resolve-activity`)
   still names Airtel.
+- Focus on return (2.2) [V emulator]: Home coming back over another app (Airtel's player, an app,
+  TV Home's own player or browser) keeps its focused tile and scroll; a Home press made while TV
+  Home was already in front goes to the top. One press can launch Home twice (the system's home
+  intent plus HomeKeyService, or its 600 ms recheck): a launch within 1 s of the previous one is
+  ignored, and Home paused less than 1 s ago counts as "already in front".
 
 ### 8.3 Using TV Home
 
@@ -697,8 +708,11 @@ From `SettingsDialog.java` [V emulator 2026-12-28; U on the TV]:
   is used"); the saved pick stays and works again once the source is back. Picking a source in the
   channel browser's source picker changes it too.
 - What follows it: the Live TV tile on Home, digits typed on Home, the source the channel browser
-  opens on, and search in the browser (it searches the source shown). CH+/- on Home still step
-  through Airtel favourites.
+  opens on, and search in the browser (it searches the source shown). CH+/- on Home step through
+  the first favourite list (2.2: Airtel and IPTV mixed) from the channel watched last.
+- Auto-tune typed numbers (2.2, under Default source, off by default; `Prefs.autoTuneNumbers`): a
+  number typed on Home, in TV Home's player or in the channel browser tunes 3 s after the last
+  digit with a countdown; BACK cancels.
 - A provider's page: a status line with a dot, the last error or note, what the provider is, and
   for a device limit "Remove a device on <host> ..." (only the host of the provider's device page
   is shown, since the full link may carry a token); then the sign-in steps in order (account, Send
@@ -744,12 +758,71 @@ Live TV tile on a source with nothing played yet).
   the name's initials (HD, SD, TV skipped: "Aurora News HD" is AN); a logo not yet in memory gets
   400 ms before the initials show, so they don't flash.
 - Keys: OK on an IPTV or provider channel plays it in TV Home's player with the browser behind;
-  OK on an Airtel channel tunes it and closes the browser; holding OK adds or removes a favourite;
-  digits list the channels whose number starts with them (BACK returns to the tab with that
-  channel still focused); BACK closes the innermost thing first (search query, number list), then
-  the browser.
+  OK on an Airtel channel tunes it and closes the browser. BACK order: a move in progress, a typed
+  number, the search query, then from the grid or search to the tab strip, then from the tabs or
+  source chip the browser closes.
 
-### 8.7 Accessibility services
+#### 2.2: lists, range tabs, wrap-around, dial and search (GitHub issue #2) [V emulator]
+
+- Favourite lists (`FavouriteLists.java`): JSON under "lists" in SharedPreferences "channels" (so a
+  settings backup carries them). Each list has an id, a name and items in order; an item is an
+  Airtel number or an IPTV/provider key. There is always one list; the first list is "the
+  favourites": Home's Live TV row (Airtel and IPTV mixed, in list order), CH+/CH- on Home, the
+  player's "Add to favourites" and the assistant all use it. The first read without "lists"
+  migrates the old favourites: Airtel numbers (FavouriteChannels) first, then IPTV favourites
+  (IptvStore), nothing lost. Each list is a tab after Search (before Recent).
+- Hold OK on any card (outside a list's own tab) opens a checklist of lists plus "New list…"; OK
+  ticks or unticks and stays open. On a list's tab hold OK removes the card from that list.
+- Move mode on a list's tab: MENU on a card picks it up (lifted, "Moving · 3 of 9" in the
+  header); LEFT/RIGHT move it one place, UP/DOWN one row, the others shift; OK saves the order,
+  BACK cancels.
+- MENU on a list's tab: New list, Rename, Move list, Delete list (Move and Delete only with 2+
+  lists; Delete asks). Move list: LEFT/RIGHT move the tab ("‹ name ›"), OK saves, BACK cancels.
+  MENU anywhere else still opens the source picker.
+- Range tabs: `ChannelStore.RANGES` (name, first number, last number, inclusive) adds tabs right
+  after All for Airtel channels, shown only when the range has channels; it ships with Tamil 745
+  to 810. Edit the table to add more (e.g. a Kannada block).
+- Wrap-around grid: LEFT/RIGHT run on across rows (snake) and round the ends (LEFT on the first
+  card reaches the last); DOWN from the last row goes to the top row; UP from the top row goes to
+  the tabs.
+- Dial: digits jump to that channel number in the current tab's full list (while typing, the
+  lowest number starting with the digits; else the next number up). With Auto-tune typed numbers
+  on, the header counts down "Tuning in 3 s · BACK cancels" and then tunes; BACK or a D-pad key
+  cancels; OK tunes at once. With it off, OK tunes.
+- Search: the grid always shows the whole scope (this source or All sources) and typing rings the
+  best match instead of filtering; CH+/CH- step through matches ("Match 2 of 5").
+- Export/Import (Settings > Backup & about) carries the lists and their order; an older backup
+  without lists puts its Airtel favourites into the first list.
+
+### 8.7 Previous channel and the tune history (2.2)
+
+From `TuneHistory.java`, `AgentService.java`, `IptvPlayerActivity.java`, `HomeActivity.java`
+[V emulator, including a stub `com.airtel.tv` driven by a uinput remote; U on the TV].
+
+- TuneHistory: the last 20 channels, newest first, deduped, in SharedPreferences `tune_history`
+  (not in the settings backup): Airtel tunes made by TV Home (`AirtelTv.tune`), IPTV and provider
+  channels when they start playing (live or catch-up, or on hand-off to VLC/Kodi), and zaps that
+  AgentService sees inside Airtel's player.
+- Long-press BACK (held 600 ms, acted on at release so the next screen never gets the rest of the
+  press) plays the channel watched before the current one; holding it again toggles back. In TV
+  Home's player the LAST_CHANNEL key does the same. On Home it plays the newest channel. A short
+  BACK is unchanged; held BACK while a number is typed only closes the number.
+- Inside Airtel's live player (`tv.airtel.xstream.ui.player.LinearPlayerActivity`, found through
+  "activity resumed" usage events, so GET_USAGE_STATS must be allowed): AgentService takes BACK
+  down; a release under 600 ms sends `performGlobalAction(GLOBAL_ACTION_BACK)` (a normal BACK); a
+  longer hold recalls the previous channel. The spoken-reply BACK check runs first. Digits and
+  CH+/CH- in Airtel's player are only watched, never taken: a number counts after Airtel's 3 s
+  entry pause (or right after the 3rd digit), CH+/CH- step through `ChannelStore.all()` order with
+  wrap, recorded 1.5 s after the last press. Zaps from Airtel's own guide, list or home are not
+  seen, so "previous" can then be off by one. With Airtel's options drawer open, a held BACK
+  recalls a channel instead of closing the drawer.
+- Typed numbers on Home and in TV Home's player: with Settings > TV channels > Auto-tune typed
+  numbers on, the number box counts down "Tuning in 3 s · Back cancels" and tunes; BACK cancels.
+  Off: Home's entry times out after 2 s (OK tunes); the player tunes after its 2 s pause as before.
+- The player's channel and group lists wrap (UP on the first row goes to the last, DOWN on the last
+  to the first) on a fresh press; CH+/CH- zapping wraps.
+
+### 8.8 Accessibility services
 
 - Installed [V `cmd package query-services -a android.accessibilityservice.AccessibilityService`]:
   `com.google.android.marvin.talkback/.TalkBackService`, `.../com.android.switchaccess.SwitchAccessService`,
@@ -774,7 +847,7 @@ adb shell dumpsys accessibility | grep -E 'Enabled services|Bound services'   # 
 - `ACCESS_RESTRICTED_SETTINGS` is `allow` for dev.tvhome [V `appops get dev.tvhome`], so the
   Settings toggle is not greyed out either.
 
-### 8.8 Assistant role and the voice key
+### 8.9 Assistant role and the voice key
 
 ```sh
 adb shell cmd role get-role-holders --user 0 android.app.role.ASSISTANT              # [V] dev.tvhome
@@ -819,7 +892,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
   qualifying, check `res/xml/assist_service.xml`; `cmd role set-bypassing-role-qualification true`
   exists as a last resort [V help text].
 
-### 8.9 How a request runs
+### 8.10 How a request runs
 
 - The panel (`AssistantActivity`) is a translucent activity in its own task
   (`dev.tvhome.assistant`), so it opens over the app being watched. Its buttons are Speak and Stop;
@@ -957,7 +1030,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
   internet, Internet, which Wi-Fi is connected" loaded a skill, opened Settings, read the screen
   and answered correctly in about 12 s.
 
-### 8.10 Safety: untrusted screens and the shell (2.21)
+### 8.11 Safety: untrusted screens and the shell (2.21)
 
 - Screen text is data. Apps whose text is their own are trusted: TV Home, TV Settings, Settings,
   System UI, android, Airtel TV, Airtel Xstream, Hotstar. Reading any other app's screen (a web
@@ -984,7 +1057,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
 - adb_shell: `timeout_s` 1 to 120 (default 20); stdin is closed; a command still running at the
   limit returns its output so far; long output keeps the end.
 
-### 8.11 Voice input
+### 8.12 Voice input
 
 From `VoiceInput.java` [U at runtime except where tagged]:
 
@@ -1066,7 +1139,7 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 - `RECORD_AUDIO` appops showed a 2.8 s recording by dev.tvhome, with TAKE_AUDIO_FOCUS and
   AUDIO_MEDIA_VOLUME next to it [V appops get].
 
-### 8.12 LocalAdb and the adb_shell tool
+### 8.13 LocalAdb and the adb_shell tool
 
 - LocalAdb speaks the legacy ADB TCP protocol to the box's own adbd at 127.0.0.1:5555 with an RSA
   key made on first use (`adbkey`, `adbkey.pub` in the app's files dir). The first connection shows
@@ -1082,7 +1155,7 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 - 2.21: every call opens its own connection, so calls run in parallel and a cancel interrupts
   one within a quarter second.
 
-### 8.13 Settings > Assistant
+### 8.14 Settings > Assistant
 
 From `SettingsDialog.java` [U at runtime]:
 
@@ -1131,7 +1204,7 @@ From `SettingsDialog.java` [U at runtime]:
   suggests "turn off in 30 minutes", "remind me at 9 pm to take the medicine", "at 9 pm put on Sun
   News".
 
-### 8.14 Scheduler: sleep timer, reminders, timed requests (2.21)
+### 8.15 Scheduler: sleep timer, reminders, timed requests (2.21)
 
 From `Scheduler.java` and `ScheduleReceiver.java` [V emulator 2026-12-27 for a reminder; U on the TV]:
 
@@ -1157,7 +1230,7 @@ From `Scheduler.java` and `ScheduleReceiver.java` [V emulator 2026-12-27 for a r
 - [V emulator 2026-12-27: "remind me in 1 minute to check the oven" armed an exact RTC_WAKEUP
   alarm and fired on time on the card and by voice.]
 
-### 8.15 Settings > Assistant > Personalise
+### 8.16 Settings > Assistant > Personalise
 
 From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
 
@@ -1238,7 +1311,7 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
   toggle/saved/dismiss, AssistantActivity onResume/onStop/onDestroy and AgentOverlay present/remove;
   visibility is `assistantBubble && !AssistantActivity.panelShowing() && !overlay.showing()`.
 
-### 8.16 Instant commands
+### 8.17 Instant commands
 
 `src/dev/tvhome/QuickCommands.java`, called first by `AgentLoop.run`, turns simple, single requests
 into tool calls without the model, so they happen at once. Installed since 2.17; the Settings row
@@ -1268,7 +1341,7 @@ came in 2.18 [U at runtime, from source]:
 - A run is shown like the model's (status card steps, a short reply such as "Tuned to Sun TV HD,
   755.") and kept in the conversation history, so the model sees it on a follow-up.
 
-### 8.17 Skills (2.21)
+### 8.18 Skills (2.21)
 
 The assistant's knowledge of this TV comes in three layers [U at runtime, from source]:
 
@@ -1310,7 +1383,7 @@ front matter `name`, `description`, `source: user|learned`). Names are lower cas
   TV"); OK on one shows its description and text, one focusable line per paragraph so the D-pad
   scrolls through it. [V renders, emulator 2026-12-27]
 
-### 8.18 IPTV sources (2.22)
+### 8.19 IPTV sources (2.22)
 
 TV Home 2.22 (code 24) adds the user's own IPTV sources next to Airtel's live TV [U: built and
 JVM-tested with mock servers; not yet run on the emulator or the TV].
@@ -1425,7 +1498,7 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
   those words and an IPTV name matches exactly ("Playing BBC World News HD from Home list.").
   Skill `iptv` carries the model's side.
 
-### 8.19 TV providers (2.22)
+### 8.20 TV providers (2.22)
 
 TV Home 2.22 (code 24) adds OTT TV providers as separate sources next to Airtel TV and the IPTV
 sources [V emulator 2026-12-28: the five providers are ready and open their sign-in pages; U on the
@@ -1494,7 +1567,7 @@ TV; client logic passes JVM mock harnesses].
   sign in. `res/raw/skill_iptv.md` has a short TV providers paragraph and `res/raw/tv_skill.md`'s
   core lines mention providers.
 
-### 8.20 The TV's manual
+### 8.21 The TV's manual
 
 - `res/raw/tv_manual.md`: this skill (SKILL.md body plus the references, without
   the developer notes on the laptop and without `<!-- laptop-only -->` blocks), read one section at a time by

@@ -27,6 +27,18 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 | ![Settings, TV channels](media/settings-channels.png) | |
 | Settings > TV channels | |
 
+## What's new in 2.2
+
+From [issue #2](https://github.com/rickjoeantony/tvhome/issues/2), a better channel picker:
+
+- Favourite lists: create, rename, delete and reorder lists, each with its own tab and order. Hold OK on a channel to pick its lists; on a list's tab, Menu picks a channel up to move it (OK saves, Back cancels). Existing favourites move into the first list, and lists are part of Export/Import (older backups still import).
+- Channel-number range tabs after All (for example Tamil 745 to 810), set in a small table in `ChannelStore.java`.
+- The channel grid wraps around, like a snake across rows and from the last channel to the first; Back returns to the tabs.
+- Dial and search jump to the match within the full list instead of filtering it; CH+/CH- step through search matches.
+- Auto-tune typed numbers (Settings > TV channels): tunes 3 seconds after the last digit, Back cancels.
+- Hold Back for about a second to go to the previous channel, in TV Home's player, on Home and in Airtel's own live player. A short Back works as before.
+- Home keeps its focus and scroll position when you come back from Airtel or another app; pressing Home on Home still goes to the top.
+
 ## What's new in 2.1
 
 2.1 is the first public release since 2.0. Its version code is 28: the builds made between the two were internal, numbered 2.1 to 2.25 (version codes 3 to 27), and never published.
@@ -60,8 +72,8 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 
 ## Download
 
-- [TV Home 2.1 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.1/TV-Home-2.1.apk)
-- [TV Home 2.1 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.1/TV-Home-2.1-source.zip)
+- [TV Home 2.2 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.2/TV-Home-2.2.apk)
+- [TV Home 2.2 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.2/TV-Home-2.2-source.zip)
 
 ## Install
 
@@ -70,7 +82,7 @@ Turn on network debugging in the box's Developer options, then connect from the 
 ```sh
 export ANDROID_SERIAL=BOX_IP:5555
 adb connect "$ANDROID_SERIAL"
-adb install -r TV-Home-2.1.apk
+adb install -r TV-Home-2.2.apk
 ```
 
 Grant what it uses. Without these TV Home still opens apps and channels, but channel names, custom wallpapers, the Continue row's apps and the assistant's voice and settings stay off:
@@ -93,7 +105,7 @@ adb shell cmd role add-role-holder --user 0 android.app.role.ASSISTANT dev.tvhom
 adb shell am start -n dev.tvhome/.HomeActivity
 ```
 
-With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.1.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled.
+With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.2.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled.
 
 ## Setting it up from a computer
 
@@ -124,10 +136,10 @@ Run either script without arguments for every option. On the TV the same setting
 
 ## Using it
 
-- Home: the D-pad moves, OK opens, holding OK (or Options) opens a tile's menu. Digits then OK tune a channel. The remote's Settings key opens TV Home Settings.
+- Home: the D-pad moves, OK opens, holding OK (or Options) opens a tile's menu. Digits then OK tune a channel. Holding Back plays the last channel watched. The remote's Settings key opens TV Home Settings.
 - Settings: UP and DOWN pick a category on the left, RIGHT or OK enters its page, LEFT at the page's edge goes back to the categories, BACK goes up a page and then closes.
-- Channel browser: OK watches, holding OK adds or removes a favourite, digits jump to a number, Menu picks another source.
-- Player: OK opens the channel list on live TV and pauses VOD and catch-up; LEFT shows groups (or skips back on VOD); Menu opens the options; Info shows the banner; BACK closes the innermost thing, then the player.
+- Channel browser: OK watches, holding OK picks the channel's favourite lists (on a list's tab it removes the channel), Menu on a list's card moves it and Menu on a list's tab manages lists, digits jump to a number, Back goes to the tabs and then closes, Menu elsewhere picks another source.
+- Player: OK opens the channel list on live TV and pauses VOD and catch-up; LEFT shows groups (or skips back on VOD); Menu opens the options; Info shows the banner; BACK closes the innermost thing, then the player; holding BACK switches to the previous channel.
 - Assistant: press the mic button and speak, or type in the panel. Settings > Assistant > Behaviour > Unrestricted mode (off by default) lets it run commands that change TV Home itself after you say yes on screen, and stops it refusing device requests; risky commands still ask first.
 
 ## Building
