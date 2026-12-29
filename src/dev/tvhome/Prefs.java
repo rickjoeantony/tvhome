@@ -61,7 +61,7 @@ final class Prefs {
     private static final String KEY_RECENT_CHANNELS = "recent_channels";
     private static final int MAX_RECENT_CHANNELS = 12;
 
-    /** SharedPreferences files a backup carries: these settings, AppStore's and the favourite channels. */
+    /** SharedPreferences files a backup carries: these settings, AppStore's and the channel lists (FavouriteLists). */
     private static final List<String> BACKUP_FILES = List.of("settings", "apps", "channels");
     private static final String BACKUP_FORMAT = "tvhome-settings";
 
@@ -437,6 +437,13 @@ final class Prefs {
         }
         if (parsed.isEmpty()) {
             return false;
+        }
+        Map<String, Object> channels = parsed.get("channels");
+        if (channels != null && !(channels.get("lists") instanceof String)) {
+            // From before channel lists: its Airtel favourites go into the first list.
+            Object favourites = channels.get("favourites");
+            channels.put("lists", FavouriteLists.withLegacyAirtel(context,
+                    favourites instanceof String ? (String) favourites : null));
         }
         for (Map.Entry<String, Map<String, Object>> file : parsed.entrySet()) {
             SharedPreferences.Editor editor = file(context, file.getKey()).edit().clear();

@@ -850,10 +850,9 @@ public class HomeActivity extends Activity {
         if (liveRows == null) {
             return;
         }
-        // Names and logos only from a list already loaded: loadHome loads it off the main thread
-        // and calls this again.
-        List<Channel> favourites = FavouriteChannels.channelsNow(this);
-        List<Channel> iptvFavourites = iptvChannels(this, IptvStore.favourites(this));
+        // The first of the user's lists, Airtel and IPTV channels in its order. Names and logos only
+        // from a list already loaded: loadHome loads it off the main thread and calls this again.
+        List<Channel> favourites = FavouriteLists.channels(this, FavouriteLists.first(this).items, true);
         // The Live TV tile follows Settings > TV channels > Default source. On Airtel TV it resumes
         // the last channel tuned from TV Home; its name comes from ChannelStore once Airtel has
         // synced the list. Before anything was tuned it would be Airtel's default. On an IPTV or
@@ -868,12 +867,8 @@ public class HomeActivity extends Activity {
         StringBuilder shown = new StringBuilder(liveKind).append('|').append(liveDetail).append('|')
                 .append(lastIptv != null ? lastIptv.key() : "").append('|');
         for (Channel channel : favourites) {
-            shown.append(channel.number).append('=').append(channel.name).append('=').append(channel.logoUrl)
-                    .append(',');
-        }
-        for (Channel channel : iptvFavourites) {
-            shown.append(channel.iptv.key()).append('=').append(channel.name).append('=').append(channel.logoUrl)
-                    .append(',');
+            shown.append(FavouriteLists.item(channel)).append('=').append(channel.name).append('=')
+                    .append(channel.logoUrl).append(',');
         }
         if (shown.toString().equals(liveShown)) {
             return;
@@ -893,12 +888,9 @@ public class HomeActivity extends Activity {
             };
         }
         tiles.add(liveTile(liveKind, liveDetail, watch));
-        tiles.add(favouritesTile(favourites.size() + iptvFavourites.size()));
+        tiles.add(favouritesTile(favourites.size()));
         tiles.add(allChannelsTile());
         for (Channel channel : favourites) {
-            tiles.add(channelTile(channel, "channel:", "Favourite channel"));
-        }
-        for (Channel channel : iptvFavourites) {
             tiles.add(channelTile(channel, "channel:", "Favourite channel"));
         }
         fillRows(liveRows, tiles, tiles.size());
@@ -1125,19 +1117,36 @@ public class HomeActivity extends Activity {
     }
 
     /**
-     * CH+ and CH- on Home tune the favourite after or before the last channel tuned, or the first
-     * or last favourite when that channel isn't one.
+     * CH+ and CH- on Home tune the channel after or before the last one watched in the first of
+     * the user's lists (Airtel and IPTV channels alike), or its first or last channel when the last
+     * one watched isn't in it.
      */
     private void tuneFavourite(int delta) {
-        List<String> favourites = FavouriteChannels.numbers(this);
+        List<Channel> favourites = FavouriteLists.channels(this, FavouriteLists.first(this).items, true);
         if (favourites.isEmpty()) {
             Toast.makeText(this, "No favourite channels", Toast.LENGTH_SHORT).show();
             return;
         }
-        int last = favourites.indexOf(AirtelTv.lastChannel(this));
+        String iptvLast = IptvStore.playedSinceAirtel(this);
+        String lastWatched = iptvLast != null ? iptvLast : AirtelTv.lastChannel(this);
+        int last = -1;
+        List<IptvChannel> zap = new ArrayList<>();
+        for (int i = 0; i < favourites.size(); i++) {
+            if (FavouriteLists.item(favourites.get(i)).equals(lastWatched)) {
+                last = i;
+            }
+            if (favourites.get(i).iptv != null) {
+                zap.add(favourites.get(i).iptv);
+            }
+        }
         int next = last >= 0 ? Math.floorMod(last + delta, favourites.size())
                 : delta > 0 ? 0 : favourites.size() - 1;
-        AirtelTv.tune(this, favourites.get(next));
+        Channel channel = favourites.get(next);
+        if (channel.iptv != null) {
+            IptvPlayer.play(this, channel.iptv, zap); // CH+ and CH- in the player go on through the list's IPTV channels
+        } else {
+            AirtelTv.tune(this, channel.number);
+        }
     }
 
     private static int digitOf(int keyCode) {

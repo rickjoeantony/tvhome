@@ -975,36 +975,43 @@ final class IptvStore {
 
     // --- Favourites and recent -------------------------------------------------------------------
 
-    /** Favourite channel keys; a signed-out TV provider's stay saved but are left out until it signs in. */
+    /**
+     * The IPTV and provider channel keys in the first of the user's lists (FavouriteLists), in its
+     * order; a signed-out TV provider's stay saved but are left out until it signs in.
+     */
     static List<String> favourites(Context c) {
         Context app = c.getApplicationContext();
-        List<String> keys;
-        synchronized (IptvStore.class) {
-            keys = new ArrayList<>(favs(app));
+        List<String> keys = new ArrayList<>();
+        for (String item : FavouriteLists.first(app).items) {
+            if (FavouriteLists.isKey(item)) {
+                keys.add(item);
+            }
         }
         return playable(app, keys);
     }
 
-    static synchronized boolean isFavourite(Context c, String key) {
-        return favs(c.getApplicationContext()).contains(key);
+    /** Whether the first of the user's lists holds the channel. */
+    static boolean isFavourite(Context c, String key) {
+        return FavouriteLists.first(c).items.contains(key);
     }
 
+    /** Adds the channel at the end of the first list, or removes it. */
     static void toggleFavourite(Context c, String key) {
         Context app = c.getApplicationContext();
-        synchronized (IptvStore.class) {
-            Set<String> favs = new LinkedHashSet<>(favs(app));
-            if (!favs.remove(key)) {
-                favs.add(key);
-            }
-            favourites = favs;
-            writeList(app, "favourites", new ArrayList<>(favs));
-        }
+        FavouriteLists.toggle(app, FavouriteLists.first(app).id, key);
         changed();
+    }
+
+    /** The favourites saved here before lists, which FavouriteLists reads once to make the first list. */
+    static synchronized List<String> legacyFavourites(Context c) {
+        return new ArrayList<>(favs(c.getApplicationContext()));
     }
 
     /** The player calls this when a channel starts playing. */
     static void noteWatched(Context c, String key) {
         Context app = c.getApplicationContext();
+        // The Airtel channel last tuned at the time, so playedSinceAirtel can tell which came later.
+        prefs(app).edit().putString("recent_airtel", AirtelTv.lastChannel(app)).apply();
         synchronized (IptvStore.class) {
             Map<String, Long> recent = readRecent(app);
             recent.remove(key);
@@ -1028,6 +1035,18 @@ final class IptvStore {
             keys = new ArrayList<>(readRecent(app).keySet());
         }
         return playable(app, keys);
+    }
+
+    /**
+     * The channel played last, if no Airtel channel was tuned from TV Home since; else null.
+     * shortcut: tuning the same Airtel channel again after it isn't noticed; a tune time kept by
+     * AirtelTv would settle it.
+     */
+    static String playedSinceAirtel(Context c) {
+        Context app = c.getApplicationContext();
+        List<String> recent = recent(app);
+        boolean since = AirtelTv.lastChannel(app).equals(Prefs.getString(prefs(app), "recent_airtel", null));
+        return since && !recent.isEmpty() ? recent.get(0) : null;
     }
 
     /** keys without those of TV providers that aren't signed in, whose channels can't play. */

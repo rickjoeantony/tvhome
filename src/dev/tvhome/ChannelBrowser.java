@@ -15,6 +15,9 @@ import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -27,6 +30,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -45,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /**
@@ -53,18 +60,28 @@ import java.util.function.IntConsumer;
  * The header is a shelf, as on Home, naming what has focus: the focused channel (number, group,
  * catch-up and favourite, plus what is on now and next at the right when its source has a guide),
  * the list a tab shows, or the source. Under it the tab row starts with the source chip
- * ("Demo TV ▾": OK on it, or Menu anywhere, picks another source), then Search, Favourites,
- * Recent, All and each genre or group. On the tabs, LEFT/RIGHT switch tab and DOWN enters the grid
- * of channel cards (ChannelGrid). In the grid, OK tunes and holding OK adds or removes a favourite.
- * Digits list the channels whose number starts with them, and BACK then returns to the tab with
- * that channel still focused; BACK again closes. An empty list says why and offers what to do.
+ * ("Demo TV ▾": OK on it, or Menu off a list tab, picks another source), then Search, the user's
+ * lists (FavouriteLists, Favourites first), Recent, All and each genre or group. On the tabs,
+ * LEFT/RIGHT switch tab and DOWN enters the grid of channel cards (ChannelGrid). In the grid, OK
+ * tunes and holding OK opens a checklist of the lists to put the channel in (on a list's own tab
+ * it removes the channel). BACK returns from the grid to the tabs, and from the tabs closes.
  *
- * An IPTV source's tabs are its favourites, recent channels, All and its groups in playlist order
- * (the first MAX_GROUP_CHIPS as chips, the rest behind More groups). OK plays an IPTV channel and
- * leaves the browser open behind the player; OK on an Airtel channel tunes it and closes.
+ * Digits jump to the channel with that number in the tab (or the next number up). With
+ * Prefs.autoTuneNumbers it tunes AUTO_TUNE_MS after the last digit unless BACK cancels.
+ *
+ * On a list's tab Menu in the grid picks the focused channel up to move it (OK saves, BACK
+ * cancels), and Menu on the tab offers New list, Rename, Move list (LEFT/RIGHT, OK saves) and
+ * Delete. A list holds channels of every source; the others' tabs are the source's own.
+ *
+ * Airtel TV's tabs are All, the number ranges of ChannelStore.RANGES that have channels, then the
+ * genres. An IPTV source's are its recent channels, All and its groups in playlist order (the
+ * first MAX_GROUP_CHIPS as chips, the rest behind More groups). OK plays an IPTV channel and
+ * leaves the browser open behind the player; OK on an Airtel channel tunes it and closes. An
+ * empty list says why and offers what to do.
  */
 final class ChannelBrowser {
 
+    /** As show()'s initialTab: the first of the user's lists, whatever it is called. */
     static final String FAVOURITES = "Favourites";
     private static final String RECENT = "Recent";
     private static final String SEARCH = "Search";
@@ -73,10 +90,11 @@ final class ChannelBrowser {
     private static final long DIGIT_PAUSE_MS = 2000;
     /** Group chips before More groups; a playlist can have hundreds of groups. */
     private static final int MAX_GROUP_CHIPS = 24;
-    /** In SharedPreferences "channels" with the favourites: the IPTV source last shown, "" for Airtel. */
+    /** In SharedPreferences "channels" with the lists: the IPTV source last shown, "" for Airtel. */
     private static final String KEY_SOURCE = "browser_source";
+    /** TAB_FAVOURITES is one of the user's lists; TAB_RANGE one of ChannelStore.RANGES. */
     private static final int TAB_SEARCH = 0, TAB_FAVOURITES = 1, TAB_RECENT = 2, TAB_ALL = 3, TAB_LIST = 4,
-            TAB_MORE = 5;
+            TAB_MORE = 5, TAB_RANGE = 6;
     /** A guide is looked up once focus rests this long, so a held key doesn't queue one per card. */
     private static final long GUIDE_DELAY_MS = 350;
     private static final int GUIDE_CACHE = 64;
@@ -109,8 +127,10 @@ final class ChannelBrowser {
     private final int side;
     private final boolean motion;
     private final boolean clock24h;
+    private final boolean autoTune;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable endNumber = this::endNumber;
+    private final Runnable countdown = this::countdown;
     private final Runnable iptvChanged = this::iptvChanged;
     /** IptvStore may call this on any thread; changes are shown together a moment later. */
     private final Runnable iptvListener = () -> {
@@ -164,8 +184,14 @@ final class ChannelBrowser {
     /** The source a Refresh started here is loading, or null. */
     private String refreshingId;
     private int genre;
-    /** The number prefix being listed, or null for the selected genre. */
-    private String filter;
+    /** The channel the digits typed found, or null; auto-tune tunes it if focus is still there. */
+    private Channel dialed;
+    /** When auto-tune tunes dialed (SystemClock.uptimeMillis()), or 0. */
+    private long tuneAt;
+    /** While a list's tab is being moved: the lists in their new order, else null. */
+    private List<FavouriteLists.ChannelList> listOrder;
+    /** The id of the list whose tab is moving, or null. */
+    private String movingList;
     private boolean changed;
     /** A BACK press began here: the release of the BACK that closed the player must not close the browser too. */
     private boolean backDown;
@@ -210,6 +236,7 @@ final class ChannelBrowser {
         side = px(48);
         motion = !Prefs.reducedMotion(activity);
         clock24h = Prefs.clock24h(activity);
+        autoTune = Prefs.autoTuneNumbers(activity);
         sources = enabledSources();
         String saved = savedSourceId(activity);
         for (IptvSource candidate : sources) {
@@ -244,7 +271,7 @@ final class ChannelBrowser {
 
         FrameLayout body = new FrameLayout(activity);
         gridFrame = new FrameLayout(activity); // clips the grid's rows to its own area
-        grid = new ChannelGrid(activity, this::tune, this::toggleFavourite);
+        grid = new ChannelGrid(activity, this::tune, this::hold);
         grid.setAbove(tabs);
         grid.setFocusedByDefault(true); // where the window puts focus first, rather than the source chip
         gridFrame.addView(grid, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -254,8 +281,7 @@ final class ChannelBrowser {
         emptyText = text("", 15, theme.textSecondary, Typeface.DEFAULT);
         gridFrame.addView(emptyState(), new FrameLayout.LayoutParams(MATCH, MATCH));
         body.addView(gridFrame, new FrameLayout.LayoutParams(MATCH, MATCH));
-        search = new ChannelSearch(activity, theme, this::tune, this::toggleFavourite, this::focusTabs,
-                this::updateShelf);
+        search = new ChannelSearch(activity, theme, this::tune, this::hold, this::focusTabs, this::updateShelf);
         search.root.setVisibility(View.GONE);
         body.addView(search.root, new FrameLayout.LayoutParams(MATCH, MATCH));
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(MATCH, 0, 1);
@@ -283,7 +309,7 @@ final class ChannelBrowser {
         window.getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((was, now) -> updateShelf());
         // Back from the player: the Recent tab has a new first channel.
         window.getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
-            if (hasFocus && source != null && filter == null && strip.get(genre).kind == TAB_RECENT) {
+            if (hasFocus && source != null && strip.get(genre).kind == TAB_RECENT) {
                 showGenre(genre, grid.current());
             }
         });
@@ -292,6 +318,7 @@ final class ChannelBrowser {
                 openBrowser = null;
             }
             handler.removeCallbacks(endNumber);
+            handler.removeCallbacks(countdown);
             handler.removeCallbacks(iptvChanged);
             handler.removeCallbacks(loadGuide);
             wantedGuide = null;
@@ -304,7 +331,8 @@ final class ChannelBrowser {
         search.setSource(source, sourceName());
         showTitle();
         fillStrip();
-        int start = initialTab != null ? indexOfName(initialTab) : -1;
+        int start = FAVOURITES.equals(initialTab) ? indexOfKind(TAB_FAVOURITES)
+                : initialTab != null ? indexOfName(initialTab) : -1;
         showGenre(start >= 0 ? start : allIndex(), null);
         IptvStore.addListener(iptvListener);
         openBrowser = this;
@@ -497,7 +525,7 @@ final class ChannelBrowser {
         labels.add("IPTV sources");
         details.add("Add or edit playlists, Xtream Codes and Stalker portals");
         actions.add(() -> SettingsDialog.openIptvSources(activity, this::settingsChanged));
-        menu(activity, "Channel source", null, sections, labels, details, null, checked,
+        menu(activity, "Channel source", null, sections, labels, details, null, checked, null,
                 i -> actions.get(i).run());
     }
 
@@ -531,9 +559,7 @@ final class ChannelBrowser {
         boolean searching = isSearch();
         source = next;
         pickedGroup = null;
-        handler.removeCallbacks(endNumber);
-        digits.setLength(0);
-        filter = null;
+        cancelNumber();
         search.setSource(next, sourceName());
         showTitle();
         fillStrip();
@@ -542,8 +568,8 @@ final class ChannelBrowser {
 
     /** Sources or channel lists changed: redraw the strip and list, keeping the tab and channel. */
     private void iptvChanged() {
-        if (!dialog.isShowing()) {
-            return;
+        if (!dialog.isShowing() || grid.moving() || listOrder != null) {
+            return; // a move ends by showing the tab again
         }
         sources = enabledSources();
         boolean inBody = grid.hasFocus() || emptyBox.hasFocus();
@@ -571,12 +597,7 @@ final class ChannelBrowser {
         fillStrip();
         int index = indexOfTab(was);
         Channel focus = grid.current();
-        if (filter != null) {
-            genre = index >= 0 ? index : allIndex();
-            List<Channel> matches = startingWith(filter);
-            showChannels(matches, Math.max(0, indexOfChannel(matches, focus)));
-            styleChips();
-        } else if (index >= 0 && strip.get(index).kind == TAB_SEARCH) {
+        if (index >= 0 && strip.get(index).kind == TAB_SEARCH) {
             genre = index;
             styleChips();
             search.activate();
@@ -617,7 +638,7 @@ final class ChannelBrowser {
         TileView.keyRepeating = down && event.getRepeatCount() > 0;
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             if (down && event.getRepeatCount() == 0) {
-                showSourcePicker();
+                menu();
             }
             return true;
         }
@@ -630,7 +651,29 @@ final class ChannelBrowser {
             }
             return true;
         }
+        boolean dpad = keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+        boolean ok = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER;
+        if (grid.moving()) {
+            // OK puts the card down; only the D-pad, which carries it, reaches the grid.
+            if (ok && !down) {
+                endMove(true);
+            }
+            return !dpad;
+        }
+        if (listOrder != null) {
+            return !dpad && !ok; // the tab strip moves the list and saves it on OK
+        }
+        if (tuneAt != 0 && dpad && down) {
+            cancelNumber(); // browsing on from the number found: no auto-tune
+        }
         if (isSearch()) {
+            if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN) {
+                if (down) {
+                    search.step(keyCode == KeyEvent.KEYCODE_CHANNEL_UP ? 1 : -1);
+                }
+                return true;
+            }
             return false; // letters, digits and DEL go to the field and the system TV keyboard
         }
         int digit = digitOf(keyCode);
@@ -641,56 +684,139 @@ final class ChannelBrowser {
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_DEL) {
-            if (!down && filter != null) {
-                clearFilter();
+            if (!down && digits.length() > 0) {
+                cancelNumber();
             }
             return true;
         }
         return false;
     }
 
-    /** The innermost thing first: the query, then the number listed, then the browser. */
+    /**
+     * The innermost thing first: a move, the number typed, the search query; then from the grid
+     * (or the search) to the tabs, and from the tabs or the source chip, out.
+     */
     private void back() {
-        if (isSearch() && search.hasQuery()) {
-            search.clearQuery();
-        } else if (!isSearch() && filter != null) {
-            clearFilter();
+        if (grid.moving()) {
+            endMove(false);
+        } else if (listOrder != null) {
+            endListMove(false);
+        } else if (digits.length() > 0 || tuneAt != 0) {
+            cancelNumber();
+        } else if (isSearch() && search.clearQueryOnBack()) {
+            updateShelf();
+        } else if (!tabs.isFocused() && !sourceChip.isFocused()) {
+            search.deactivate();
+            tabs.requestFocus();
         } else {
             dialog.dismiss();
         }
     }
 
+    /** Menu: on a list's tab it moves the focused channel, or on the tab itself offers the list's options; else the source. */
+    private void menu() {
+        if (grid.moving() || listOrder != null) {
+            return;
+        }
+        Tab tab = strip.get(genre);
+        if (tab.kind == TAB_FAVOURITES && grid.hasFocus()) {
+            cancelNumber();
+            grid.startMove();
+            updateShelf();
+        } else if (tab.kind == TAB_FAVOURITES && !sourceChip.isFocused()) {
+            showListMenu(tab);
+        } else {
+            showSourcePicker();
+        }
+    }
+
+    /**
+     * Focus goes to the channel with the number typed so far, or the next number up, in the tab
+     * shown. The number ends after a pause; with auto-tune that channel then plays, if focus
+     * stayed on it.
+     */
     private void typeDigit(int digit) {
         if (digits.length() == MAX_DIGITS) {
             digits.setLength(0);
         }
         digits.append(digit);
+        List<Channel> channels = grid.channels();
+        int match = nearest(channels, digits.toString());
+        dialed = match >= 0 ? channels.get(match) : null;
+        if (dialed != null) {
+            grid.jump(match);
+            grid.focusCurrent();
+        }
         handler.removeCallbacks(endNumber);
-        handler.postDelayed(endNumber, DIGIT_PAUSE_MS);
-        filter = digits.toString();
-        List<Channel> matches = startingWith(filter);
-        showChannels(matches, 0);
+        handler.removeCallbacks(countdown);
+        tuneAt = autoTune && dialed != null ? SystemClock.uptimeMillis() + Prefs.AUTO_TUNE_MS : 0;
+        handler.postDelayed(endNumber, autoTune ? Prefs.AUTO_TUNE_MS : DIGIT_PAUSE_MS);
+        if (tuneAt != 0) {
+            handler.postDelayed(countdown, 1000);
+        }
         showEntry();
-        styleChips();
-        refocusBody();
+        updateShelf();
     }
 
-    /** The number is complete: the next digit starts another. The list stays. */
+    /**
+     * The channel numbered typed; else, as more digits may follow, the lowest number starting with
+     * them ("1" finds 101); else the lowest number above it. -1 if none is that high.
+     */
+    static int nearest(List<Channel> channels, String typed) {
+        String prefix = ChannelStore.normalize(typed);
+        long wanted = ChannelStore.numeric(prefix);
+        int best = -1;
+        long bestNumber = Long.MAX_VALUE;
+        boolean bestStarts = false;
+        for (int i = 0; i < channels.size(); i++) {
+            long number = ChannelStore.numeric(channels.get(i).number);
+            if (number == wanted) {
+                return i;
+            }
+            boolean starts = ChannelStore.normalize(channels.get(i).number).startsWith(prefix);
+            if (starts && (!bestStarts || number < bestNumber)
+                    || !bestStarts && !starts && number > wanted && number < bestNumber) {
+                best = i;
+                bestNumber = number;
+                bestStarts = starts;
+            }
+        }
+        return best;
+    }
+
+    /** The number is complete: auto-tune plays what it found; the next digit starts another number. */
     private void endNumber() {
-        digits.setLength(0);
-        showEntry();
+        Channel focused = grid.hasFocus() ? grid.current() : null;
+        Channel channel = tuneAt != 0 && dialed != null && focused != null
+                && FavouriteLists.item(dialed).equals(FavouriteLists.item(focused)) ? focused : null;
+        cancelNumber();
+        if (channel != null) {
+            tune(channel);
+        }
     }
 
-    /** Back to the selected tab, at the channel that was focused in the number list. */
-    private void clearFilter() {
-        Channel focused = grid.current();
-        boolean inBody = grid.hasFocus() || emptyBox.hasFocus();
+    /** Redraws the seconds left before auto-tune, once a second. */
+    private void countdown() {
+        if (tuneAt == 0) {
+            return;
+        }
+        updateShelf();
+        if (tuneAt - SystemClock.uptimeMillis() > 1000) {
+            handler.postDelayed(countdown, 1000);
+        }
+    }
+
+    /** Forgets the number typed and any auto-tune; focus stays where the number put it. */
+    private void cancelNumber() {
         handler.removeCallbacks(endNumber);
+        handler.removeCallbacks(countdown);
+        boolean typing = digits.length() > 0 || tuneAt != 0;
         digits.setLength(0);
-        filter = null;
-        showGenre(genre, focused);
-        if (inBody) {
-            refocusBody();
+        dialed = null;
+        tuneAt = 0;
+        if (typing) {
+            showEntry();
+            updateShelf();
         }
     }
 
@@ -706,12 +832,14 @@ final class ChannelBrowser {
 
     // --- Channels --------------------------------------------------------------------------------
 
-    /** The tab's channels: favourites in user order, recent newest first, all, or a genre or group. */
+    /** The tab's channels: a list in its order, recent newest first, all, a range, or a genre or group. */
     private List<Channel> tabChannels(Tab tab) {
+        if (tab.kind == TAB_FAVOURITES) {
+            FavouriteLists.ChannelList list = FavouriteLists.find(activity, tab.key);
+            return list == null ? Collections.emptyList() : FavouriteLists.channels(activity, list.items, false);
+        }
         if (source != null) {
             switch (tab.kind) {
-                case TAB_FAVOURITES:
-                    return iptvChannels(IptvStore.favourites(activity));
                 case TAB_RECENT:
                     return iptvChannels(IptvStore.recent(activity));
                 case TAB_ALL:
@@ -723,8 +851,8 @@ final class ChannelBrowser {
                     return wrap(IptvStore.inGroup(activity, source.id, tab.key));
             }
         }
-        if (tab.kind == TAB_FAVOURITES) {
-            return FavouriteChannels.channels(activity);
+        if (tab.kind == TAB_RANGE) {
+            return ChannelStore.inRange(activity, tab.key);
         }
         if (tab.kind == TAB_RECENT) {
             List<Channel> channels = new ArrayList<>();
@@ -740,7 +868,7 @@ final class ChannelBrowser {
         return ChannelStore.inGenre(activity, tab.key);
     }
 
-    /** The source's channels among these keys (favourites or recent), in order; unloaded ones are left out. */
+    /** The source's channels among these keys (recent ones), in order; unloaded ones are left out. */
     private List<Channel> iptvChannels(List<String> keys) {
         String prefix = source.id + "/";
         List<Channel> channels = new ArrayList<>();
@@ -761,23 +889,10 @@ final class ChannelBrowser {
         return wrapped;
     }
 
-    private List<Channel> startingWith(String typed) {
-        if (source == null) {
-            return ChannelStore.startingWith(activity, typed);
-        }
-        String prefix = typed.replaceFirst("^0+(?=.)", ""); // "07" finds 7, as on Airtel
-        List<Channel> matches = new ArrayList<>();
-        for (IptvChannel channel : IptvStore.channels(activity, source.id)) {
-            if (channel.number.startsWith(prefix)) {
-                matches.add(new Channel(channel));
-            }
-        }
-        return matches;
-    }
-
     /** Shows a tab's channels, focused at one of them if it's listed, else the first. */
     private void showGenre(int index, Channel focus) {
         genre = index;
+        cancelNumber();
         if (isSearch()) {
             gridFrame.setVisibility(View.GONE);
             search.root.setVisibility(View.VISIBLE);
@@ -792,10 +907,25 @@ final class ChannelBrowser {
         search.root.setVisibility(View.GONE);
         gridFrame.setVisibility(View.VISIBLE);
         List<Channel> channels = tabChannels(strip.get(index));
+        grid.setShowSources(strip.get(index).kind == TAB_FAVOURITES && spansSources(channels));
         showChannels(channels, focus != null ? Math.max(0, indexOfChannel(channels, focus)) : 0);
         styleChips();
         scrollToChip();
         showEntry();
+    }
+
+    /** Whether the channels come from more than one source, so cards and the header name theirs. */
+    static boolean spansSources(List<Channel> channels) {
+        String first = null;
+        for (Channel channel : channels) {
+            String id = channel.iptv != null ? channel.iptv.sourceId : "";
+            if (first == null) {
+                first = id;
+            } else if (!first.equals(id)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The same channel in the list (by number for Airtel, key for IPTV), or -1. */
@@ -840,13 +970,16 @@ final class ChannelBrowser {
     /** Why the list is empty, and up to two things to do about it. */
     private void describeEmpty(Tab tab) {
         String name = sourceName();
-        if (filter != null) {
-            showEmpty(R.drawable.ic_channels, "No channel " + filter,
-                    "No channel number in " + name + " starts with " + filter + ".",
-                    "Clear number", this::clearFilter, null, null);
+        FavouriteLists.ChannelList list = tab.kind == TAB_FAVOURITES ? FavouriteLists.find(activity, tab.key) : null;
+        if (list != null && !list.items.isEmpty()) {
+            int count = list.items.size();
+            showEmpty(R.drawable.ic_star, "Nothing to show in " + list.name,
+                    "Its " + (count == 1 ? "channel is" : count + " channels are") + " from sources that are off,"
+                            + " signed out or still loading.",
+                    "Browse all channels", this::showAllChannels, null, null);
         } else if (tab.kind == TAB_FAVOURITES) {
-            showEmpty(R.drawable.ic_star, "No favourites yet",
-                    "Hold OK on any channel in " + name + " to add it here.",
+            showEmpty(R.drawable.ic_star, "No channels in " + tab.name + " yet",
+                    "Hold OK on any channel to add it to a list. Menu here renames, moves or deletes the list.",
                     "Browse all channels", this::showAllChannels, null, null);
         } else if (tab.kind == TAB_RECENT) {
             showEmpty(R.drawable.ic_channels, "Nothing watched yet",
@@ -899,8 +1032,6 @@ final class ChannelBrowser {
     }
 
     private void showAllChannels() {
-        filter = null;
-        digits.setLength(0);
         showGenre(allIndex(), null);
         refocusBody();
     }
@@ -946,6 +1077,7 @@ final class ChannelBrowser {
     }
 
     private void tune(Channel channel) {
+        cancelNumber();
         if (channel.iptv != null) {
             // Channel up and down follow this tab. The browser stays behind the player, so BACK
             // comes back to this card.
@@ -964,37 +1096,189 @@ final class ChannelBrowser {
         AirtelTv.tune(activity, channel.number);
     }
 
-    private void toggleFavourite(Channel channel) {
-        boolean searching = isSearch();
-        boolean favouritesTab = !searching && filter == null && strip.get(genre).kind == TAB_FAVOURITES;
-        // In the Favourites tab the toggled channel leaves the list: keep the same row position.
-        int index = 0;
-        if (favouritesTab) {
-            List<Channel> before = tabChannels(strip.get(genre));
-            index = Math.max(0, indexOfChannel(before, channel));
+    private static String title(Channel channel) {
+        return channel.name.isEmpty() ? "Channel " + channel.number : channel.name;
+    }
+
+    /** Holding OK on a card: on a list's tab it leaves that list, elsewhere it picks the lists to be in. */
+    private void hold(Channel channel) {
+        Tab tab = strip.get(genre);
+        if (isSearch() || tab.kind != TAB_FAVOURITES) {
+            showListPicker(channel);
+            return;
         }
-        boolean added;
-        if (channel.iptv != null) {
-            IptvStore.toggleFavourite(activity, channel.iptv.key());
-            added = IptvStore.isFavourite(activity, channel.iptv.key());
-        } else {
-            FavouriteChannels.toggle(activity, channel.number);
-            added = FavouriteChannels.contains(activity, channel.number);
+        // The channel leaves the list: the next one takes its place under focus.
+        int index = Math.max(0, indexOfChannel(grid.channels(), channel));
+        FavouriteLists.ChannelList list = FavouriteLists.find(activity, tab.key);
+        String item = FavouriteLists.item(channel);
+        if (list == null || !list.items.contains(item)) {
+            return;
         }
+        FavouriteLists.toggle(activity, list.id, item);
         changed = true;
-        if (searching) {
-            search.refresh();
-        } else if (favouritesTab) {
-            List<Channel> after = tabChannels(strip.get(genre));
-            showChannels(after, Math.max(0, Math.min(index, after.size() - 1)));
-            grid.refreshFavourites();
-            refocusBody();
-        } else {
-            grid.refreshFavourites();
+        List<Channel> after = tabChannels(tab);
+        showChannels(after, Math.min(index, after.size() - 1));
+        grid.refreshFavourites();
+        refocusBody();
+        showToast("Removed " + title(channel) + " from " + list.name);
+    }
+
+    /**
+     * A checklist of the user's lists with the channel's ticked: OK adds it to a list or takes it
+     * out, staying open for the next; New list makes one holding it. BACK closes.
+     */
+    private void showListPicker(Channel channel) {
+        List<FavouriteLists.ChannelList> lists = FavouriteLists.all(activity);
+        String item = FavouriteLists.item(channel);
+        List<String> labels = new ArrayList<>();
+        boolean[] ticks = new boolean[lists.size()];
+        for (int i = 0; i < lists.size(); i++) {
+            labels.add(lists.get(i).name);
+            ticks[i] = lists.get(i).items.contains(item);
+        }
+        labels.add("New list…");
+        menu(activity, title(channel), "OK adds it to a list or takes it out", null, labels, null, null, -1, ticks,
+                i -> {
+                    if (i < lists.size()) {
+                        FavouriteLists.toggle(activity, lists.get(i).id, item);
+                        listsChanged();
+                        return;
+                    }
+                    promptName("New list", "", null, name -> {
+                        FavouriteLists.create(activity, name, item);
+                        listsChanged();
+                        showToast("★  Added " + title(channel) + " to " + name);
+                    });
+                });
+    }
+
+    /** After the lists or what they hold changed: the tabs, the stars and the header follow. */
+    private void listsChanged() {
+        changed = true;
+        fillStrip();
+        styleChips();
+        if (strip.get(genre).kind == TAB_FAVOURITES) {
+            showGenre(genre, grid.current()); // its name or channels changed
+        }
+        grid.refreshFavourites();
+        search.refresh();
+        updateShelf();
+    }
+
+    /** Menu on a list's tab: a new list, or rename, move or delete this one (never the last). */
+    private void showListMenu(Tab tab) {
+        FavouriteLists.ChannelList list = FavouriteLists.find(activity, tab.key);
+        if (list == null) {
+            return;
+        }
+        boolean several = FavouriteLists.all(activity).size() > 1;
+        List<String> labels = new ArrayList<>();
+        List<String> details = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        labels.add("New list");
+        details.add("An empty list with its own tab");
+        actions.add(() -> promptName("New list", "", null, name -> {
+            String id = FavouriteLists.create(activity, name, null);
+            listsChanged();
+            showGenre(indexOfTab(new Tab(TAB_FAVOURITES, null, id)), null);
+            tabs.requestFocus();
+        }));
+        labels.add("Rename");
+        details.add("Now “" + list.name + "”");
+        actions.add(() -> promptName("Rename list", list.name, list.id, name -> {
+            FavouriteLists.rename(activity, list.id, name);
+            listsChanged();
+        }));
+        if (several) {
+            labels.add("Move list");
+            details.add("LEFT and RIGHT move its tab, OK saves");
+            actions.add(() -> startListMove(list.id));
+            labels.add("Delete list");
+            details.add("Its channels stay in their sources and other lists");
+            actions.add(() -> confirmDelete(list));
+        }
+        int count = list.items.size();
+        menu(activity, list.name, count + (count == 1 ? " channel" : " channels")
+                + (list == FavouriteLists.first(activity) ? "  ·  First: Home's Live TV row" : ""),
+                labels, details, -1, i -> actions.get(i).run());
+    }
+
+    private void confirmDelete(FavouriteLists.ChannelList list) {
+        menu(activity, "Delete " + list.name + "?", "Its channels stay in their sources and your other lists.",
+                Arrays.asList("Delete " + list.name, "Keep it"), null, 1, i -> {
+                    if (i != 0) {
+                        return;
+                    }
+                    FavouriteLists.delete(activity, list.id);
+                    listsChanged();
+                    showGenre(Math.min(genre, indexOfKind(TAB_RECENT) - 1), null);
+                    tabs.requestFocus();
+                    showToast("Deleted " + list.name);
+                });
+    }
+
+    /** LEFT and RIGHT on the tabs now carry this list's tab among the lists, until OK or BACK. */
+    private void startListMove(String id) {
+        listOrder = new ArrayList<>(FavouriteLists.all(activity));
+        movingList = id;
+        fillStrip();
+        styleChips();
+        tabs.requestFocus();
+        updateShelf();
+    }
+
+    private void moveList(int step) {
+        int from = -1;
+        for (int i = 0; i < listOrder.size(); i++) {
+            if (listOrder.get(i).id.equals(movingList)) {
+                from = i;
+            }
+        }
+        int to = from + step;
+        if (from < 0 || to < 0 || to >= listOrder.size()) {
+            return;
+        }
+        Collections.swap(listOrder, from, to);
+        fillStrip();
+        genre = indexOfTab(new Tab(TAB_FAVOURITES, null, movingList));
+        styleChips();
+        scrollToChip();
+    }
+
+    /** OK keeps the new order, BACK the old; the list's tab stays selected either way. */
+    private void endListMove(boolean save) {
+        if (save) {
+            List<String> ids = new ArrayList<>();
+            for (FavouriteLists.ChannelList list : listOrder) {
+                ids.add(list.id);
+            }
+            FavouriteLists.setOrder(activity, ids);
+            changed = true;
+        }
+        String id = movingList;
+        listOrder = null;
+        movingList = null;
+        fillStrip();
+        showGenre(indexOfTab(new Tab(TAB_FAVOURITES, null, id)), null);
+        tabs.requestFocus();
+    }
+
+    /** OK saves the lifted card's new place in the list, BACK puts it back. */
+    private void endMove(boolean save) {
+        Tab tab = strip.get(genre);
+        Channel moved = grid.current();
+        List<Channel> order = grid.endMove(save);
+        if (order != null && tab.kind == TAB_FAVOURITES) {
+            List<String> items = new ArrayList<>();
+            for (Channel channel : order) {
+                items.add(FavouriteLists.item(channel));
+            }
+            FavouriteLists.reorder(activity, tab.key, items);
+            changed = true;
+            showGenre(genre, moved);
+            grid.focusCurrent();
         }
         updateShelf();
-        String name = channel.name.isEmpty() ? "Channel " + channel.number : channel.name;
-        showToast(added ? "★  Added " + name + " to favourites" : "Removed " + name + " from favourites");
     }
 
     private void showToast(String text) {
@@ -1005,21 +1289,11 @@ final class ChannelBrowser {
         toast.show();
     }
 
-    /** Home's options for an IPTV channel tile: watch it, or add or remove the favourite. */
+    /** Home's options for an IPTV channel tile: watch it, move it along the favourites, or add or remove it. */
     static void showIptvMenu(Activity activity, IptvChannel channel, Runnable onChanged) {
-        String key = channel.key();
         IptvSource source = IptvStore.source(activity, channel.sourceId);
-        List<String> labels = Arrays.asList("Watch",
-                IptvStore.isFavourite(activity, key) ? "Remove from favourites" : "Add to favourites");
-        menu(activity, channel.name.isEmpty() ? "Channel " + channel.number : channel.name,
-                source != null ? source.label() : null, labels, null, -1, i -> {
-                    if (i == 0) {
-                        IptvPlayer.play(activity, channel);
-                    } else {
-                        IptvStore.toggleFavourite(activity, key);
-                        onChanged.run();
-                    }
-                });
+        AppMenu.showFavourite(activity, channel.key(), channel.name.isEmpty() ? "Channel " + channel.number : channel.name,
+                source != null ? source.label() : null, () -> IptvPlayer.play(activity, channel), onChanged);
     }
 
     // --- Shelf -----------------------------------------------------------------------------------
@@ -1034,7 +1308,20 @@ final class ChannelBrowser {
             showNow(null);
             return;
         }
+        Tab tab = strip.get(genre);
+        if (listOrder != null) {
+            setShelf("Moving list", tab.name.replaceAll("^‹ +| +›$", ""),
+                    "LEFT and RIGHT move it  ·  OK saves  ·  BACK cancels");
+            showNow(null);
+            return;
+        }
         Channel channel = isSearch() ? search.focusedChannel() : grid.hasFocus() ? grid.current() : null;
+        if (channel != null && grid.moving()) {
+            setShelf("Moving  ·  " + (grid.channels().indexOf(channel) + 1) + " of " + grid.channels().size(),
+                    title(channel), "LEFT RIGHT UP DOWN move it  ·  OK saves  ·  BACK cancels");
+            showNow(null);
+            return;
+        }
         if (channel != null) {
             showChannel(channel);
             return;
@@ -1044,23 +1331,18 @@ final class ChannelBrowser {
             setShelf("Search", search.scopeName(), search.countLine());
             return;
         }
-        Tab tab = strip.get(genre);
         int count = grid.channels().size();
         String size = count == 0 ? "No channels" : count + (count == 1 ? " channel" : " channels");
-        if (filter != null) {
-            setShelf(sourceName(), "Numbers starting " + filter, size + "  ·  BACK returns to " + tab.name);
-            return;
-        }
         String title = ChannelStore.ALL.equals(tab.name) ? "All channels"
                 : tab.kind == TAB_RECENT ? "Recently watched"
                 : tab.kind == TAB_MORE ? (pickedGroup != null ? groupName(pickedGroup) : "More groups")
                 : tab.name;
-        String hint = count == 0 ? null : tab.kind == TAB_FAVOURITES ? "Hold OK on one to remove it"
-                : tab.kind == TAB_RECENT ? "Newest first" : "Type a number to jump to a channel";
-        setShelf(sourceName(), title, hint == null ? size : size + "  ·  " + hint);
+        String hint = tab.kind == TAB_FAVOURITES ? "Menu for list options"
+                : count == 0 ? null : tab.kind == TAB_RECENT ? "Newest first" : "Type a number to jump to a channel";
+        setShelf(tab.kind == TAB_FAVOURITES ? "Your list" : sourceName(), title, hint == null ? size : size + "  ·  " + hint);
     }
 
-    /** The focused channel: number and group above its name, then catch-up and favourite. */
+    /** The focused channel: number and group above its name, then catch-up and the lists it is in. */
     private void showChannel(Channel channel) {
         List<String> kind = new ArrayList<>();
         if (!channel.number.isEmpty()) {
@@ -1069,19 +1351,38 @@ final class ChannelBrowser {
         if (!channel.genres.isEmpty()) {
             kind.add(TextUtils.join(", ", channel.genres));
         }
-        if (isSearch() && search.spansSources()) {
+        if (isSearch() ? search.spansSources() : strip.get(genre).kind == TAB_FAVOURITES) {
             kind.add(channel.iptv == null ? "Airtel TV" : sourceName(activity, channel.iptv.sourceId));
         }
+        if (isSearch() && search.matchLine(channel) != null) {
+            kind.add(search.matchLine(channel));
+        }
         List<String> detail = new ArrayList<>();
+        if (tuneAt != 0 && channel == dialed) {
+            detail.add("Tuning in " + Math.max(1, (tuneAt - SystemClock.uptimeMillis() + 999) / 1000) + " s");
+            detail.add("BACK cancels");
+            setShelf(TextUtils.join("  ·  ", kind), title(channel), TextUtils.join("  ·  ", detail));
+            showNow(channel);
+            return;
+        }
         int days = channel.iptv != null ? IptvStore.catchupDays(activity, channel.iptv) : 0;
         if (days > 0) {
             detail.add("Catch-up " + days + (days == 1 ? " day" : " days"));
         }
-        boolean favourite = channel.iptv != null ? IptvStore.isFavourite(activity, channel.iptv.key())
-                : FavouriteChannels.contains(activity, channel.number);
-        detail.add(favourite ? "★ Favourite  ·  Hold OK to remove" : "Hold OK to add to favourites");
-        setShelf(TextUtils.join("  ·  ", kind), channel.name.isEmpty() ? "Channel " + channel.number : channel.name,
-                TextUtils.join("  ·  ", detail));
+        Tab tab = strip.get(genre);
+        if (!isSearch() && tab.kind == TAB_FAVOURITES) {
+            detail.add("Hold OK removes it  ·  Menu moves it");
+        } else {
+            String item = FavouriteLists.item(channel);
+            List<String> in = new ArrayList<>();
+            for (FavouriteLists.ChannelList list : FavouriteLists.all(activity)) {
+                if (list.items.contains(item)) {
+                    in.add(list.name);
+                }
+            }
+            detail.add(in.isEmpty() ? "Hold OK to add to a list" : "★ " + TextUtils.join(", ", in) + "  ·  Hold OK for lists");
+        }
+        setShelf(TextUtils.join("  ·  ", kind), title(channel), TextUtils.join("  ·  ", detail));
         showNow(channel);
     }
 
@@ -1144,7 +1445,7 @@ final class ChannelBrowser {
     /** What is on now (title, a progress bar, time left) and next; hidden without a programme now. */
     private void render(Guide guide) {
         long now = System.currentTimeMillis();
-        if (filter != null) {
+        if (digits.length() > 0) {
             nowPanel.setVisibility(View.INVISIBLE); // the number being typed shows there
             return;
         }
@@ -1267,17 +1568,28 @@ final class ChannelBrowser {
     }
 
     /**
-     * The strip for the source shown: Search, Favourites, Recent, a divider, then genres, or All
-     * and groups. The chips are only rebuilt when the tabs change.
+     * The strip for the source shown: Search, the user's lists, Recent, a divider, then All, the
+     * number ranges and genres, or All and groups. The selected tab stays selected; the chips are
+     * only rebuilt when the tabs change.
      */
     private void fillStrip() {
+        Tab selected = strip.isEmpty() ? null : strip.get(genre);
         List<Tab> next = new ArrayList<>();
         next.add(new Tab(TAB_SEARCH, SEARCH, null));
-        next.add(new Tab(TAB_FAVOURITES, FAVOURITES, null));
+        for (FavouriteLists.ChannelList list : listOrder != null ? listOrder : FavouriteLists.all(activity)) {
+            // A list being moved wears arrows that say which way it can go.
+            next.add(new Tab(TAB_FAVOURITES, list.id.equals(movingList) ? "‹  " + list.name + "  ›" : list.name,
+                    list.id));
+        }
         next.add(new Tab(TAB_RECENT, RECENT, null));
         if (source == null) {
             for (String name : ChannelStore.genres(activity)) {
                 next.add(new Tab(TAB_LIST, name, name));
+                if (ChannelStore.ALL.equals(name)) {
+                    for (ChannelStore.Range range : ChannelStore.ranges(activity)) {
+                        next.add(new Tab(TAB_RANGE, range.name, range.name));
+                    }
+                }
             }
         } else {
             next.add(new Tab(TAB_ALL, ChannelStore.ALL, null));
@@ -1290,12 +1602,13 @@ final class ChannelBrowser {
                         : "More groups  ▾", null));
             }
         }
-        genre = Math.min(genre, next.size() - 1);
         if (next.equals(strip)) {
             return;
         }
         strip.clear();
         strip.addAll(next);
+        int kept = selected == null ? -1 : indexOfTab(selected);
+        genre = kept >= 0 ? kept : Math.min(genre, next.size() - 1);
         chips.removeAllViews();
         chipViews.clear();
         ColorStateList colours = new ColorStateList(
@@ -1390,7 +1703,6 @@ final class ChannelBrowser {
                         fillStrip();
                         chip = strip.size() - 1;
                     }
-                    filter = null;
                     showGenre(chip, null);
                     refocusBody();
                 });
@@ -1429,6 +1741,8 @@ final class ChannelBrowser {
         nowPanel.setVisibility(View.INVISIBLE);
         right.addView(nowPanel, new FrameLayout.LayoutParams(MATCH, WRAP));
         entry.setFontFeatureSettings("tnum");
+        entry.setSingleLine(false);
+        entry.setMaxLines(2);
         entry.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         entry.setVisibility(View.INVISIBLE);
         right.addView(entry, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -1551,9 +1865,13 @@ final class ChannelBrowser {
         return emptyBox;
     }
 
-    /** "CH 75_" as on Home, at the header's right while a number is listed: small accent "CH", the digits, a faint slot while more may follow. */
+    /**
+     * "CH 75_" as on Home, at the header's right while a number is typed: small accent "CH", the
+     * digits, a faint slot while more may follow; under it, when no channel has that number, the
+     * one found instead.
+     */
     private void showEntry() {
-        boolean typing = filter != null && !strip.isEmpty() && !isSearch();
+        boolean typing = digits.length() > 0 && !strip.isEmpty() && !isSearch();
         entry.setVisibility(typing ? View.VISIBLE : View.INVISIBLE);
         if (!typing) {
             return;
@@ -1562,9 +1880,19 @@ final class ChannelBrowser {
         SpannableStringBuilder typed = new SpannableStringBuilder("CH ");
         typed.setSpan(new RelativeSizeSpan(0.4f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         typed.setSpan(new ForegroundColorSpan(theme.accentText), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        typed.append(filter);
-        if (digits.length() > 0 && digits.length() < MAX_DIGITS) {
+        typed.append(digits);
+        if (digits.length() < MAX_DIGITS) {
             typed.append("_", new ForegroundColorSpan(Theme.blend(theme.textSecondary, theme.surface, 0.5f)),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        String note = dialed == null ? "No channel that high here"
+                : !ChannelStore.normalize(dialed.number).startsWith(ChannelStore.normalize(digits.toString()))
+                ? "Next up is " + dialed.number : null;
+        if (note != null) {
+            int start = typed.length();
+            typed.append("\n").append(note);
+            typed.setSpan(new RelativeSizeSpan(15 / 34f), start, typed.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            typed.setSpan(new ForegroundColorSpan(theme.textSecondary), start, typed.length(),
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         entry.setText(typed);
@@ -1582,8 +1910,18 @@ final class ChannelBrowser {
         tabs.setOnFocusChangeListener((v, hasFocus) -> styleChips());
         tabs.setOnKeyListener((v, keyCode, event) -> {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            int step = keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
+            if (listOrder != null) {
+                // Moving a list: LEFT and RIGHT carry its tab, OK saves; nothing else moves focus.
+                if (step != 0 && down) {
+                    moveList(step);
+                } else if ((keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) && !down) {
+                    endListMove(true);
+                }
+                return true;
+            }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-                if (filter != null || strip.get(genre).kind != TAB_MORE) {
+                if (strip.get(genre).kind != TAB_MORE) {
                     return false;
                 }
                 if (event.getAction() == KeyEvent.ACTION_UP) {
@@ -1597,20 +1935,17 @@ final class ChannelBrowser {
                 }
                 return true;
             }
-            int step = keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
             if (step == 0) {
                 return false;
             }
-            if (step < 0 && genre == 0 && filter == null) {
+            if (step < 0 && genre == 0) {
                 if (down && event.getRepeatCount() == 0) {
                     sourceChip.requestFocus();
                 }
                 return true;
             }
             int next = Math.max(0, Math.min(strip.size() - 1, genre + step));
-            if (down && (next != genre || filter != null)) {
-                filter = null;
-                digits.setLength(0);
+            if (down && next != genre) {
                 showGenre(next, null);
             }
             return true;
@@ -1744,15 +2079,17 @@ final class ChannelBrowser {
      */
     static void menu(Activity activity, String title, String note, List<String> labels, List<String> details,
             int checked, IntConsumer pick) {
-        menu(activity, title, note, null, labels, details, null, checked, pick);
+        menu(activity, title, note, null, labels, details, null, checked, null, pick);
     }
 
     /**
      * The same card with optional section headings before rows (a null entry has none) and dimmed
-     * rows that still open, for TV providers that are coming soon.
+     * rows that still open, for TV providers that are coming soon. With ticks the first
+     * ticks.length rows are a checklist: each shows a tick while its entry is set, and OK flips it
+     * and runs pick at once, leaving the card open; the rows after them close it as usual.
      */
     static void menu(Activity activity, String title, String note, List<String> sections, List<String> labels,
-            List<String> details, List<Boolean> dims, int checked, IntConsumer pick) {
+            List<String> details, List<Boolean> dims, int checked, boolean[] ticks, IntConsumer pick) {
         if (activity.isFinishing() || activity.isDestroyed() || labels.isEmpty()) {
             return;
         }
@@ -1833,13 +2170,23 @@ final class ChannelBrowser {
                 texts.addView(menuText(activity, detail, 14, theme.textSecondary, Typeface.DEFAULT));
             }
             row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1));
-            if (i == checked) {
-                TextView tick = menuText(activity, "✓", 17, theme.accentText, MEDIUM);
+            boolean listed = ticks != null && i < ticks.length;
+            TextView tick = null;
+            if (i == checked || listed) {
+                tick = menuText(activity, "✓", 17, theme.accentText, MEDIUM);
+                tick.setVisibility(!listed || ticks[i] ? View.VISIBLE : View.INVISIBLE);
                 LinearLayout.LayoutParams tickParams = new LinearLayout.LayoutParams(WRAP, WRAP);
                 tickParams.leftMargin = px(dp, 12);
                 row.addView(tick, tickParams);
             }
+            TextView mark = tick;
             row.setOnClickListener(v -> {
+                if (listed) {
+                    ticks[index] = !ticks[index];
+                    mark.setVisibility(ticks[index] ? View.VISIBLE : View.INVISIBLE);
+                    pick.accept(index);
+                    return;
+                }
                 dialog.dismiss();
                 activity.getWindow().getDecorView().post(() -> pick.accept(index));
             });
@@ -1882,6 +2229,136 @@ final class ChannelBrowser {
                 scroll.scrollTo(0, initial.getBottom() - scroll.getHeight());
             }
         });
+    }
+
+    /**
+     * A card asking for a list's name, as menu() draws: the TV keyboard opens on the field, its
+     * Done key or the Save row under it saves, BACK cancels. A blank name, or one another list
+     * than exceptId has, is refused on the card.
+     */
+    private void promptName(String heading, String initial, String exceptId, Consumer<String> save) {
+        FrameLayout root = new FrameLayout(activity);
+        root.setBackgroundColor(0x99000000); // dims the browser behind the card
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(px(16), px(20), px(16), px(16));
+        GradientDrawable background = rounded(theme.panel, theme.cornerRadiusDp);
+        background.setStroke(px(1), Theme.blend(theme.surface, theme.text, 0.15f));
+        card.setBackground(background);
+        card.setClickable(true);
+        card.setFocusable(false);
+        TextView title = text(heading, 20, theme.text, MEDIUM);
+        title.setPadding(px(12), 0, px(12), px(12));
+        card.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        EditText field = new EditText(activity);
+        field.setBackground(states(pill(true), pill(false)));
+        field.setPadding(px(20), 0, px(20), 0);
+        field.setSingleLine(true);
+        field.setTextSize(18);
+        field.setTextColor(theme.text);
+        field.setHint("Name, for example Kids");
+        field.setHintTextColor(theme.textSecondary);
+        field.setTypeface(MEDIUM);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(FavouriteLists.MAX_NAME)});
+        field.setHighlightColor(theme.accentSoft);
+        field.setDefaultFocusHighlightEnabled(false);
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursor = rounded(theme.accent, 1);
+            cursor.setSize(px(2), px(20));
+            field.setTextCursorDrawable(cursor);
+        }
+        field.setText(initial);
+        field.selectAll(); // typing replaces the old name
+        card.addView(field, new LinearLayout.LayoutParams(MATCH, px(52)));
+        TextView note = text("Up to " + FavouriteLists.MAX_NAME + " letters  ·  Done on the keyboard saves", 14,
+                theme.textSecondary, Typeface.DEFAULT);
+        note.setPadding(px(12), px(8), px(12), px(8));
+        card.addView(note, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView saveRow = text("Save", 17, theme.text, MEDIUM);
+        saveRow.setGravity(Gravity.CENTER_VERTICAL);
+        saveRow.setPadding(px(16), 0, px(16), 0);
+        saveRow.setFocusable(true);
+        saveRow.setClickable(true);
+        saveRow.setDefaultFocusHighlightEnabled(false);
+        GradientDrawable focused = rounded(theme.tint(theme.panel, theme.accent, 0.16f), theme.cornerRadiusDp * 3 / 4);
+        focused.setStroke(px(2), theme.focusRing);
+        saveRow.setBackground(states(focused, new ColorDrawable(Color.TRANSPARENT)));
+        card.addView(saveRow, new LinearLayout.LayoutParams(MATCH, px(MENU_ROW_DP)));
+        int width = Math.min(px(MENU_WIDTH_DP), activity.getResources().getDisplayMetrics().widthPixels - px(96));
+        root.addView(card, new FrameLayout.LayoutParams(width, WRAP, Gravity.CENTER));
+
+        Dialog prompt = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+        prompt.setContentView(root);
+        prompt.getWindow().setWindowAnimations(0);
+        prompt.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        Runnable keyboard = () -> {
+            if (field.hasFocus() && imm != null) {
+                imm.showSoftInput(field, 0);
+            }
+        };
+        Runnable commit = () -> {
+            String name = field.getText().toString().trim();
+            if (name.isEmpty()) {
+                note.setText("Type a name first");
+                return;
+            }
+            if (FavouriteLists.nameTaken(activity, name, exceptId)) {
+                note.setText("You have a list called " + name + " already");
+                return;
+            }
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(field.getWindowToken(), 0);
+            }
+            prompt.dismiss();
+            activity.getWindow().getDecorView().post(() -> save.accept(name));
+        };
+        field.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (enter || actionId == EditorInfo.IME_ACTION_DONE) {
+                commit.run();
+                return true;
+            }
+            return false;
+        });
+        field.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                saveRow.requestFocus();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+                keyboard.run();
+                return true;
+            }
+            return keyCode == KeyEvent.KEYCODE_DPAD_UP;
+        });
+        saveRow.setOnClickListener(v -> commit.run());
+        saveRow.setOnKeyListener((v, keyCode, event) -> event.getAction() == KeyEvent.ACTION_DOWN
+                && keyCode == KeyEvent.KEYCODE_DPAD_DOWN); // nothing below
+        prompt.setOnDismissListener(d -> {
+            if (openMenu == prompt) {
+                openMenu = null;
+            }
+        });
+        openMenu = prompt;
+        prompt.show();
+        field.requestFocus();
+        field.postDelayed(keyboard, 80);
+    }
+
+    /** The name field: a lifted fill, and a ring while focused, as the search field draws. */
+    private GradientDrawable pill(boolean focused) {
+        GradientDrawable background = rounded(Theme.blend(theme.surface, theme.text, focused ? 0.10f : 0.08f), 26);
+        background.setStroke(px(focused ? 2 : 1), focused ? theme.focusRing : theme.outline);
+        return background;
     }
 
     private static TextView menuText(Activity activity, String value, int sizeSp, int colour, Typeface typeface) {
