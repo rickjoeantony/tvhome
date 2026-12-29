@@ -2,7 +2,7 @@
 name: settings_pages
 description: system settings: Wi-Fi, display and sound, Bluetooth and remote pairing, apps, storage, energy, Cast
 ---
-- open_settings pages: settings, wifi, date, language, accessibility, storage, about, app_details (with package), tvhome (TV Home's own settings), display and sound (both open Display & Sound: resolution, HDR, audio output), apps (the apps list), bluetooth (accessory pairing; it starts scanning at once, so only when the user wants to pair something).
+- open_settings pages: settings, wifi, date, language, accessibility, storage, about, app_details (with package), tvhome (TV Home's own settings: a rail of Look & feel, Home, TV channels, Assistant, System, Backup & about), display and sound (both open Display & Sound: resolution, HDR, audio output), apps (the apps list), bluetooth (accessory pairing; it starts scanning at once, so only when the user wants to pair something).
 - Bluetooth devices list: open_settings settings, then click_text "Remotes & Accessories".
 - Remote re-pairing: adb_shell `am start -a technicolor.android.intent.action.REMOTE_PAIRING`.
 - More Settings (Amlogic: HDR, colour, CEC): adb_shell `am start -n com.droidlogic.tv.settings/.more.MorePrefFragmentActivity`.
