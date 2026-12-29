@@ -862,22 +862,9 @@ public class HomeActivity extends Activity {
         // from a tune rebuilds the row once.
         String sourceId = ChannelBrowser.defaultSourceId(this);
         IptvChannel lastIptv = sourceId.isEmpty() ? null : lastPlayed(this, sourceId);
-        String liveKind;
-        String liveDetail;
-        if (sourceId.isEmpty()) {
-            liveKind = "Airtel Xstream";
-            liveDetail = "Watch now";
-            if (!Prefs.recentChannels(this).isEmpty()) {
-                String last = AirtelTv.lastChannel(this);
-                Channel resumed = ChannelStore.peek(last);
-                liveDetail += "  ·  Continue "
-                        + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
-            }
-        } else {
-            liveKind = ChannelBrowser.sourceName(this, sourceId);
-            liveDetail = lastIptv == null ? "Press OK to pick a channel" : "Watch now  ·  Continue "
-                    + (lastIptv.name.isEmpty() ? "Ch " + lastIptv.number : lastIptv.name);
-        }
+        String[] live = liveLines(this, sourceId, lastIptv);
+        String liveKind = live[0];
+        String liveDetail = live[1];
         StringBuilder shown = new StringBuilder(liveKind).append('|').append(liveDetail).append('|')
                 .append(lastIptv != null ? lastIptv.key() : "").append('|');
         for (Channel channel : favourites) {
@@ -1108,7 +1095,26 @@ public class HomeActivity extends Activity {
     }
 
     /** The channel last played from this IPTV or provider source that its loaded list still has, or null. */
-    private static IptvChannel lastPlayed(Context context, String sourceId) {
+    /**
+     * The Live TV tile's kind and detail lines for the default source (sourceId, "" for Airtel) and
+     * the channel it resumes; Settings' Appearance preview shows the same.
+     */
+    static String[] liveLines(Context context, String sourceId, IptvChannel lastIptv) {
+        if (sourceId.isEmpty()) {
+            String detail = "Watch now";
+            if (!Prefs.recentChannels(context).isEmpty()) {
+                String last = AirtelTv.lastChannel(context);
+                Channel resumed = ChannelStore.peek(last);
+                detail += "  ·  Continue " + (resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last);
+            }
+            return new String[]{"Airtel Xstream", detail};
+        }
+        return new String[]{ChannelBrowser.sourceName(context, sourceId), lastIptv == null
+                ? "Press OK to pick a channel"
+                : "Watch now  ·  Continue " + (lastIptv.name.isEmpty() ? "Ch " + lastIptv.number : lastIptv.name)};
+    }
+
+    static IptvChannel lastPlayed(Context context, String sourceId) {
         for (String key : IptvStore.recent(context)) {
             IptvChannel channel = key.startsWith(sourceId + "/") ? IptvStore.find(context, key) : null;
             if (channel != null) {

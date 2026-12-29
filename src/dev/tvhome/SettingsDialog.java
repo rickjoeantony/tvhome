@@ -3876,12 +3876,13 @@ final class SettingsDialog {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(activity);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(caps("Airtel Xstream", 10, theme.accentText));
+        // Home's Live TV shelf, for the default source.
+        String sourceId = ChannelBrowser.defaultSourceId(activity);
+        String[] live = HomeActivity.liveLines(activity, sourceId,
+                sourceId.isEmpty() ? null : HomeActivity.lastPlayed(activity, sourceId));
+        titles.addView(caps(live[0], 10, theme.accentText));
         titles.addView(text("Live TV", 24, theme.text, MEDIUM));
-        String last = AirtelTv.lastChannel(activity);
-        Channel resumed = ChannelStore.peek(last);
-        String resumedLabel = resumed != null && !resumed.name.isEmpty() ? resumed.name : "Ch " + last;
-        TextView detail = text("Watch now  ·  Continue " + resumedLabel, 13, theme.textSecondary);
+        TextView detail = text(live[1], 13, theme.textSecondary);
         detail.setSingleLine(true);
         detail.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(detail);
