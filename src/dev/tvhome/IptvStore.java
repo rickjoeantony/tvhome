@@ -54,7 +54,8 @@ import java.util.function.Consumer;
  * Sources live in the "iptv" preferences file, never in Prefs, which Settings exports. Each
  * source's channels are cached in files/iptv/&lt;id&gt;.jsonl (a meta line, then one channel per
  * line), read off the main thread on first use; until then channels() is empty and listeners
- * hear when the list arrives. Refreshes run one at a time on a background thread.
+ * hear when the list arrives. Refreshes run one at a time on a background thread. An M3U
+ * source's XMLTV guide is XmltvGuide's, cached beside it in files/iptv/&lt;id&gt;.xmltv.
  */
 final class IptvStore {
 
@@ -181,6 +182,9 @@ final class IptvStore {
                     Snapshot snap = readCache(app, s.id, lineup(s.id));
                     any |= !snap.channels.isEmpty();
                     refreshIfStale(app, s.id, lineup(s.id), snap);
+                    if (IptvSource.M3U.equals(s.type) && !lineup(s.id).loading) {
+                        XmltvGuide.refreshIfStale(app, s.id); // a reload refreshes it anyway
+                    }
                 }
             }
             if (any) {
@@ -288,6 +292,7 @@ final class IptvStore {
         StalkerClient.forget(id);
         // After any refresh already running: it finds the source gone and writes nothing more.
         NETWORK.execute(() -> cacheFile(app, id).delete());
+        XmltvGuide.forget(app, id);
         changed();
     }
 
@@ -340,7 +345,7 @@ final class IptvStore {
             ranks.add(new ArrayList<>());
         }
         for (IptvSource s : loadSources(c.getApplicationContext())) {
-            if (!s.enabled || s.isProvider() && !providerUsable(c, s)) {
+            if (!s.enabled || s.isProvider() && !providerUsable(c, s) || sourceId != null && !sourceId.equals(s.id)) {
                 continue;
             }
             Snapshot snap = snapshot(c, s.id);
@@ -421,11 +426,17 @@ final class IptvStore {
         return snapshot(c, key.substring(0, slash)).byId.get(key.substring(slash + 1));
     }
 
-    /** Guide URLs: the source's own, else what the playlist or the Xtream panel names. */
+    /** Guide URLs: the source's own (comma-separated), else what the playlist or the Xtream panel names. */
     static List<String> epgUrls(Context c, String sourceId) {
         IptvSource s = stored(c.getApplicationContext(), sourceId);
         if (s != null && !s.epgUrl.trim().isEmpty()) {
-            return Collections.singletonList(s.epgUrl.trim());
+            List<String> out = new ArrayList<>();
+            for (String u : s.epgUrl.split(",")) {
+                if (!u.trim().isEmpty()) {
+                    out.add(u.trim());
+                }
+            }
+            return out;
         }
         return snapshot(c, sourceId).epg;
     }
@@ -590,6 +601,13 @@ final class IptvStore {
                 return st.programmes(channel, dayStart);
             } finally {
                 saveSession(app, s, st);
+            }
+        }
+        if (IptvSource.M3U.equals(s.type)) {
+            try {
+                return XmltvGuide.programmes(app, s, channel, dayStart);
+            } catch (IOException | RuntimeException e) {
+                throw shown(e, s);
             }
         }
         return Collections.emptyList();
@@ -1107,6 +1125,9 @@ final class IptvStore {
                 l.snap = fresh;
             }
             l.error = null;
+            if (IptvSource.M3U.equals(s.type) && (!fresh.epg.isEmpty() || !s.epgUrl.trim().isEmpty())) {
+                XmltvGuide.refresh(app, sourceId, true); // new channels need their programmes
+            }
             return null;
         } catch (IOException | RuntimeException e) {
             String msg = e instanceof IOException ? message(e, s)
@@ -1224,7 +1245,7 @@ final class IptvStore {
     }
 
     /** A short reason without URLs, passwords, phone numbers or markup, which exception messages can carry. */
-    private static String message(Throwable e, IptvSource s) {
+    static String message(Throwable e, IptvSource s) {
         if (e instanceof UnknownHostException) {
             return "Can't find the server (no internet, or a wrong address)";
         }
