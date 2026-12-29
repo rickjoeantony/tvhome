@@ -1163,8 +1163,12 @@ public class HomeActivity extends Activity {
             Toast.makeText(this, "No favourite channels", Toast.LENGTH_SHORT).show();
             return;
         }
-        String iptvLast = IptvStore.playedSinceAirtel(this);
-        String lastWatched = iptvLast != null ? iptvLast : AirtelTv.lastChannel(this);
+        // The channel watched last, Airtel or IPTV; before any history (just updated), as 2.1 knew it.
+        String lastWatched = TuneHistory.newestItem(this);
+        if (lastWatched == null) {
+            String iptvLast = IptvStore.playedSinceAirtel(this);
+            lastWatched = iptvLast != null ? iptvLast : AirtelTv.lastChannel(this);
+        }
         int last = -1;
         List<IptvChannel> zap = new ArrayList<>();
         for (int i = 0; i < favourites.size(); i++) {

@@ -49,6 +49,12 @@ final class TuneHistory {
         return null;
     }
 
+    /** The newest channel as FavouriteLists names items (an Airtel number or an IPTV key), or null. */
+    static String newestItem(Context context) {
+        String id = before(context, null);
+        return id == null || !id.startsWith(AIRTEL) ? id : id.substring(AIRTEL.length());
+    }
+
     /** The newest Airtel channel's number, which Airtel's player is on unless it was changed unseen; or null. */
     static String lastAirtel(Context context) {
         for (String id : read(context)) {
