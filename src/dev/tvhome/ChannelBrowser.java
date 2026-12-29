@@ -82,6 +82,8 @@ final class ChannelBrowser {
     private static final int GUIDE_CACHE = 64;
     /** Airtel's now-showing line is asked for again after this. */
     private static final long AIRTEL_GUIDE_MS = 5 * 60 * 1000;
+    /** A guide lookup that failed is tried again after this, when focus comes back to the channel. */
+    private static final long GUIDE_RETRY_MS = 30 * 1000;
     /** The On now panel at the header's right. */
     private static final int NOW_WIDTH_DP = 300;
     /** Guides load here, one at a time: a lookup may fetch and parse a whole guide. */
@@ -865,8 +867,7 @@ final class ChannelBrowser {
                     "Browse all channels", this::showAllChannels, null, null);
         } else {
             String status = IptvStore.status(activity, source.id);
-            // IptvStore says "Loading..." while a first list is fetched or read from its cache.
-            if (source.id.equals(refreshingId) || status.startsWith("Loading")) {
+            if (source.id.equals(refreshingId) || IptvStore.loading(activity, source.id)) {
                 showEmpty(R.drawable.ic_channels, "Loading " + name + "…",
                         "Getting the channel list. A big playlist can take a moment.",
                         "Switch source", this::showSourcePicker, null, null);
@@ -1126,8 +1127,9 @@ final class ChannelBrowser {
                         : new Guide(Collections.emptyList(), ChannelStore.nowShowing(app, channel.number), true,
                                 dayStart);
             } catch (IOException | RuntimeException e) {
-                // No guide for now (signed out, offline, none published): not asked again while open.
+                // No guide for now (still downloading, signed out, offline): asked again a little later.
                 guide = new Guide(Collections.emptyList(), null, channel.iptv == null, dayStart);
+                guide.failed = true;
             }
             Guide loaded = guide;
             handler.post(() -> {
@@ -1216,6 +1218,8 @@ final class ChannelBrowser {
         final boolean airtelChannel;
         final long dayStart;
         final long loadedAt = System.currentTimeMillis();
+        /** The lookup threw: a first guide download still running, say. */
+        boolean failed;
 
         Guide(List<Programme> programmes, String airtel, boolean airtelChannel, long dayStart) {
             this.programmes = programmes != null ? programmes : Collections.emptyList();
@@ -1225,6 +1229,9 @@ final class ChannelBrowser {
         }
 
         boolean fresh(long now) {
+            if (failed) {
+                return now - loadedAt < GUIDE_RETRY_MS;
+            }
             return airtelChannel ? now - loadedAt < AIRTEL_GUIDE_MS : dayStart == dayStart(now);
         }
     }

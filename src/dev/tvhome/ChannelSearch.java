@@ -237,15 +237,22 @@ final class ChannelSearch {
             if (source == null) {
                 results.addAll(airtel);
             }
-            if (source != null || all) {
-                // IptvStore ranks every usable source together; the shown one's matches go first.
-                int shown = 0;
+            if (source != null) {
+                // The shown source is searched on its own, so a broad query can't crowd it out; its
+                // matches go first.
+                for (IptvChannel channel : IptvStore.search(activity, query, source.id)) {
+                    if (results.size() == MAX_IPTV) {
+                        break;
+                    }
+                    results.add(new Channel(channel));
+                }
+            }
+            if (all) {
                 for (IptvChannel channel : IptvStore.search(activity, query)) {
-                    boolean mine = source != null && channel.sourceId.equals(source.id);
-                    if (mine && shown < MAX_IPTV) {
-                        results.add(new Channel(channel));
-                        shown++;
-                    } else if (!mine && all && elsewhere.size() < MAX_IPTV) {
+                    if (elsewhere.size() == MAX_IPTV) {
+                        break;
+                    }
+                    if (source == null || !channel.sourceId.equals(source.id)) {
                         elsewhere.add(new Channel(channel));
                     }
                 }

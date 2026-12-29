@@ -79,6 +79,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private static final long ZAP_DELAY_MS = 500;
     private static final long DIGIT_PAUSE_MS = 2000;
     private static final long BANNER_MS = 4000;
+    /** How close to the end of today's guide the banner looks in tomorrow's for the next programme. */
+    private static final long FOLLOWING_MS = 3 * 60 * 60 * 1000L;
     private static final long NOT_FOUND_MS = 2500;
     /** No onPrepared by then is a failure (research-playback.md 1.8). */
     private static final long HLS_PREPARE_MS = 10_000;
@@ -235,6 +237,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private String guideError;
     /** Today's guide for the playing channel, for the banner's now and next and pause restart. */
     private List<Programme> todayProgrammes = Collections.emptyList();
+    /** Near midnight, the first programme in tomorrow's guide: what comes after today's last one. */
+    private Programme following;
     /** Live was paused and the card offers restarting the current programme from catch-up. */
     private boolean pausedLiveCard;
     /** Where a VOD or catch-up stream that dropped picks up again once reconnected; 0 for the start. */
@@ -1993,6 +1997,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             todayProgrammes = cached;
             catchupCapable = !cached.isEmpty() || catchupDays > 0;
             refreshBannerFor(channel);
+            fetchFollowing(channel, gen, cached);
             return;
         }
         Context app = getApplicationContext();
@@ -2018,6 +2023,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 todayProgrammes = programmes;
                 catchupCapable = !programmes.isEmpty() || catchupDays > 0;
                 refreshBannerFor(channel);
+                fetchFollowing(channel, gen, programmes);
                 if (overlay == GUIDE && guideDay == 0 && guideLoading) {
                     guideProgrammes = programmes;
                     guideLoading = false;
@@ -2027,6 +2033,55 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 }
             });
         });
+    }
+
+    /**
+     * Within a few hours of today's last programme ending, the one after it is in tomorrow's guide:
+     * looks it up so the banner still says what is next.
+     */
+    private void fetchFollowing(IptvChannel channel, int gen, List<Programme> today) {
+        following = null;
+        if (today.isEmpty()) {
+            return;
+        }
+        long lastEnd = today.get(today.size() - 1).end;
+        if (lastEnd - System.currentTimeMillis() > FOLLOWING_MS) {
+            return;
+        }
+        long tomorrow = dayStart(-1);
+        List<Programme> cached = cachedOrNull(channel, tomorrow);
+        if (cached != null) {
+            following = firstFrom(cached, lastEnd);
+            refreshBannerFor(channel);
+            return;
+        }
+        Context app = getApplicationContext();
+        background(() -> {
+            List<Programme> loaded;
+            try {
+                loaded = IptvStore.programmes(app, channel, tomorrow);
+            } catch (IOException | RuntimeException e) {
+                return; // no guide for tomorrow: the banner just has no Next line
+            }
+            handler.post(() -> {
+                if (gen != generation) {
+                    return;
+                }
+                cacheProgrammes(channel, tomorrow, loaded);
+                following = firstFrom(loaded, lastEnd);
+                refreshBannerFor(channel);
+            });
+        });
+    }
+
+    /** The first programme starting at or after from (a minute's slack), or null. */
+    private static Programme firstFrom(List<Programme> programmes, long from) {
+        for (Programme p : programmes) {
+            if (p.start >= from - 60_000) {
+                return p;
+            }
+        }
+        return null;
     }
 
     private void refreshBannerFor(IptvChannel channel) {
@@ -2056,7 +2111,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 return p;
             }
         }
-        return null;
+        return following != null && following.start > now ? following : null;
     }
 
     private void showCatchupBar(boolean show) {
