@@ -192,6 +192,8 @@ public class HomeActivity extends Activity {
     private View idleOverlay;
     /** The key that closed the idle clock, swallowed with its repeats and up. */
     private int idleSwallowKey;
+    /** This BACK press already closed something or recalled a channel, so holding it does no more. */
+    private boolean backUsed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -520,8 +522,12 @@ public class HomeActivity extends Activity {
         int digit = digitOf(keyCode);
         if (digit < 0 && channelDigits.length() == 0) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
-                if (pressed && tips != null) {
+                if (pressed) {
+                    backUsed = tips != null;
                     dismissTips();
+                } else if (event.isLongPress() && !backUsed) {
+                    backUsed = true;
+                    recallChannel();
                 }
                 return true; // nothing behind Home
             }
@@ -535,6 +541,7 @@ public class HomeActivity extends Activity {
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
             tuneTypedChannel();
         } else if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DEL) {
+            backUsed = true; // held on, this BACK doesn't also recall a channel
             clearChannelEntry();
         } else {
             clearChannelEntry();
@@ -1222,6 +1229,16 @@ public class HomeActivity extends Activity {
             Toast.makeText(this, "No channel " + ChannelStore.normalize(number) + " in "
                     + ChannelBrowser.sourceName(this, sourceId), Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** Long-press BACK: Home plays nothing itself, so this tunes the channel watched last (TuneHistory). */
+    private void recallChannel() {
+        String id = TuneHistory.before(this, null);
+        if (id == null) {
+            Toast.makeText(this, "No channel watched yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TuneHistory.play(this, id);
     }
 
     /** The default source's channel with this number; null on Airtel TV or when there's none. */

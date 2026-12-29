@@ -56,8 +56,23 @@ final class IptvPlayer {
             IptvPlayer.zapList = zapList == null ? null : new ArrayList<>(zapList);
             zapKey = channel.key();
         }
-        Intent intent = new Intent(c, IptvPlayerActivity.class)
-                .putExtra(IptvPlayerActivity.EXTRA_KEY, channel.key());
+        open(c, channel.key());
+    }
+
+    /**
+     * Plays the channel with this IptvChannel.key() (TuneHistory's recall). The player looks it
+     * up, off the main thread if its source isn't read yet, and says so if it has gone.
+     */
+    static void play(Context c, String key) {
+        synchronized (IptvPlayer.class) {
+            zapList = null;
+            zapKey = null;
+        }
+        open(c, key);
+    }
+
+    private static void open(Context c, String key) {
+        Intent intent = new Intent(c, IptvPlayerActivity.class).putExtra(IptvPlayerActivity.EXTRA_KEY, key);
         if (!(c instanceof Activity)) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }

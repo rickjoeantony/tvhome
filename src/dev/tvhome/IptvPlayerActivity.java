@@ -40,6 +40,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.media3.common.MimeTypes;
 
@@ -197,7 +198,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     // Channels
     private List<IptvChannel> zap = new ArrayList<>();
     private IptvChannel current;
-    private IptvChannel previous;
+    /** This BACK press was held and recalled the channel before: its UP does nothing more. */
+    private boolean backHeld;
     /** The zap list position the banner shows while a zap waits to tune; -1 for none. */
     private int pendingIndex = -1;
     /** Channels the list overlay shows (the zap list, a group, or all). */
@@ -436,9 +438,6 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         handler.removeCallbacks(zapTune);
         handler.removeCallbacks(endNumber);
         pendingIndex = -1;
-        if (current != null && !current.key().equals(channel.key())) {
-            previous = current;
-        }
         current = channel;
         this.deliberate = deliberate;
         launchTune = launch;
@@ -1437,6 +1436,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         if (!watched) {
             watched = true;
             IptvStore.noteWatched(this, current.key());
+            TuneHistory.addIptv(this, current.key());
         }
     }
 
@@ -1596,7 +1596,17 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         boolean first = down && event.getRepeatCount() == 0;
         switch (code) {
             case KeyEvent.KEYCODE_BACK:
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                // Held, BACK recalls the channel before (once per press); a short press acts on release.
+                if (first) {
+                    backHeld = false;
+                } else if (down && event.isLongPress() && !backHeld) {
+                    backHeld = true;
+                    if (digits.length() > 0) {
+                        back(); // a number being typed closes first, as on a short press
+                    } else {
+                        recallPrevious();
+                    }
+                } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled() && !backHeld) {
                     back();
                 }
                 return true;
@@ -1609,10 +1619,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 return true;
             case KeyEvent.KEYCODE_LAST_CHANNEL:
                 if (first) {
-                    closeOverlay();
-                    if (previous != null) {
-                        tune(previous, false);
-                    }
+                    recallPrevious();
                 }
                 return true;
             case KeyEvent.KEYCODE_INFO:
@@ -1746,6 +1753,21 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         } else {
             finish();
         }
+    }
+
+    /**
+     * Long BACK and LAST_CHANNEL: the channel watched before this one (TuneHistory), tuned here,
+     * or in Airtel's player when it was an Airtel channel. Doing it again goes back, as this
+     * channel is then the one before.
+     */
+    private void recallPrevious() {
+        closeOverlay();
+        String id = TuneHistory.before(this, current != null ? current.key() : null);
+        if (id == null) {
+            Toast.makeText(this, "No earlier channel to go back to", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TuneHistory.play(this, id);
     }
 
     private void ok() {

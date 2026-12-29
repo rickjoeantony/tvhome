@@ -1,6 +1,8 @@
 package dev.tvhome;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -11,6 +13,8 @@ import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Display;
@@ -20,6 +24,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,7 +40,8 @@ import java.util.function.Predicate;
  * It is separate from HomeKeyService so screen access can be turned off without losing the Home
  * button. It also opens the assistant from the remote's voice key: SEARCH from the IR layouts,
  * BUTTON_14 from the Airtel IR layout, and ASSIST from the BT remote (the role normally catches
- * ASSIST first; this catches it if it reaches the key filter).
+ * ASSIST first; this catches it if it reaches the key filter). In Airtel's live player, BACK held
+ * down tunes the channel watched before (airtelPlayerKey).
  *
  * Enable over adb, keeping HomeKeyService:
  *   settings put secure enabled_accessibility_services dev.tvhome/.HomeKeyService:dev.tvhome/.AgentService
@@ -57,6 +63,20 @@ public class AgentService extends AccessibilityService {
     private static final long WALK_MS = 1500;
     /** Key capture in Settings ends this long after its first key, however the page was left. */
     private static final long CAPTURE_MS = 15000;
+    /** Airtel's live player, where BACK held recalls the channel before (airtelPlayerKey). */
+    private static final String AIRTEL_PLAYER = "tv.airtel.xstream.ui.player.LinearPlayerActivity";
+    /** BACK held this long in Airtel's player recalls the channel before; released sooner, it is BACK. */
+    private static final long LONG_BACK_MS = 600;
+    /**
+     * Airtel's own number entry (Lo.n in its app) tunes 3000 ms after the last digit's release,
+     * or at once on the digit that reaches its server's maxLcnLength, 3 unless configured otherwise.
+     */
+    private static final long AIRTEL_ENTRY_MS = 3000;
+    private static final int AIRTEL_DIGITS = 3;
+    /** CH+/- presses this close together are one zap: Airtel's zap banner tunes once they stop. */
+    private static final long AIRTEL_ZAP_MS = 1500;
+    /** How far back the first look at usage events goes for the activity in front. */
+    private static final long RESUMED_LOOKBACK_MS = 24 * 60 * 60 * 1000L;
 
     private static volatile AgentService instance;
     /** The assistant keys, cached: every remote key in every app waits for onKeyEvent on the main thread. */
@@ -75,6 +95,22 @@ public class AgentService extends AccessibilityService {
     private AssistantBubble bubble;
     private long captureSince;
     private boolean swallowBackUp;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    /** The down time of the BACK press held in Airtel's player, else -1; and whether it was held long. */
+    private long airtelBackDown = -1;
+    private boolean airtelBackLong;
+    private final Runnable airtelLongBack = () -> {
+        airtelBackLong = true;
+        recallFromAirtel();
+    };
+    /** Digits typed in Airtel's player, or the channel CH+/- went to, until they settle into TuneHistory. */
+    private final StringBuilder airtelDigits = new StringBuilder();
+    private String airtelZap;
+    private final Runnable airtelSettle = this::airtelSettle;
+    /** The activity in front by usage events (inAirtelPlayer), and the time of the last event read. */
+    private String resumedPackage = "";
+    private String resumedClass = "";
+    private long eventsReadTo;
     /** Held here: SharedPreferences keeps its listeners weakly. */
     private final SharedPreferences.OnSharedPreferenceChangeListener keysChanged = (prefs, key) -> {
         if (key == null || key.startsWith("assist_")) {
@@ -104,6 +140,7 @@ public class AgentService extends AccessibilityService {
         refreshBubble();
         Scheduler.rearm(this);
         VoiceInput.restoreMuteIfNeeded(this); // the process died while the mic had the TV muted
+        new Thread(this::inAirtelPlayer, "usage").start(); // the long first read, off the key path
     }
 
     @Override
@@ -111,6 +148,7 @@ public class AgentService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        handler.removeCallbacksAndMessages(null);
         getSharedPreferences("assistant", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(keysChanged);
         if (bubble != null) {
             bubble.release();
@@ -199,6 +237,10 @@ public class AgentService extends AccessibilityService {
         if (code == KeyEvent.KEYCODE_BACK && !typed && backStopsReply(event)) {
             return true;
         }
+        // Our own BACK (performGlobalAction) comes from the virtual keyboard, so it passes.
+        if (!typed && airtelPlayerKey(event)) {
+            return true;
+        }
         // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app. A
         // navigation key is never the assistant's, whatever the saved binding says.
         if (typed || !bindableKey(code)) {
@@ -235,6 +277,147 @@ public class AgentService extends AccessibilityService {
         loop.stopSpeaking(); // also cancels the Live conversation handoff
         swallowBackUp = true;
         return true;
+    }
+
+    /**
+     * Keys in Airtel's live player. BACK is taken: held LONG_BACK_MS it tunes the channel watched
+     * before Airtel's current one (TuneHistory), released sooner it is sent on as a plain BACK,
+     * which Airtel acts on at release anyway. A key filter sees only the remote's own DOWN and UP
+     * (the input dispatcher makes the repeats after it), so the hold is timed here; a remote that
+     * repeats in hardware sends more DOWNs with the same down time.
+     *
+     * Digits and CH+/- are only watched, never taken, so TuneHistory knows Airtel's current
+     * channel: a typed number once Airtel would tune it (and only if ChannelStore has it), a zap
+     * as the next or previous number in ChannelStore's list, Airtel's channels by number, wrapping
+     * at the ends as Airtel's zap banner does. Not seen: tunes from Airtel's guide, channel list
+     * or home screen, CH+/- held down (its repeats come after the filter), and a zap list that
+     * differs from the TV provider's. Everywhere but Airtel's player every key passes untouched.
+     * True when the event was taken.
+     */
+    private boolean airtelPlayerKey(KeyEvent event) {
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_BACK) {
+            return airtelBack(event);
+        }
+        int digit = code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9 ? code - KeyEvent.KEYCODE_0
+                : code >= KeyEvent.KEYCODE_NUMPAD_0 && code <= KeyEvent.KEYCODE_NUMPAD_9
+                ? code - KeyEvent.KEYCODE_NUMPAD_0 : -1;
+        boolean zap = code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_CHANNEL_DOWN;
+        // Airtel reads digits on release and zaps on every press.
+        int action = digit >= 0 ? KeyEvent.ACTION_UP : KeyEvent.ACTION_DOWN;
+        if ((digit >= 0 || zap) && event.getAction() == action && !event.isCanceled() && inAirtelPlayer()) {
+            if (!ChannelStore.loaded()) {
+                ChannelStore.preload(this);
+            } else if (digit >= 0) {
+                typedInAirtel(digit);
+            } else {
+                zappedInAirtel(code == KeyEvent.KEYCODE_CHANNEL_UP ? 1 : -1);
+            }
+        }
+        return false;
+    }
+
+    private boolean airtelBack(KeyEvent event) {
+        boolean held = event.getDownTime() == airtelBackDown;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (held) {
+                return true; // the remote repeating it
+            }
+            handler.removeCallbacks(airtelLongBack);
+            airtelBackDown = -1;
+            if (event.getRepeatCount() != 0 || !inAirtelPlayer()) {
+                return false;
+            }
+            airtelBackDown = event.getDownTime();
+            airtelBackLong = false;
+            handler.postAtTime(airtelLongBack, event.getDownTime() + LONG_BACK_MS);
+            return true;
+        }
+        if (!held) {
+            return false;
+        }
+        airtelBackDown = -1;
+        handler.removeCallbacks(airtelLongBack);
+        if (!airtelBackLong && !event.isCanceled()) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
+        return true;
+    }
+
+    /** BACK held in Airtel's player: the channel watched before Airtel's current one, Airtel's or IPTV. */
+    private void recallFromAirtel() {
+        airtelSettle(); // a number or zap still settling is the current channel by now
+        String current = TuneHistory.lastAirtel(this);
+        String id = TuneHistory.before(this, current != null ? TuneHistory.airtelId(current) : null);
+        if (id == null) {
+            Toast.makeText(this, "No earlier channel to go back to", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TuneHistory.play(this, id);
+    }
+
+    private void typedInAirtel(int digit) {
+        if (airtelZap != null) {
+            airtelSettle();
+        }
+        if (airtelDigits.length() < AIRTEL_DIGITS) {
+            airtelDigits.append(digit);
+        }
+        handler.removeCallbacks(airtelSettle);
+        handler.postDelayed(airtelSettle, airtelDigits.length() < AIRTEL_DIGITS ? AIRTEL_ENTRY_MS : 0);
+    }
+
+    private void zappedInAirtel(int delta) {
+        if (airtelDigits.length() > 0) {
+            airtelSettle();
+        }
+        String from = airtelZap != null ? airtelZap : TuneHistory.lastAirtel(this);
+        List<Channel> channels = ChannelStore.all(this);
+        for (int i = 0; from != null && i < channels.size(); i++) {
+            if (channels.get(i).number.equals(from)) {
+                airtelZap = channels.get(Math.floorMod(i + delta, channels.size())).number;
+                handler.removeCallbacks(airtelSettle);
+                handler.postDelayed(airtelSettle, AIRTEL_ZAP_MS);
+                return;
+            }
+        }
+    }
+
+    /** Records the number typed or zapped to in Airtel's player; Airtel stays put on a number it doesn't have. */
+    private void airtelSettle() {
+        handler.removeCallbacks(airtelSettle);
+        String number = airtelDigits.length() > 0 ? ChannelStore.normalize(airtelDigits.toString()) : airtelZap;
+        airtelDigits.setLength(0);
+        airtelZap = null;
+        if (number != null && ChannelStore.peek(number) != null) {
+            TuneHistory.addAirtel(this, number);
+        }
+    }
+
+    /**
+     * Whether Airtel's live player is the activity in front. Airtel's windows send no state
+     * events, so this reads the system's activity-resumed usage events, only those since the last
+     * look (GET_USAGE_STATS, granted in setup). Without that permission it stays false and
+     * Airtel's keys are left alone.
+     */
+    private synchronized boolean inAirtelPlayer() {
+        long now = System.currentTimeMillis();
+        long from = eventsReadTo > 0 && eventsReadTo <= now ? eventsReadTo : now - RESUMED_LOOKBACK_MS;
+        try {
+            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(from, now + 1);
+            UsageEvents.Event event = new UsageEvents.Event();
+            while (events != null && events.hasNextEvent()) {
+                events.getNextEvent(event);
+                if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) {
+                    resumedPackage = event.getPackageName();
+                    resumedClass = event.getClassName();
+                }
+                eventsReadTo = event.getTimeStamp(); // read again next time: events reported late aren't missed
+            }
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return AirtelTv.PACKAGE.equals(resumedPackage) && AIRTEL_PLAYER.equals(resumedClass);
     }
 
     /** False for keys that must keep their own job: D-pad, OK, BACK, HOME, volume, power, menu, settings. */

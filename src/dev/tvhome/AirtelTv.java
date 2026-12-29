@@ -52,6 +52,7 @@ final class AirtelTv {
         if (open(context, LIVE_TV + "&channelNo=" + channelNumber)) { // a failed tune isn't one to resume
             prefs(context).edit().putString(KEY_LAST_CHANNEL, channelNumber).apply();
             Prefs.addRecentChannel(context, channelNumber);
+            TuneHistory.addAirtel(context, channelNumber);
         }
     }
 
