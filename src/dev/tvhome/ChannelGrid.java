@@ -34,6 +34,11 @@ import java.util.function.Consumer;
  * offers only the focused card to the framework's focus search: focus comes back to the card it
  * left, and UP from the top row goes to the view set with setAbove (the framework's nearest view
  * is often the wrong one: the tab strip's centre is far from a card at the side).
+ *
+ * The list wraps like a snake: RIGHT at a row's end goes on to the next row's start and from the
+ * last card to the first, LEFT the other way, and DOWN from the last row returns to the top row.
+ * In move mode (startMove) the focused card is lifted and the D-pad carries it along the list
+ * instead, the others shifting to make room, until endMove.
  */
 final class ChannelGrid extends FrameLayout {
 
@@ -72,9 +77,13 @@ final class ChannelGrid extends FrameLayout {
     private final Row[] rows;
 
     private List<Channel> channels = Collections.emptyList();
-    private Set<String> favourites;
-    /** IPTV favourites by IptvChannel.key(). */
-    private Set<String> iptvFavourites;
+    /** What the user's lists hold (FavouriteLists.item): those cards wear a star. */
+    private Set<String> listed;
+    /** While moving a card: the list and focus before the move, for endMove(false). */
+    private List<Channel> beforeMove;
+    private int indexBeforeMove;
+    /** Whether the current card shows the focus ring while the grid doesn't have focus (a search match). */
+    private boolean marked;
     /** Search results from several sources: each card names its source in the logo band. */
     private boolean showSources;
     /** Where UP from the top row goes, or null for the framework's focus search. */
@@ -93,8 +102,7 @@ final class ChannelGrid extends FrameLayout {
         theme = Theme.current(context);
         motion = !Prefs.reducedMotion(context);
         logos = Prefs.showChannelLogos(context);
-        favourites = new HashSet<>(FavouriteChannels.numbers(context));
-        iptvFavourites = new HashSet<>(IptvStore.favourites(context));
+        listed = FavouriteLists.listed(context);
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
         dp = metrics.density;
         int side = px(SIDE_DP);
@@ -119,9 +127,10 @@ final class ChannelGrid extends FrameLayout {
         }
     }
 
-    /** Shows these channels with focus at the one at index, scrolled into view. */
+    /** Shows these channels with focus at the one at index, scrolled into view. Ends move mode. */
     void setChannels(List<Channel> channels, int index) {
         boolean focused = hasFocus();
+        beforeMove = null;
         this.channels = channels;
         this.index = Math.max(0, Math.min(index, channels.size() - 1));
         firstRow = Math.max(0, this.index / COLUMNS - 1);
@@ -151,10 +160,9 @@ final class ChannelGrid extends FrameLayout {
         return card != null && card.view.requestFocus();
     }
 
-    /** Redraws the stars after favourites change. */
+    /** Redraws the stars after the user's lists change. */
     void refreshFavourites() {
-        favourites = new HashSet<>(FavouriteChannels.numbers(getContext()));
-        iptvFavourites = new HashSet<>(IptvStore.favourites(getContext()));
+        listed = FavouriteLists.listed(getContext());
         for (Row row : rows) {
             for (Card card : row.cards) {
                 card.star.setVisibility(card.channel != null && isFavourite(card.channel) ? VISIBLE : GONE);
@@ -180,7 +188,90 @@ final class ChannelGrid extends FrameLayout {
     }
 
     private boolean isFavourite(Channel channel) {
-        return channel.iptv != null ? iptvFavourites.contains(channel.iptv.key()) : favourites.contains(channel.number);
+        return listed.contains(FavouriteLists.item(channel));
+    }
+
+    /** Puts the card at index current, scrolled into view; focus follows if the grid has it. */
+    void jump(int target) {
+        if (channels.isEmpty() || target < 0 || target >= channels.size()) {
+            return;
+        }
+        if (hasFocus()) {
+            moveTo(target);
+            return;
+        }
+        index = target;
+        scrollTo(target);
+        refreshMark();
+    }
+
+    /** Rings the current card while focus is elsewhere (the search field), as the match the field found. */
+    void setMarked(boolean on) {
+        marked = on;
+        refreshMark();
+    }
+
+    private void refreshMark() {
+        boolean show = marked && !hasFocus();
+        for (Row row : rows) {
+            for (int c = 0; c < COLUMNS; c++) {
+                row.cards[c].view.setPreviewFocus(show && row.bound != UNBOUND && row.bound * COLUMNS + c == index);
+            }
+        }
+    }
+
+    /** Lifts the focused card: the D-pad now moves it through the list. */
+    void startMove() {
+        if (channels.isEmpty() || beforeMove != null) {
+            return;
+        }
+        beforeMove = channels;
+        indexBeforeMove = index;
+        channels = new ArrayList<>(channels);
+        lift(card(index), true);
+    }
+
+    boolean moving() {
+        return beforeMove != null;
+    }
+
+    /** Puts the card down: the new order when saving, else null and everything as it was. */
+    List<Channel> endMove(boolean save) {
+        if (beforeMove == null) {
+            return null;
+        }
+        lift(card(index), false);
+        if (save) {
+            beforeMove = null;
+            return channels;
+        }
+        setChannels(beforeMove, indexBeforeMove);
+        return null;
+    }
+
+    private void lift(Card card, boolean up) {
+        if (card != null) {
+            card.view.setTranslationY(up ? -px(10) : 0);
+        }
+    }
+
+    /** Carries the lifted card to target; the cards between shift one place towards where it was. */
+    private void carry(int target) {
+        target = Math.max(0, Math.min(channels.size() - 1, target));
+        if (target == index) {
+            return;
+        }
+        int from = index;
+        channels.add(target, channels.remove(from));
+        for (Row row : rows) {
+            if (row.bound != UNBOUND && row.bound >= Math.min(from, target) / COLUMNS
+                    && row.bound <= Math.max(from, target) / COLUMNS) {
+                bind(row, row.bound);
+            }
+        }
+        lift(card(from), false);
+        moveTo(target);
+        lift(card(target), true);
     }
 
     @Override
@@ -190,12 +281,31 @@ final class ChannelGrid extends FrameLayout {
         }
         int column = index % COLUMNS;
         int lastRow = (channels.size() - 1) / COLUMNS;
+        int size = channels.size();
+        if (moving()) {
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    carry(index - 1);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    carry(index + 1);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    carry(index - COLUMNS);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    carry(index + COLUMNS);
+                    return true;
+                default:
+                    return super.dispatchKeyEvent(event);
+            }
+        }
         switch (event.getKeyCode()) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
-                moveTo(column > 0 ? index - 1 : index);
+                moveTo(Math.floorMod(index - 1, size));
                 return true;
             case KeyEvent.KEYCODE_DPAD_RIGHT:
-                moveTo(column < COLUMNS - 1 && index + 1 < channels.size() ? index + 1 : index);
+                moveTo((index + 1) % size);
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
                 if (index < COLUMNS) {
@@ -207,8 +317,8 @@ final class ChannelGrid extends FrameLayout {
                 moveTo(index - COLUMNS);
                 return true;
             case KeyEvent.KEYCODE_DPAD_DOWN:
-                // Into a short last row, the nearest card is its last one.
-                moveTo(index / COLUMNS < lastRow ? Math.min(index + COLUMNS, channels.size() - 1) : index);
+                // Into a short last row, the nearest card is its last one; from the last row, the top row.
+                moveTo(index / COLUMNS < lastRow ? Math.min(index + COLUMNS, size - 1) : Math.min(column, size - 1));
                 return true;
             default:
                 return super.dispatchKeyEvent(event);
@@ -249,6 +359,12 @@ final class ChannelGrid extends FrameLayout {
             return;
         }
         index = target;
+        scrollTo(target);
+        focusCurrent();
+    }
+
+    /** Scrolls the fewest rows that bring the card at target on screen. */
+    private void scrollTo(int target) {
         int row = target / COLUMNS;
         int shift = row < firstRow ? row - firstRow
                 : row >= firstRow + visibleRows ? row - (firstRow + visibleRows - 1) : 0;
@@ -257,7 +373,6 @@ final class ChannelGrid extends FrameLayout {
             placeRows();
             slide(shift);
         }
-        focusCurrent();
     }
 
     /** Starts the rows where they were before a scroll of shift rows and glides them into place. */
@@ -293,6 +408,9 @@ final class ChannelGrid extends FrameLayout {
             if (row.bound == UNBOUND) {
                 bind(row, UNBOUND);
             }
+        }
+        if (marked) {
+            refreshMark(); // rows now hold other cards
         }
     }
 
@@ -450,7 +568,14 @@ final class ChannelGrid extends FrameLayout {
                 return true;
             });
             // A pixel of Z on the row keeps the focused card's ring and glow above the next row.
-            view.setOnFocusChangeListener((v, hasFocus) -> row.view.setTranslationZ(hasFocus ? 1 : 0));
+            view.setOnFocusChangeListener((v, hasFocus) -> {
+                row.view.setTranslationZ(hasFocus ? 1 : 0);
+                if (marked) {
+                    // The ring the grid's focus draws replaces the match's, and back; posted, as the
+                    // grid still has focus while its card loses it.
+                    post(ChannelGrid.this::refreshMark);
+                }
+            });
 
             float radius = theme.cornerRadiusDp * dp;
             band = new GradientDrawable();

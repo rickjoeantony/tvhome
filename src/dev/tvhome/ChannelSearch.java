@@ -26,20 +26,21 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
  * The channel browser's Search tab: a themed search field that opens the system TV keyboard
- * (the default leanback IME chosen in Android settings), with live matches shown as the same
- * logo cards as the rest of the channel grid. It searches the source the browser shows; the
+ * (the default leanback IME chosen in Android settings), over every channel it searches as the
+ * same logo cards as the rest of the channel grid. It searches the source the browser shows; the
  * scope chips beside the field (RIGHT from the field) widen it to every usable source, the shown
- * source's matches first, and cards then name their source when the matches come from more than
- * one. Typing filters as you go; Search/Done or DOWN moves into the cards, where OK watches and
- * holding OK toggles a favourite. UP from the first row returns to the field, and BACK with the
- * keyboard closed clears the query, then leaves.
+ * source's channels first, and cards then name their source. Typing doesn't filter: the best
+ * match gets the focus ring where it sits in the whole list, and CH+ and CH- step through the
+ * other matches. Search/Done or DOWN moves into the cards at the match, where OK watches and
+ * holding OK picks the user's lists. UP from the first row returns to the field, and BACK in the
+ * field (with the keyboard closed) clears the query.
  */
 final class ChannelSearch {
 
@@ -47,8 +48,6 @@ final class ChannelSearch {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private static final int MAX_QUERY = 24;
-    /** IPTV matches shown at most: a short query can match thousands in a big playlist. */
-    private static final int MAX_IPTV = 500;
 
     private final Activity activity;
     private final Theme theme;
@@ -67,9 +66,18 @@ final class ChannelSearch {
     private final LinearLayout emptyBox;
     private final TextView emptyView;
     private final TextView widenButton;
-    private final List<Channel> results = new ArrayList<>();
+    /** Every channel searched, in order: the shown source's, then the other sources' when searching all. */
+    private final List<Channel> all = new ArrayList<>();
+    /** Where each channel (FavouriteLists.item) is in all. */
+    private final Map<String, Integer> positions = new HashMap<>();
+    /** Where the matches for the query are in all, best first. */
+    private final List<Integer> matches = new ArrayList<>();
+    /** The match shown, an index into matches; -1 without one. */
+    private int match = -1;
+    /** Whether all holds channels of more than one source. */
+    private boolean spans;
 
-    /** Query currently reflected in the results, without surrounding spaces. */
+    /** Query currently reflected in the matches, without surrounding spaces. */
     private String query = "";
     /** The source the browser shows, or null for Airtel TV. */
     private IptvSource source;
@@ -81,7 +89,7 @@ final class ChannelSearch {
 
     /** onChanged runs whenever the matches or the scope change, so the browser's header can follow. */
     ChannelSearch(Activity activity, Theme theme, Consumer<Channel> onTune,
-            Consumer<Channel> onToggleFavourite, Runnable onTabs, Runnable onChanged) {
+            Consumer<Channel> onHold, Runnable onTabs, Runnable onChanged) {
         this.activity = activity;
         this.theme = theme;
         this.onTabs = onTabs;
@@ -95,7 +103,7 @@ final class ChannelSearch {
         root.addView(fieldRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         FrameLayout resultsFrame = new FrameLayout(activity);
-        grid = new ChannelGrid(activity, onTune, onToggleFavourite);
+        grid = new ChannelGrid(activity, onTune, onHold);
         grid.setAbove(edit);
         resultsFrame.addView(grid, new FrameLayout.LayoutParams(MATCH, MATCH));
 
@@ -157,6 +165,15 @@ final class ChannelSearch {
         }
     }
 
+    /** BACK in the field clears the query; true if it did. */
+    boolean clearQueryOnBack() {
+        if (!edit.hasFocus() || !hasQuery()) {
+            return false;
+        }
+        clearQuery();
+        return true;
+    }
+
     /** Follows the browser: searches this source (null for Airtel TV), named name, from the next activate(). */
     void setSource(IptvSource source, String name) {
         this.source = source;
@@ -169,34 +186,53 @@ final class ChannelSearch {
         return allSources && otherSources ? "All sources" : sourceName;
     }
 
-    /** The header's detail line: what to type, or how many matches. */
+    /** The header's detail line: what to type, or which match is shown. */
     String countLine() {
         if (query.isEmpty()) {
             return otherSources ? "Type a channel name or number  ·  RIGHT picks where to search"
                     : "Type a channel name or number";
         }
-        int count = results.size();
+        int count = matches.size();
         if (count == 0) {
-            return "No matches for “" + query + "”";
+            return "No match for “" + query + "”"
+                    + (otherSources && !allSources ? "  ·  RIGHT to search all sources" : "");
         }
-        return count + (count == 1 ? " match" : " matches") + " for “" + query + "”";
+        return "Match " + (match + 1) + " of " + count + " for “" + query + "”"
+                + (count > 1 ? "  ·  CH+ and CH- for the others" : "");
     }
 
-    /** The focused result, or null when focus isn't on the results. */
+    /** "Match 2 of 5" when channel is the match shown, else null. */
+    String matchLine(Channel channel) {
+        if (match < 0 || indexOf(channel) != matches.get(match)) {
+            return null;
+        }
+        return "Match " + (match + 1) + " of " + matches.size();
+    }
+
+    /** The focused card's channel, or null when focus isn't on the cards. */
     Channel focusedChannel() {
         return grid.hasFocus() ? grid.current() : null;
     }
 
-    /** Whether the matches come from more than one source, so cards and the header name theirs. */
+    /** Whether the cards come from more than one source, so they and the header name theirs. */
     boolean spansSources() {
-        Set<String> seen = new HashSet<>();
-        for (Channel channel : results) {
-            seen.add(channel.iptv != null ? channel.iptv.sourceId : "");
-            if (seen.size() > 1) {
-                return true;
-            }
+        return spans;
+    }
+
+    /** CH+ and CH-: the next or previous match, round the end; focus follows if it is on the cards. */
+    void step(int delta) {
+        if (matches.isEmpty()) {
+            return;
         }
-        return false;
+        match = Math.floorMod(match + delta, matches.size());
+        grid.jump(matches.get(match));
+        grid.setMarked(true);
+        onChanged.run();
+    }
+
+    private int indexOf(Channel channel) {
+        Integer at = channel == null ? null : positions.get(FavouriteLists.item(channel));
+        return at == null ? -1 : at;
     }
 
     /** Re-enters the Search tab: rebuilds matches for the current query. */
@@ -217,81 +253,102 @@ final class ChannelSearch {
         allSources = all;
         update();
         if (fromButton) {
-            grid.focusCurrent(); // the new matches, when there are any
+            grid.focusCurrent(); // the new channels, when there are any
         }
     }
 
     /**
-     * Rebuilds the matches for the current query and scope, and refreshes the grid and empty
-     * message. Focus on the matches stays on the same channel (a favourite toggled, a list reloaded).
+     * Gathers every channel the scope searches, finds the query's matches among them and shows
+     * them all, at the best match, else at the channel focused before (a list reloaded).
      */
     private void update() {
         boolean gridHadFocus = grid.hasFocus();
-        Channel focused = gridHadFocus ? grid.current() : null;
+        Channel focused = grid.current();
         otherSources = countOtherSources();
-        boolean all = allSources && otherSources;
-        results.clear();
-        if (!query.isEmpty()) {
-            List<Channel> elsewhere = new ArrayList<>();
-            List<Channel> airtel = source == null || all ? ChannelStore.search(activity, query) : null;
-            if (source == null) {
-                results.addAll(airtel);
+        boolean everywhere = allSources && otherSources;
+        all.clear();
+        positions.clear();
+        if (source == null) {
+            all.addAll(ChannelStore.all(activity));
+        } else {
+            addIptv(source.id);
+        }
+        if (everywhere) {
+            for (IptvSource candidate : IptvStore.sources(activity)) {
+                if (ChannelBrowser.usable(activity, candidate) && (source == null || !candidate.id.equals(source.id))) {
+                    addIptv(candidate.id);
+                }
             }
             if (source != null) {
-                // The shown source is searched on its own, so a broad query can't crowd it out; its
-                // matches go first.
-                for (IptvChannel channel : IptvStore.search(activity, query, source.id)) {
-                    if (results.size() == MAX_IPTV) {
-                        break;
-                    }
-                    results.add(new Channel(channel));
-                }
-            }
-            if (all) {
-                for (IptvChannel channel : IptvStore.search(activity, query)) {
-                    if (elsewhere.size() == MAX_IPTV) {
-                        break;
-                    }
-                    if (source == null || !channel.sourceId.equals(source.id)) {
-                        elsewhere.add(new Channel(channel));
-                    }
-                }
-            }
-            results.addAll(elsewhere);
-            if (source != null && all) {
-                results.addAll(airtel);
+                all.addAll(ChannelStore.all(activity));
             }
         }
-        boolean hasResults = !results.isEmpty();
-        if (!hasResults && gridHadFocus) {
+        for (int i = 0; i < all.size(); i++) {
+            positions.putIfAbsent(FavouriteLists.item(all.get(i)), i);
+        }
+        spans = ChannelBrowser.spansSources(all);
+        findMatches();
+        boolean hasChannels = !all.isEmpty();
+        if (!hasChannels && gridHadFocus) {
             focusEdit(); // before the cards go, so focus doesn't fall to the top of the screen
         }
-        grid.setShowSources(spansSources());
-        grid.setChannels(results, Math.max(0, ChannelBrowser.indexOfChannel(results, focused)));
-        boolean widen = false;
-        int total = total(all);
-        String where = all ? "all sources" : sourceName;
-        if (query.isEmpty()) {
-            if (total == 0 && !all) {
-                emptyView.setText(sourceName + " has no channels to search yet."
-                        + (otherSources ? "\nSearch all sources, or pick another source with Menu." : ""));
-                widen = otherSources;
-            } else {
-                emptyView.setText("Search the " + total + (total == 1 ? " channel" : " channels") + " in "
-                        + where + " by name or number.\nStart typing on the TV keyboard.");
-            }
-        } else if (results.isEmpty()) {
-            widen = !all && otherSources;
-            emptyView.setText("No channels in " + where + " match “" + query + "”.\n"
-                    + (widen ? "Search all sources, or try a shorter name or a channel number."
-                            : "Try a shorter name or a channel number."));
+        grid.setShowSources(spans);
+        grid.setChannels(all, match >= 0 ? matches.get(match) : Math.max(0, indexOf(focused)));
+        grid.setMarked(match >= 0);
+        if (!hasChannels) {
+            emptyView.setText(sourceName + " has no channels to search yet."
+                    + (otherSources ? "\nSearch all sources, or pick another source with Menu." : ""));
         }
-        edit.setHint("Search " + where + " by name or number");
-        emptyBox.setVisibility(hasResults ? View.GONE : View.VISIBLE);
-        widenButton.setVisibility(widen ? View.VISIBLE : View.GONE);
-        grid.setVisibility(hasResults ? View.VISIBLE : View.GONE);
+        edit.setHint("Search " + (everywhere ? "all sources" : sourceName) + " by name or number");
+        emptyBox.setVisibility(hasChannels ? View.GONE : View.VISIBLE);
+        widenButton.setVisibility(!hasChannels && otherSources ? View.VISIBLE : View.GONE);
+        grid.setVisibility(hasChannels ? View.VISIBLE : View.GONE);
         styleScopes();
         onChanged.run();
+    }
+
+    private void addIptv(String sourceId) {
+        for (IptvChannel channel : IptvStore.channels(activity, sourceId)) {
+            all.add(new Channel(channel));
+        }
+    }
+
+    /**
+     * The query's matches in all, best first: the shown source's ranked on their own, so a broad
+     * query can't crowd them out, then the other sources' and Airtel's when searching everywhere.
+     */
+    private void findMatches() {
+        matches.clear();
+        match = -1;
+        if (query.isEmpty()) {
+            return;
+        }
+        boolean everywhere = allSources && otherSources;
+        List<Channel> ranked = new ArrayList<>();
+        if (source == null) {
+            ranked.addAll(ChannelStore.search(activity, query));
+        } else {
+            for (IptvChannel channel : IptvStore.search(activity, query, source.id)) {
+                ranked.add(new Channel(channel));
+            }
+        }
+        if (everywhere) {
+            for (IptvChannel channel : IptvStore.search(activity, query)) {
+                if (source == null || !channel.sourceId.equals(source.id)) {
+                    ranked.add(new Channel(channel));
+                }
+            }
+            if (source != null) {
+                ranked.addAll(ChannelStore.search(activity, query));
+            }
+        }
+        for (Channel channel : ranked) {
+            int at = indexOf(channel);
+            if (at >= 0) {
+                matches.add(at);
+            }
+        }
+        match = matches.isEmpty() ? -1 : 0;
     }
 
     /** Usable sources besides the one shown: Airtel TV counts once it lists channels. */
@@ -307,32 +364,24 @@ final class ChannelSearch {
         return false;
     }
 
-    /** Channels searched: the shown source's, or Airtel's and every usable source's loaded ones. */
-    private int total(boolean all) {
-        if (!all) {
-            return source == null ? ChannelStore.all(activity).size() : IptvStore.channels(activity, source.id).size();
-        }
-        int total = ChannelStore.all(activity).size();
-        for (IptvSource candidate : IptvStore.sources(activity)) {
-            if (ChannelBrowser.usable(activity, candidate)) {
-                total += IptvStore.channels(activity, candidate.id).size();
-            }
-        }
-        return total;
-    }
-
-    /** Redraws the favourite stars after they change. */
+    /** Redraws the stars after the user's lists change. */
     void refresh() {
         grid.refreshFavourites();
     }
 
+    /** Moves the ring to the new query's best match; the cards stay as they are. */
     private void applyQuery(String text) {
         String next = text == null ? "" : text.trim();
         if (next.equals(query)) {
             return;
         }
         query = next;
-        update();
+        findMatches();
+        if (match >= 0) {
+            grid.jump(matches.get(0));
+        }
+        grid.setMarked(match >= 0);
+        onChanged.run();
     }
 
     // --- Focus and the system keyboard ----------------------------------------------------------
@@ -349,9 +398,9 @@ final class ChannelSearch {
         showKeyboard();
     }
 
-    /** DOWN from the field or the scope chips: the first match, else the empty message's button. */
+    /** DOWN from the field or the scope chips: the cards at the match, else the empty message's button. */
     private void focusBelow() {
-        if (!results.isEmpty()) {
+        if (!all.isEmpty()) {
             hideKeyboard();
             if (!grid.focusCurrent()) {
                 grid.post(grid::focusCurrent);
@@ -383,9 +432,9 @@ final class ChannelSearch {
         }
     }
 
-    /** Search/Done on the keyboard: close the keyboard and move to the first result card. */
+    /** Search/Done on the keyboard: close the keyboard and move to the match's card. */
     private void submit() {
-        if (results.isEmpty()) {
+        if (all.isEmpty()) {
             return;
         }
         focusBelow();
