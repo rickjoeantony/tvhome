@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -91,6 +92,8 @@ public class HomeActivity extends Activity {
     /** String extra for AssistantActivity: a request to run as if it had been spoken. */
     /** A new Home waits this long for loadHome (channel names, apps) before showing Live TV without them. */
     private static final long FIRST_ROWS_WAIT_MS = 500;
+    /** One Home press's launches of Home, and the pause it causes, all fall within this (onNewIntent). */
+    private static final long PRESS_MS = 1000;
     /** Set while Home recreates itself after Settings: the new instance skips the slide-in. */
     private static boolean recreating;
     /** The tag of the tile focused when Home recreated itself, focused again once it is built. */
@@ -181,8 +184,9 @@ public class HomeActivity extends Activity {
     private int homeLoads;
     /** First focus fell back to the gear before any tile existed; the first tiles built take it. */
     private boolean focusPending;
-    /** Stopped since the last resume, so the Home key is bringing Home back from another app. */
-    private boolean leftHome;
+    /** When Home was last paused and last launched (uptime), so onNewIntent knows what a Home press meant. */
+    private long pausedAt;
+    private long launchedAt;
     /** Prefs.idleClockMinutes in ms; 0 when the idle clock is off. */
     private long idleClockMs;
     private View idleOverlay;
@@ -192,6 +196,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        launchedAt = SystemClock.uptimeMillis();
         theme = Theme.current(this);
         surfaceColors = new int[]{Theme.blend(theme.surface, theme.text, 0.05f), theme.surface};
         liveColors = theme.liveFill();
@@ -347,7 +352,6 @@ public class HomeActivity extends Activity {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
             networkCallback = null;
         }
-        leftHome = true;
         super.onStop();
     }
 
@@ -357,6 +361,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        pausedAt = SystemClock.uptimeMillis();
         handler.removeCallbacks(idleClock);
         hideIdleClock();
         super.onPause();
@@ -371,7 +376,6 @@ public class HomeActivity extends Activity {
             return;
         }
         resumed = true;
-        leftHome = false;
         if (getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
             getIntent().removeExtra(EXTRA_OPEN_SETTINGS); // the assistant's open_settings "tvhome"
             openSettings();
@@ -414,7 +418,16 @@ public class HomeActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent); // onResume reads EXTRA_OPEN_SETTINGS
-        // Home pressed while already home: close any open panel and go back to the top row.
+        // One Home press can launch Home twice: the system's home intent and HomeKeyService's, or
+        // HomeKeyService again RECHECK_MS later because Airtel's home landed on top. The first
+        // launch does everything; the second must not move focus.
+        long now = SystemClock.uptimeMillis();
+        boolean again = now - launchedAt < PRESS_MS;
+        launchedAt = now;
+        if (again) {
+            return;
+        }
+        // Home pressed: close any open panel.
         SettingsDialog.dismissOpen();
         ChannelBrowser.dismissOpen();
         AppMenu.dismissOpen();
@@ -423,8 +436,11 @@ public class HomeActivity extends Activity {
         }
         hideIdleClock();
         clearChannelEntry();
-        if (leftHome) {
-            return; // back from an app: keep the tile it was opened from
+        // Android pauses Home just before a new intent, and Airtel's home may cover it a moment
+        // earlier. Paused longer ago, another app (or TV Home's player) was in front: keep the tile
+        // it was opened from.
+        if (now - pausedAt >= PRESS_MS) {
+            return;
         }
         // Home pressed on Home: back to the top row.
         if (motion) {
