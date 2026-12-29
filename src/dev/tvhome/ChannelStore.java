@@ -37,6 +37,19 @@ final class ChannelStore {
             "Sports", "Kids", "Music", "Infotainment", "Regional", "Devotional", "Lifestyle",
             "International", "Airtel Special");
 
+    /**
+     * Channel-number tabs for Airtel TV, shown in this order right after All: a name, then the
+     * first and last channel number, both included. A range with no channels gets no tab. Add,
+     * rename or change them freely; a tab name should differ from Airtel's genres.
+     *
+     * Airtel groups channels by language. Seen on this box (2026-12): Tamil from 745 (Airtel Tamil
+     * Cinema) to 810 (Sun Music HD); Marathi around 525, Bangla around 711 to 740 and Malayalam
+     * from about 811, whose exact ends weren't checked. To add one, copy a line, for example
+     * new Range("Kannada", 900, 949), with the numbers the box really uses.
+     */
+    static final List<Range> RANGES = Arrays.asList(
+            new Range("Tamil", 745, 810));
+
     private static List<Channel> channels;
     /** Volatile so peek() can read it without waiting for a query that holds the lock. */
     private static volatile Map<String, Channel> byNumber;
@@ -133,6 +146,48 @@ final class ChannelStore {
         for (Channel channel : all) {
             if (OTHER.equals(genre) ? channel.genres.isEmpty() : channel.genres.contains(genre)) {
                 matches.add(channel);
+            }
+        }
+        return matches;
+    }
+
+    /** One of RANGES: channels numbered first to last, both included. */
+    static final class Range {
+
+        final String name;
+        final long first;
+        final long last;
+
+        Range(String name, long first, long last) {
+            this.name = name;
+            this.first = first;
+            this.last = last;
+        }
+    }
+
+    /** RANGES that hold at least one channel, in order. */
+    static List<Range> ranges(Context context) {
+        List<Range> ranges = new ArrayList<>();
+        for (Range range : RANGES) {
+            if (!inRange(context, range.name).isEmpty()) {
+                ranges.add(range);
+            }
+        }
+        return ranges;
+    }
+
+    /** The channels of the range with this name, in number order; empty when there is no such range. */
+    static List<Channel> inRange(Context context, String name) {
+        List<Channel> matches = new ArrayList<>();
+        for (Range range : RANGES) {
+            if (!range.name.equals(name)) {
+                continue;
+            }
+            for (Channel channel : all(context)) {
+                long number = numeric(channel.number);
+                if (number >= range.first && number <= range.last) {
+                    matches.add(channel);
+                }
             }
         }
         return matches;
@@ -389,7 +444,7 @@ final class ChannelStore {
     }
 
     /** The number's leading digits as a value, so "42" sorts before "100"; no digits sort last. */
-    private static long numeric(String number) {
+    static long numeric(String number) {
         long value = 0;
         int i = 0;
         for (; i < number.length() && i < 12 && Character.isDigit(number.charAt(i)); i++) {
