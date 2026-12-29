@@ -204,7 +204,11 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     // Channels
     private List<IptvChannel> zap = new ArrayList<>();
     private IptvChannel current;
-    /** This BACK press was held and recalled the channel before: its UP does nothing more. */
+    /**
+     * BACK went down here, so its UP acts (a press begun in another window doesn't), and it was
+     * held past the long-press time.
+     */
+    private boolean backPressed;
     private boolean backHeld;
     /** The zap list position the banner shows while a zap waits to tune; -1 for none. */
     private int pendingIndex = -1;
@@ -1602,18 +1606,22 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         boolean first = down && event.getRepeatCount() == 0;
         switch (code) {
             case KeyEvent.KEYCODE_BACK:
-                // Held, BACK recalls the channel before (once per press); a short press acts on release.
+                // Held, BACK recalls the channel before. Both act on release: a channel opened
+                // while BACK is down would get the rest of the press, and Airtel's player acts on its UP.
                 if (first) {
+                    backPressed = true;
                     backHeld = false;
-                } else if (down && event.isLongPress() && !backHeld) {
+                } else if (down && event.isLongPress()) {
                     backHeld = true;
-                    if (digits.length() > 0) {
-                        back(); // a number being typed closes first, as on a short press
-                    } else {
-                        recallPrevious();
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (backPressed && !event.isCanceled()) {
+                        if (backHeld && digits.length() == 0) {
+                            recallPrevious();
+                        } else {
+                            back(); // a number being typed closes first, held or not
+                        }
                     }
-                } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled() && !backHeld) {
-                    back();
+                    backPressed = false;
                 }
                 return true;
             case KeyEvent.KEYCODE_CHANNEL_UP:

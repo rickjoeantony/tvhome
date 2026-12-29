@@ -65,7 +65,7 @@ public class AgentService extends AccessibilityService {
     private static final long CAPTURE_MS = 15000;
     /** Airtel's live player, where BACK held recalls the channel before (airtelPlayerKey). */
     private static final String AIRTEL_PLAYER = "tv.airtel.xstream.ui.player.LinearPlayerActivity";
-    /** BACK held this long in Airtel's player recalls the channel before; released sooner, it is BACK. */
+    /** BACK let go after this long in Airtel's player recalls the channel before; sooner, it is BACK. */
     private static final long LONG_BACK_MS = 600;
     /**
      * Airtel's own number entry (Lo.n in its app) tunes 3000 ms after the last digit's release,
@@ -96,13 +96,8 @@ public class AgentService extends AccessibilityService {
     private long captureSince;
     private boolean swallowBackUp;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    /** The down time of the BACK press held in Airtel's player, else -1; and whether it was held long. */
+    /** The down time of the BACK press taken in Airtel's player, else -1. */
     private long airtelBackDown = -1;
-    private boolean airtelBackLong;
-    private final Runnable airtelLongBack = () -> {
-        airtelBackLong = true;
-        recallFromAirtel();
-    };
     /** Digits typed in Airtel's player, or the channel CH+/- went to, until they settle into TuneHistory. */
     private final StringBuilder airtelDigits = new StringBuilder();
     private String airtelZap;
@@ -280,11 +275,13 @@ public class AgentService extends AccessibilityService {
     }
 
     /**
-     * Keys in Airtel's live player. BACK is taken: held LONG_BACK_MS it tunes the channel watched
-     * before Airtel's current one (TuneHistory), released sooner it is sent on as a plain BACK,
-     * which Airtel acts on at release anyway. A key filter sees only the remote's own DOWN and UP
-     * (the input dispatcher makes the repeats after it), so the hold is timed here; a remote that
-     * repeats in hardware sends more DOWNs with the same down time.
+     * Keys in Airtel's live player. BACK is taken: released after LONG_BACK_MS or more it tunes
+     * the channel watched before Airtel's current one (TuneHistory), released sooner it is sent on
+     * as a plain BACK, which Airtel acts on at release anyway. A key filter sees only the remote's
+     * own DOWN and UP (the input dispatcher makes the repeats after it), so the hold is timed from
+     * their times; a remote that repeats in hardware sends more DOWNs with the same down time.
+     * Tuning waits for the release: started while BACK is down, the new player would get the rest
+     * of the press, and this thread (TV Home's main one) could answer the UP too late to keep it.
      *
      * Digits and CH+/- are only watched, never taken, so TuneHistory knows Airtel's current
      * channel: a typed number once Airtel would tune it (and only if ChannelStore has it), a zap
@@ -323,28 +320,29 @@ public class AgentService extends AccessibilityService {
             if (held) {
                 return true; // the remote repeating it
             }
-            handler.removeCallbacks(airtelLongBack);
             airtelBackDown = -1;
             if (event.getRepeatCount() != 0 || !inAirtelPlayer()) {
                 return false;
             }
             airtelBackDown = event.getDownTime();
-            airtelBackLong = false;
-            handler.postAtTime(airtelLongBack, event.getDownTime() + LONG_BACK_MS);
             return true;
         }
         if (!held) {
             return false;
         }
         airtelBackDown = -1;
-        handler.removeCallbacks(airtelLongBack);
-        if (!airtelBackLong && !event.isCanceled()) {
+        if (event.isCanceled()) {
+            return true;
+        }
+        if (event.getEventTime() - event.getDownTime() >= LONG_BACK_MS) {
+            handler.post(this::recallFromAirtel); // once this UP is answered: tuning keeps the main thread busy
+        } else {
             performGlobalAction(GLOBAL_ACTION_BACK);
         }
         return true;
     }
 
-    /** BACK held in Airtel's player: the channel watched before Airtel's current one, Airtel's or IPTV. */
+    /** BACK held in Airtel's player and let go: the channel watched before Airtel's current one, Airtel's or IPTV. */
     private void recallFromAirtel() {
         airtelSettle(); // a number or zap still settling is the current channel by now
         String current = TuneHistory.lastAirtel(this);

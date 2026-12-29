@@ -197,8 +197,9 @@ public class HomeActivity extends Activity {
     private View idleOverlay;
     /** The key that closed the idle clock, swallowed with its repeats and up. */
     private int idleSwallowKey;
-    /** This BACK press already closed something or recalled a channel, so holding it does no more. */
+    /** This BACK press already closed something, so holding it does no more; and it was held long. */
     private boolean backUsed;
+    private boolean backHeld;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -527,12 +528,19 @@ public class HomeActivity extends Activity {
         int digit = digitOf(keyCode);
         if (digit < 0 && channelDigits.length() == 0) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
+                // Held, BACK recalls the last channel on release, so the channel it opens doesn't
+                // get the rest of the press (Airtel's player acts on BACK's UP).
                 if (pressed) {
                     backUsed = tips != null;
+                    backHeld = false;
                     dismissTips();
-                } else if (event.isLongPress() && !backUsed) {
-                    backUsed = true;
-                    recallChannel();
+                } else if (event.isLongPress()) {
+                    backHeld = true;
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (backHeld && !backUsed && !event.isCanceled()) {
+                        recallChannel();
+                    }
+                    backHeld = false;
                 }
                 return true; // nothing behind Home
             }
