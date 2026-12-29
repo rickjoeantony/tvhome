@@ -36,9 +36,9 @@ import java.util.function.Consumer;
  * (the default leanback IME chosen in Android settings), over every channel it searches as the
  * same logo cards as the rest of the channel grid. It searches the source the browser shows; the
  * scope chips beside the field (RIGHT from the field) widen it to every usable source, the shown
- * source's channels first, and cards then name their source. Typing doesn't filter: the best
- * match gets the focus ring where it sits in the whole list, and CH+ and CH- step through the
- * other matches. Search/Done or DOWN moves into the cards at the match, where OK watches and
+ * source's channels first, and cards then name their source. Typing sorts rather than filters:
+ * the matches come first, best first and the best one ringed, then the rest of the list dimmed,
+ * and CH+ and CH- step through the matches. Search/Done or DOWN moves into the cards at the match, where OK watches and
  * holding OK picks the user's lists. UP from the first row returns to the field, and BACK in the
  * field (with the keyboard closed) clears the query.
  */
@@ -67,10 +67,12 @@ final class ChannelSearch {
     private final TextView emptyView;
     private final TextView widenButton;
     /** Every channel searched, in order: the shown source's, then the other sources' when searching all. */
+    private final List<Channel> scope = new ArrayList<>();
+    /** What the grid shows: the query's matches first, best first, then the rest of scope in order. */
     private final List<Channel> all = new ArrayList<>();
     /** Where each channel (FavouriteLists.item) is in all. */
     private final Map<String, Integer> positions = new HashMap<>();
-    /** Where the matches for the query are in all, best first. */
+    /** Where the matches for the query are in all: 0 to their count, best first. */
     private final List<Integer> matches = new ArrayList<>();
     /** The match shown, an index into matches; -1 without one. */
     private int match = -1;
@@ -266,10 +268,9 @@ final class ChannelSearch {
         Channel focused = grid.current();
         otherSources = countOtherSources();
         boolean everywhere = allSources && otherSources;
-        all.clear();
-        positions.clear();
+        scope.clear();
         if (source == null) {
-            all.addAll(ChannelStore.all(activity));
+            scope.addAll(ChannelStore.all(activity));
         } else {
             addIptv(source.id);
         }
@@ -280,20 +281,18 @@ final class ChannelSearch {
                 }
             }
             if (source != null) {
-                all.addAll(ChannelStore.all(activity));
+                scope.addAll(ChannelStore.all(activity));
             }
         }
-        for (int i = 0; i < all.size(); i++) {
-            positions.putIfAbsent(FavouriteLists.item(all.get(i)), i);
-        }
-        spans = ChannelBrowser.spansSources(all);
-        findMatches();
+        spans = ChannelBrowser.spansSources(scope);
+        arrange();
         boolean hasChannels = !all.isEmpty();
         if (!hasChannels && gridHadFocus) {
             focusEdit(); // before the cards go, so focus doesn't fall to the top of the screen
         }
         grid.setShowSources(spans);
         grid.setChannels(all, match >= 0 ? matches.get(match) : Math.max(0, indexOf(focused)));
+        grid.setDimmedFrom(query.isEmpty() ? -1 : matches.size());
         grid.setMarked(match >= 0);
         if (!hasChannels) {
             emptyView.setText(sourceName + " has no channels to search yet."
@@ -309,20 +308,43 @@ final class ChannelSearch {
 
     private void addIptv(String sourceId) {
         for (IptvChannel channel : IptvStore.channels(activity, sourceId)) {
-            all.add(new Channel(channel));
+            scope.add(new Channel(channel));
         }
     }
 
     /**
-     * The query's matches in all, best first: the shown source's ranked on their own, so a broad
-     * query can't crowd them out, then the other sources' and Airtel's when searching everywhere.
+     * Fills all: the query's matches first, best first (the shown source's ranked on their own, so
+     * a broad query can't crowd them out, then the other sources' and Airtel's when searching
+     * everywhere), then every other channel of scope in its usual order, so the list stays whole.
      */
-    private void findMatches() {
+    private void arrange() {
         matches.clear();
         match = -1;
-        if (query.isEmpty()) {
-            return;
+        all.clear();
+        positions.clear();
+        Map<String, Channel> inScope = new HashMap<>();
+        for (Channel channel : scope) {
+            inScope.putIfAbsent(FavouriteLists.item(channel), channel);
         }
+        if (!query.isEmpty()) {
+            for (Channel ranked : ranked()) {
+                Channel channel = inScope.get(FavouriteLists.item(ranked));
+                if (channel != null && positions.putIfAbsent(FavouriteLists.item(channel), all.size()) == null) {
+                    matches.add(all.size());
+                    all.add(channel);
+                }
+            }
+            match = matches.isEmpty() ? -1 : 0;
+        }
+        for (Channel channel : scope) {
+            if (positions.putIfAbsent(FavouriteLists.item(channel), all.size()) == null) {
+                all.add(channel);
+            }
+        }
+    }
+
+    /** The query's matches, best first, from the stores' own ranking; may hold channels twice. */
+    private List<Channel> ranked() {
         boolean everywhere = allSources && otherSources;
         List<Channel> ranked = new ArrayList<>();
         if (source == null) {
@@ -342,13 +364,7 @@ final class ChannelSearch {
                 ranked.addAll(ChannelStore.search(activity, query));
             }
         }
-        for (Channel channel : ranked) {
-            int at = indexOf(channel);
-            if (at >= 0) {
-                matches.add(at);
-            }
-        }
-        match = matches.isEmpty() ? -1 : 0;
+        return ranked;
     }
 
     /** Usable sources besides the one shown: Airtel TV counts once it lists channels. */
@@ -369,17 +385,16 @@ final class ChannelSearch {
         grid.refreshFavourites();
     }
 
-    /** Moves the ring to the new query's best match; the cards stay as they are. */
+    /** Puts the new query's matches at the top, the best one ringed, the rest dimmed after them. */
     private void applyQuery(String text) {
         String next = text == null ? "" : text.trim();
         if (next.equals(query)) {
             return;
         }
         query = next;
-        findMatches();
-        if (match >= 0) {
-            grid.jump(matches.get(0));
-        }
+        arrange();
+        grid.setChannels(all, 0);
+        grid.setDimmedFrom(query.isEmpty() ? -1 : matches.size());
         grid.setMarked(match >= 0);
         onChanged.run();
     }

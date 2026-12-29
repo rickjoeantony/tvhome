@@ -50,6 +50,8 @@ final class ChannelGrid extends FrameLayout {
     /** Above the first row and below the last full one: a focused card's zoom and ring. */
     private static final int RING_ROOM_DP = 22;
     private static final long SCROLL_MS = 180;
+    /** A dimmed card: the rest of the list after the search matches, still readable. */
+    private static final float DIM_ALPHA = 0.45f;
     /** A logo that isn't in memory gets this long to arrive before the monogram shows instead. */
     private static final long LOGO_WAIT_MS = 400;
     /** Name words a monogram skips: "Velvet HD" is V, not VH. */
@@ -84,6 +86,8 @@ final class ChannelGrid extends FrameLayout {
     private int indexBeforeMove;
     /** Whether the current card shows the focus ring while the grid doesn't have focus (a search match). */
     private boolean marked;
+    /** Cards from this index on are dimmed (the rest of the list after search matches); -1 for none. */
+    private int dimFrom = -1;
     /** Search results from several sources: each card names its source in the logo band. */
     private boolean showSources;
     /** Where UP from the top row goes, or null for the framework's focus search. */
@@ -209,6 +213,24 @@ final class ChannelGrid extends FrameLayout {
     void setMarked(boolean on) {
         marked = on;
         refreshMark();
+    }
+
+    /** Dims the cards from index from on, until they have focus; -1 shows every card at full strength. */
+    void setDimmedFrom(int from) {
+        if (from == dimFrom) {
+            return;
+        }
+        dimFrom = from;
+        for (Row row : rows) {
+            for (Card card : row.cards) {
+                dim(card);
+            }
+        }
+    }
+
+    private void dim(Card card) {
+        boolean dimmed = dimFrom >= 0 && card.at >= dimFrom && !card.view.hasFocus();
+        card.view.setAlpha(dimmed ? DIM_ALPHA : 1f);
     }
 
     private void refreshMark() {
@@ -424,6 +446,8 @@ final class ChannelGrid extends FrameLayout {
     }
 
     private void bind(Card card, int i) {
+        card.at = i;
+        dim(card);
         if (i < 0 || i >= channels.size()) {
             card.view.setVisibility(INVISIBLE);
             if (card.channel != null) {
@@ -552,6 +576,8 @@ final class ChannelGrid extends FrameLayout {
         final Runnable hidePlaceholder;
         final Runnable showPlaceholder;
         Channel channel;
+        /** The card's index in channels, or -1 when it shows none. */
+        int at = -1;
 
         Card(Context context, Row row) {
             view = new TileView(context, theme, cardColors, "Channel", "", "");
@@ -570,6 +596,7 @@ final class ChannelGrid extends FrameLayout {
             // A pixel of Z on the row keeps the focused card's ring and glow above the next row.
             view.setOnFocusChangeListener((v, hasFocus) -> {
                 row.view.setTranslationZ(hasFocus ? 1 : 0);
+                dim(this);
                 if (marked) {
                     // The ring the grid's focus draws replaces the match's, and back; posted, as the
                     // grid still has focus while its card loses it.
