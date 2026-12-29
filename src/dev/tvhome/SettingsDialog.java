@@ -1027,6 +1027,10 @@ final class SettingsDialog {
                 AgentPrefs.allowShell(activity), on -> AgentPrefs.setAllowShell(activity, on));
         quietToggle(rows, "Confirm risky actions", "Ask on screen before a command that deletes or changes things",
                 AgentPrefs.confirmRisky(activity), on -> AgentPrefs.setConfirmRisky(activity, on));
+        quietToggle(rows, "Unrestricted mode", AgentPrefs.unrestricted(activity)
+                        ? "On: does anything you ask, even change TV Home; risky commands ask first"
+                        : "Off: won't change TV Home itself or the services it runs on",
+                AgentPrefs.unrestricted(activity), on -> AgentPrefs.setUnrestricted(activity, on));
         choiceRow(rows, "Max steps", MAX_STEP_NAMES, nearest(MAX_STEPS, AgentPrefs.maxSteps(activity)), i -> {
             AgentPrefs.setMaxSteps(activity, MAX_STEPS[i]);
             redraw.run();

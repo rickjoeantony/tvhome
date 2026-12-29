@@ -368,6 +368,19 @@ final class AgentPrefs {
         putBoolean(c, "confirm_risky", on);
     }
 
+    /**
+     * The user lifts the assistant's own limits: commands that change TV Home itself ask instead of
+     * being refused, and the prompt stops telling the model to refuse device requests. Off by
+     * default, and not in the settings backup, so an imported file can't turn it on.
+     */
+    static boolean unrestricted(Context c) {
+        return prefs(c).getBoolean("unrestricted", false);
+    }
+
+    static void setUnrestricted(Context c, boolean on) {
+        putBoolean(c, "unrestricted", on);
+    }
+
     static boolean allowShell(Context c) {
         return prefs(c).getBoolean("allow_shell", true);
     }

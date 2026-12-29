@@ -280,7 +280,8 @@ final class AgentTools {
                         + " its output and exit code, e.g. \"dumpsys battery\", \"pm list packages\","
                         + " \"am start -n pkg/.Activity\". Read-only commands (dumpsys, getprop, settings"
                         + " get, pm list, ls, cat, ps) and am start or input run at once; anything else asks"
-                        + " the user on screen first; commands touching TV Home itself are refused. stdin is"
+                        + " the user on screen first; commands touching TV Home itself are "
+                        + (AgentPrefs.unrestricted(context) ? "asked too" : "refused") + ". stdin is"
                         + " empty; a command still running at the limit returns its output so far. Prefer"
                         + " the other tools when one fits.",
                 required("command"),
@@ -1728,17 +1729,21 @@ final class AgentTools {
             return "Error: the user turned the shell tool off in TV Home Settings > Assistant.";
         }
         int verdict = ShellPolicy.check(command);
-        if (verdict == ShellPolicy.BLOCKED) {
+        boolean blocked = verdict == ShellPolicy.BLOCKED;
+        if (blocked && !AgentPrefs.unrestricted(context)) {
             return "Error: not allowed from the assistant: it would change TV Home itself, its settings or keys,"
-                    + " or the services it runs on. Do not retry it in another form.";
+                    + " or the services it runs on. Do not retry it in another form. The user can allow it with"
+                    + " Unrestricted mode in TV Home Settings > Assistant.";
         }
         if (!LocalAdb.available(context)) {
             return "Error: local ADB is not ready (" + LocalAdb.status(context) + "). " + ADB_HELP;
         }
         boolean tainted = tainted();
-        if (tainted || ShellPolicy.mustAsk(verdict, AgentPrefs.confirmRisky(context))) {
+        // Unrestricted mode turns a refusal into a yes on screen, never into a silent run.
+        if (tainted || blocked || ShellPolicy.mustAsk(verdict, AgentPrefs.confirmRisky(context))) {
             String question = tainted ? "Run this command? The assistant read text from " + taintSource
-                    + " just before." : verdict == ShellPolicy.HIDDEN ? "Run this command? It hides what it runs."
+                    + " just before." : blocked ? "Run this command? It changes TV Home itself or what it runs on."
+                    : verdict == ShellPolicy.HIDDEN ? "Run this command? It hides what it runs."
                     : "Run this command on the TV?";
             if (!ask(question + "\n" + command)) {
                 return "The user did not allow this command. Do not retry it; ask what they want instead.";
