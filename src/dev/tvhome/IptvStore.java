@@ -288,6 +288,7 @@ final class IptvStore {
             writeRecent(app, recent);
             SESSIONS.remove(id);
         }
+        FavouriteLists.forgetSource(app, id); // outside IptvStore's lock, as FavouriteLists has its own
         prefs(app).edit().remove("stalker." + id).apply();
         StalkerClient.forget(id);
         // After any refresh already running: it finds the source gone and writes nothing more.

@@ -142,6 +142,21 @@ final class FavouriteLists {
         setItems(context, id, items);
     }
 
+    /** A removed IPTV source or provider: its channels leave every list. */
+    static synchronized void forgetSource(Context context, String sourceId) {
+        String prefix = sourceId + "/";
+        List<ChannelList> next = new ArrayList<>();
+        boolean changed = false;
+        for (ChannelList list : all(context)) {
+            List<String> items = new ArrayList<>(list.items);
+            changed |= items.removeIf(item -> item.startsWith(prefix));
+            next.add(new ChannelList(list.id, list.name, items));
+        }
+        if (changed) {
+            save(context, next);
+        }
+    }
+
     static synchronized void setItems(Context context, String id, List<String> items) {
         List<ChannelList> next = new ArrayList<>();
         for (ChannelList list : all(context)) {
