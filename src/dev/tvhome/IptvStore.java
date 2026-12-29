@@ -320,6 +320,11 @@ final class IptvStore {
      * Case, accents' forms and ᴴᴰ-style letters don't matter (NFKC).
      */
     static List<IptvChannel> search(Context c, String query) {
+        return search(c, query, null);
+    }
+
+    /** As search(c, query), in one source only (all enabled ones when sourceId is null). */
+    static List<IptvChannel> search(Context c, String query, String sourceId) {
         String q = fold(query == null ? "" : query);
         if (q.isEmpty()) {
             return Collections.emptyList();
@@ -517,6 +522,15 @@ final class IptvStore {
         }
         String line = count + ", updated " + ago(s.updated);
         return s.note.isEmpty() ? line : line + ", " + s.note;
+    }
+
+    /** True while the source's channel list loads or updates: when status() says "Loading..." or "Updating...". */
+    static boolean loading(Context c, String sourceId) {
+        IptvSource source = stored(c.getApplicationContext(), sourceId);
+        if (source != null && providerUnavailable(c.getApplicationContext(), source) != null) {
+            return false;
+        }
+        return lineup(sourceId).loading || snapshot(c, sourceId) == Snapshot.PENDING;
     }
 
     /** Days of catch-up the channel offers (its catchup-days, or the provider's); 0 when none. */
