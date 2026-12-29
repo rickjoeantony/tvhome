@@ -82,7 +82,7 @@ Line numbers are from the code as found (commit `4cfed5c`).
 | M8 | Med | HomeActivity.java:580; SettingsDialog.java:529; AppMenu.java:245 | Reduced motion did not reach focus-driven smooth scrolling: the Live TV row's `RowScrollView`, the Settings page `ScrollView` and the AppMenu `ScrollView` still slid. | `setSmoothScrollingEnabled(!reducedMotion)`, as `HomeScrollView` and the tab strip already did. | Fixed |
 | L1 | Low | HomeActivity.java:542, 833, 1268, 1393; ChannelBrowser.java:467; ChannelGrid.java:407; SettingsDialog.java:575, 716, 1061, 1134 | 12 to 13 sp body and hint lines (row details, key hints, captions, banner names, theme and accent names). | 14 sp. | Fixed |
 | L2 | Low | HomeActivity.java:1287 | Section titles in `text` at 85 % were 4.3:1 on Latte's lower background. | Full `text` on light themes. Dark themes keep 85 %. | Fixed |
-| L3 | Low | HomeActivity.java:464 | Sleep overlay caption: light themes' `textSecondary` on pure black was 3.2 to 3.3:1. | Light themes use `textSecondary` lightened halfway to white (7.8:1 or better). | Fixed |
+| L3 | Low | HomeActivity.java:464 | Sleep overlay caption: light themes' `textSecondary` on pure black was 3.2 to 3.3:1. | Light themes use `textSecondary` lightened halfway to white (7.8:1 or better). | Fixed; the overlay was removed in 2.1 |
 | L4 | Low | AppMenu.java:334 | AppMenu kept its own panel formula (`bgTop`/`surface` 50 %). `Theme.panel` was unused. | AppMenu uses `theme.panel`. | Fixed |
 | L5 | Low | HomeActivity.java:538; ChannelBrowser.java:463; ChannelGrid.java:403; SettingsDialog.java:301, 1016, 1114, 1332 | The Corner radius setting did not reach key caps (6 dp), the number badge (5), Settings move buttons (12), the accent focus ring (16) or wallpaper thumbnails (8). The theme card focus ring (18) was not concentric with its card (8 to 18). | `min(theme.cornerRadiusDp, n)`. The theme card ring uses card radius + 3. Pills (search field 28, theme pill 20, toggles 13) stay pills by convention. | Fixed (pills by design) |
 | L6 | Low | SettingsDialog.java:66 | The Settings bottom margin was 20 dp, inside the 27 dp overscan band. A focused row could sit there. | 24 dp, as DESIGN.md specifies. | Fixed |
@@ -307,7 +307,7 @@ Before is the code as found, after is the code now. Bold = below target.
 | section title on bgBottom (85% text; light themes now 100%) | 4.5 | **4.3** | Catppuccin Latte (light) / default | 6.0 | Catppuccin Latte (light) / default |
 | channel card placeholder number, 24 sp bold, on hued band (was textSecondary, now text) | 3 | **2.4** | Everforest Dark / default | 3.5 | Everforest Dark / default |
 | favourite channel tile name on its hued fill | 4.5 | **3.6** | Everforest Dark / default | 4.5 | Everforest Dark / default |
-| sleep overlay caption on black | 4.5 | **3.3** | Mono Light (light) | 7.8 | OLED Black |
+| sleep overlay caption on black (removed in 2.1) | 4.5 | **3.3** | Mono Light (light) | 7.8 | OLED Black |
 
 ### F. Ambient glow behind the shelf text
 
