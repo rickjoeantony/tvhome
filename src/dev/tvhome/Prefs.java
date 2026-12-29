@@ -44,6 +44,9 @@ final class Prefs {
     private static final String KEY_APP_SORT = "app_sort";
     private static final String KEY_APP_LABELS = "show_app_labels";
     private static final String KEY_CHANNEL_LOGOS = "show_channel_logos";
+    private static final String KEY_AUTO_TUNE = "auto_tune_numbers";
+    /** How long after the last typed digit an auto-tuned number tunes. */
+    static final long AUTO_TUNE_MS = 3000;
     private static final String KEY_UI_SCALE = "ui_scale";
     private static final String KEY_ACCENT = "accent";
     private static final String KEY_CORNER_RADIUS = "corner_radius";
@@ -245,6 +248,18 @@ final class Prefs {
 
     static void setShowChannelLogos(Context context, boolean on) {
         putBoolean(context, KEY_CHANNEL_LOGOS, on);
+    }
+
+    /**
+     * A channel number typed with the digit keys tunes by itself AUTO_TUNE_MS after the last digit
+     * (BACK cancels it), instead of waiting for OK. Off by default.
+     */
+    static boolean autoTuneNumbers(Context context) {
+        return getBoolean(prefs(context), KEY_AUTO_TUNE, false);
+    }
+
+    static void setAutoTuneNumbers(Context context, boolean on) {
+        putBoolean(context, KEY_AUTO_TUNE, on);
     }
 
     /** Minutes on Home with no key press before the idle clock covers it; 0 (the default) is never. */

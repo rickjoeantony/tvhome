@@ -2205,6 +2205,8 @@ final class SettingsDialog {
         String current = ChannelBrowser.defaultSourceId(activity);
         link(rows, "Default source", saved.equals(current) ? "Live TV and the channel browser open on this source"
                 : defaultSourceGone(saved), ChannelBrowser.sourceName(activity, current), this::showDefaultSource);
+        toggleRow(rows, "Auto-tune typed numbers", "Tunes 3 seconds after the last digit; Back cancels",
+                Prefs.autoTuneNumbers(activity), on -> Prefs.setAutoTuneNumbers(activity, on));
 
         groupLabel(rows, "TV box");
         link(rows, "Airtel TV", "Channels from the box's own Airtel subscription", "Built in",
