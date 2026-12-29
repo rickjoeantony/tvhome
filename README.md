@@ -2,7 +2,7 @@
 
 TV Home is a custom Android TV home screen for the Airtel Xstream box. It is written in plain Java with Android framework Views and no Gradle; its one library is Media3 ExoPlayer, which plays the built-in player's IPTV and DRM streams. It replaces Airtel's home with rows for live TV, recent channels and apps, adds a channel browser for Airtel TV, your own IPTV playlists and the TV provider subscriptions you already pay for, and puts a voice assistant on the remote's mic button that can tune channels, open apps and work the TV for you.
 
-![TV Home home screen](media/tv-home.png)
+![TV Home home screen](media/home.png)
 
 ## Demo video
 
@@ -24,8 +24,8 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 | Channel search | Built-in player |
 | ![Player guide](media/guide.png) | ![Settings](media/settings.png) |
 | Player guide and catch-up | Settings |
-| ![Settings, TV channels](media/settings-channels.png) | ![Look & feel](media/appearance.png) |
-| Settings > TV channels | Look & feel (earlier version) |
+| ![Settings, TV channels](media/settings-channels.png) | |
+| Settings > TV channels | |
 
 ## What's new in 2.1
 
@@ -33,6 +33,7 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 
 - Your own IPTV sources (M3U, Xtream Codes, Stalker) and TV providers (SunNXT, JioTV, Tata Play, ZEE5, JioHotstar) next to Airtel TV.
 - A built-in player with Widevine and ClearKey through the TV's own DRM, catch-up, a programme guide, VOD controls, video quality and audio tracks.
+- XMLTV guides for M3U playlists, so their channels get now and next, the guide and catch-up picks.
 - A Default source setting: Home's Live TV tile, typed channel numbers and the channel browser open on the source you pick.
 - A reworked channel browser: a header that describes the focused channel with what's on now, a source chip, search that follows the source or covers all sources, and empty states that say what to do.
 - Settings in two panes: a category rail and the page beside it, with one TV channels page for every source.
@@ -150,7 +151,7 @@ BUILD_DIR=build-test ./build.sh   # a separate output directory
 
 - `src/dev/tvhome/`: the Java source, one flat package (Home, channel browser, Settings, player, IPTV and provider clients, assistant).
 - `res/`: drawables, strings, the accessibility and assistant service configs, and `res/raw/` with the assistant's skills and the TV manual.
-- `AndroidManifest.xml`, `build.sh`, `tvhome.keystore`: manifest, build script and signing key.
+- `AndroidManifest.xml`, `build.sh`: manifest and build script. The signing key `tvhome.keystore` stays local (git ignores it); `build.sh` creates one on first run.
 - `tools/`: `fetch-libs.sh`, `assistant-setup.sh`, `assistant-config.sh`, `iptv-config.sh` and `sync-manual.sh`.
 - `DESIGN.md`: layout grid, focus, motion, typography, colour and the channel browser and Settings specs. `THEME_AUDIT.md`: contrast for every theme. `AGENT_SPEC.md`: how the assistant is built.
 - `media/`: demo video and screenshots.

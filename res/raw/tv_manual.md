@@ -1323,6 +1323,15 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
 - Each source also has a name, on/off, Live only, an EPG (XMLTV) link (empty uses the playlist's
   `x-tvg-url`), a player choice (Auto, Built-in, VLC, Kodi) and its HTTP identity: a User-Agent
   template or a custom string, Referer, Origin and extra headers (Cookie, X-Forwarded-For...).
+- Guides for M3U sources (2.1) [V emulator]: TV Home downloads the source's EPG link (comma-separated
+  links allowed), else every `x-tvg-url` the playlist names (up to 5; gzip or plain), on a
+  background thread after each playlist load and when the cache is over 12 hours old. It keeps the
+  playlist's channels (matched by tvg-id, then by name without HD/SD) from the longest catch-up
+  window (at most 7 days back) to 2 days ahead, in `files/iptv/<id>.xmltv` (titles only, no
+  descriptions). Until the first download finishes, the guide says it is still downloading; a
+  plain (not gzipped) guide over 64 MB fails with a short message. M3U channels then get now and
+  next in the player banner and the channel browser's On now panel, the player's day tabs, and
+  catch-up picks. Xtream timeshift links use the panel's own timezone (`server_info.timezone`).
 - Storage: SharedPreferences `iptv`, not `Prefs`, so sources never go into a Settings backup;
   channel lists are cached under `files/iptv/` per source and load in the background. Passwords,
   MACs and tokenised links are credentials: TV Home never logs them.
