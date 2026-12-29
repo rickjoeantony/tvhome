@@ -615,7 +615,7 @@ final class IptvStore {
             } catch (IOException e) {
                 throw shown(e, s);
             }
-            url = Catchup.xcUrl(x.streamBase, x.user, x.pass, channel.id, start, end);
+            url = Catchup.xcUrl(x.streamBase, x.user, x.pass, channel.id, start, end, x.timezone);
             IptvHttp.putHeaders(headers, UserAgents.sourceHeaders(s, true));
         } else if (IptvSource.STALKER.equals(s.type)) {
             StalkerClient st = stalker(app, s);

@@ -122,13 +122,24 @@ final class Catchup {
         }
     }
 
-    /** Xtream panel archive URL: /timeshift/USER/PASS/MINUTES/YYYY-MM-DD:HH-MM/ID.ts. */
-    static String xcUrl(String base, String user, String pass, String streamId, long start, long end) {
+    /**
+     * Xtream panel archive URL: /timeshift/USER/PASS/MINUTES/YYYY-MM-DD:HH-MM/ID.ts. The panel reads
+     * the time in its own zone, timezone (player_api's server_info.timezone); the TV's zone when that
+     * is null, empty or unknown, as for a playlist's xc catch-up, which has no server info.
+     */
+    static String xcUrl(String base, String user, String pass, String streamId, long start, long end,
+            String timezone) {
         long duration = Math.max(0, end - start);
         long minutes = Math.max(1, duration / 60000);
-        // shortcut: the panel reads this time in its own zone (player_api server_info.timezone), not the
-        // TV's; upgrade once XtreamClient keeps that field and IptvStore passes it in.
-        String date = LocalDateTime.ofInstant(Instant.ofEpochMilli(start), ZoneId.systemDefault())
+        ZoneId zone = ZoneId.systemDefault();
+        if (timezone != null && !timezone.trim().isEmpty()) {
+            try {
+                zone = ZoneId.of(timezone.trim());
+            } catch (java.time.DateTimeException e) {
+                // Keep the TV's.
+            }
+        }
+        String date = LocalDateTime.ofInstant(Instant.ofEpochMilli(start), zone)
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd:HH-mm", Locale.US));
         return base + "/timeshift/" + XtreamClient.segment(user) + "/" + XtreamClient.segment(pass) + "/"
                 + minutes + "/" + date + "/" + XtreamClient.segment(streamId) + ".ts";
@@ -426,7 +437,7 @@ final class Catchup {
         }
         String base = url.getProtocol() + "://" + url.getAuthority();
         return xcUrl(base, decodeSegment(user), decodeSegment(pass), id,
-                startMs, startMs + Math.max(0, durationMs));
+                startMs, startMs + Math.max(0, durationMs), null);
     }
 
     private static String decodeSegment(String s) {

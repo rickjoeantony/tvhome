@@ -61,6 +61,8 @@ final class XtreamClient {
     String streamBase;
     /** server_info's own idea of the address; panels behind proxies report internal hosts. */
     String serverBase = "";
+    /** server_info.timezone ("Europe/London"), which timeshift start times are read in; "" if unsent. */
+    String timezone = "";
 
     XtreamClient(String url, String user, String pass, Map<String, String> headers) throws IOException {
         String[] fromUrl = credentials(url);
@@ -210,6 +212,7 @@ final class XtreamClient {
             if (!host.isEmpty()) {
                 serverBase = (https ? "https://" : "http://") + host + (port.isEmpty() ? "" : ":" + port);
             }
+            timezone = IptvChannel.str(server, "timezone").trim();
         }
         // A panel that moved the login to https (or another port) on the same host serves streams there.
         try {
