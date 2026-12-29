@@ -40,6 +40,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.media3.common.MimeTypes;
 
@@ -129,7 +130,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private final Runnable zapTune = this::zapNow;
     private final Runnable endNumber = this::endNumber;
     private final Runnable hideBanner = () -> fadeOut(this.banner);
-    private final Runnable hideDigits = () -> this.digitsView.setVisibility(View.GONE);
+    private final Runnable hideDigits = () -> this.digitsBox.setVisibility(View.GONE);
+    private final Runnable autoTuneTick = this::autoTuneTick;
     private final Runnable prepareTimeout = this::onPrepareTimeout;
     private final Runnable firstFrameTimeout = this::noFirstFrame;
     private final Runnable stallTimeout = this::reconnect;
@@ -176,7 +178,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private TextView bannerNowText;
     private ProgressBar bannerNowProgress;
     private TextView bannerNext;
+    /** The typed number, and under it the auto-tune countdown (Prefs.autoTuneNumbers). */
+    private LinearLayout digitsBox;
     private TextView digitsView;
+    private TextView digitsHint;
+    /** With auto-tune, when the typed number tunes (uptime). */
+    private long autoTuneAt;
     private TextView subtitleView;
     private LinearLayout panel;
     private TextView panelTitle;
@@ -197,7 +204,12 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     // Channels
     private List<IptvChannel> zap = new ArrayList<>();
     private IptvChannel current;
-    private IptvChannel previous;
+    /**
+     * BACK went down here, so its UP acts (a press begun in another window doesn't), and it was
+     * held past the long-press time.
+     */
+    private boolean backPressed;
+    private boolean backHeld;
     /** The zap list position the banner shows while a zap waits to tune; -1 for none. */
     private int pendingIndex = -1;
     /** Channels the list overlay shows (the zap list, a group, or all). */
@@ -434,11 +446,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
      */
     private void beginPlayback(IptvChannel channel, boolean deliberate, boolean launch, Programme programme) {
         handler.removeCallbacks(zapTune);
-        handler.removeCallbacks(endNumber);
+        clearNumber(); // a number being typed would tune over this channel, or stay on screen
         pendingIndex = -1;
-        if (current != null && !current.key().equals(channel.key())) {
-            previous = current;
-        }
         current = channel;
         this.deliberate = deliberate;
         launchTune = launch;
@@ -1437,6 +1446,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         if (!watched) {
             watched = true;
             IptvStore.noteWatched(this, current.key());
+            TuneHistory.addIptv(this, current.key());
         }
     }
 
@@ -1596,8 +1606,22 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         boolean first = down && event.getRepeatCount() == 0;
         switch (code) {
             case KeyEvent.KEYCODE_BACK:
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                    back();
+                // Held, BACK recalls the channel before. Both act on release: a channel opened
+                // while BACK is down would get the rest of the press, and Airtel's player acts on its UP.
+                if (first) {
+                    backPressed = true;
+                    backHeld = false;
+                } else if (down && event.isLongPress()) {
+                    backHeld = true;
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (backPressed && !event.isCanceled()) {
+                        if (backHeld && digits.length() == 0) {
+                            recallPrevious();
+                        } else {
+                            back(); // a number being typed closes first, held or not
+                        }
+                    }
+                    backPressed = false;
                 }
                 return true;
             case KeyEvent.KEYCODE_CHANNEL_UP:
@@ -1609,10 +1633,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                 return true;
             case KeyEvent.KEYCODE_LAST_CHANNEL:
                 if (first) {
-                    closeOverlay();
-                    if (previous != null) {
-                        tune(previous, false);
-                    }
+                    recallPrevious();
                 }
                 return true;
             case KeyEvent.KEYCODE_INFO:
@@ -1706,9 +1727,24 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         }
     }
 
-    /** LEFT and RIGHT in a panel: back a level or close; the list keeps UP, DOWN and OK. */
+    /**
+     * LEFT and RIGHT in a panel: back a level or close; the list keeps UP, DOWN and OK. The
+     * channel and group lists wrap: UP on the first row goes to the last, DOWN on the last to
+     * the first, on a fresh press (held, the list stops at the end).
+     */
     private boolean overlayKey(KeyEvent event) {
         int code = event.getKeyCode();
+        if ((overlay == CHANNELS || overlay == GROUPS)
+                && (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            boolean down = code == KeyEvent.KEYCODE_DPAD_DOWN;
+            int last = list.getCount() - 1;
+            if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() > 0 || last < 1
+                    || list.getSelectedItemPosition() != (down ? last : 0)) {
+                return false;
+            }
+            list.setSelection(down ? 0 : last);
+            return true;
+        }
         if (code != KeyEvent.KEYCODE_DPAD_LEFT && code != KeyEvent.KEYCODE_DPAD_RIGHT) {
             return false;
         }
@@ -1732,9 +1768,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
 
     private void back() {
         if (digits.length() > 0) {
-            handler.removeCallbacks(endNumber);
-            digits.setLength(0);
-            digitsView.setVisibility(View.GONE);
+            clearNumber();
         } else if (overlay != NONE) {
             closeOverlay();
         } else if (pendingIndex >= 0) {
@@ -1746,6 +1780,21 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         } else {
             finish();
         }
+    }
+
+    /**
+     * Long BACK and LAST_CHANNEL: the channel watched before this one (TuneHistory), tuned here,
+     * or in Airtel's player when it was an Airtel channel. Doing it again goes back, as this
+     * channel is then the one before.
+     */
+    private void recallPrevious() {
+        closeOverlay();
+        String id = TuneHistory.before(this, current != null ? current.key() : null);
+        if (id == null) {
+            Toast.makeText(this, "No earlier channel to go back to", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TuneHistory.play(this, id);
     }
 
     private void ok() {
@@ -1845,7 +1894,14 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         digits.append(digit);
         handler.removeCallbacks(hideDigits);
         handler.removeCallbacks(endNumber);
-        handler.postDelayed(endNumber, DIGIT_PAUSE_MS);
+        handler.removeCallbacks(autoTuneTick);
+        if (Prefs.autoTuneNumbers(this)) {
+            autoTuneAt = SystemClock.uptimeMillis() + Prefs.AUTO_TUNE_MS;
+            autoTuneTick();
+        } else {
+            digitsHint.setVisibility(View.GONE);
+            handler.postDelayed(endNumber, DIGIT_PAUSE_MS);
+        }
         SpannableStringBuilder text = new SpannableStringBuilder("CH ");
         text.setSpan(new RelativeSizeSpan(0.4f), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.setSpan(new ForegroundColorSpan(theme.accentText), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -1855,11 +1911,34 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         digitsView.setText(text);
-        digitsView.setVisibility(View.VISIBLE);
+        digitsBox.setVisibility(View.VISIBLE);
+    }
+
+    /** Auto-tune: counts the seconds down under the number, then tunes it. */
+    private void autoTuneTick() {
+        long left = autoTuneAt - SystemClock.uptimeMillis();
+        if (left <= 0) {
+            endNumber();
+            return;
+        }
+        long seconds = (left + 999) / 1000;
+        digitsHint.setText("Tuning in " + seconds + " s  ·  Back cancels");
+        digitsHint.setVisibility(View.VISIBLE);
+        handler.postDelayed(autoTuneTick, left - (seconds - 1) * 1000);
+    }
+
+    /** Drops a number being typed, and its countdown. */
+    private void clearNumber() {
+        handler.removeCallbacks(endNumber);
+        handler.removeCallbacks(autoTuneTick);
+        digits.setLength(0);
+        digitsBox.setVisibility(View.GONE);
     }
 
     private void endNumber() {
         handler.removeCallbacks(endNumber);
+        handler.removeCallbacks(autoTuneTick);
+        digitsHint.setVisibility(View.GONE);
         String number = digits.toString();
         digits.setLength(0);
         if (number.isEmpty()) {
@@ -1882,7 +1961,7 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
             handler.postDelayed(hideDigits, 1500);
             return;
         }
-        digitsView.setVisibility(View.GONE);
+        digitsBox.setVisibility(View.GONE);
         tune(found, true);
     }
 
@@ -3024,15 +3103,22 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         root.addView(buildBanner(), bannerParams());
         root.addView(buildCatchupBar(), catchupBarParams());
 
+        digitsBox = new LinearLayout(this);
+        digitsBox.setOrientation(LinearLayout.VERTICAL);
+        digitsBox.setPadding(px(24), px(10), px(24), px(12));
+        digitsBox.setBackground(rounded(overlayFill(), Math.min(theme.cornerRadiusDp, 16)));
         digitsView = text("", 44, theme.text, LIGHT);
         digitsView.setFontFeatureSettings("tnum");
-        digitsView.setPadding(px(24), px(10), px(24), px(12));
-        digitsView.setBackground(rounded(overlayFill(), Math.min(theme.cornerRadiusDp, 16)));
-        digitsView.setVisibility(View.GONE);
+        digitsBox.addView(digitsView);
+        digitsHint = text("", 15, theme.textSecondary, Typeface.DEFAULT);
+        digitsHint.setFontFeatureSettings("tnum");
+        digitsHint.setVisibility(View.GONE);
+        digitsBox.addView(digitsHint);
+        digitsBox.setVisibility(View.GONE);
         FrameLayout.LayoutParams digitParams = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END);
         digitParams.topMargin = px(32);
         digitParams.rightMargin = px(48);
-        root.addView(digitsView, digitParams);
+        root.addView(digitsBox, digitParams);
 
         root.addView(buildPanel(), new FrameLayout.LayoutParams(px(440), MATCH, Gravity.START | Gravity.TOP));
     }

@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -73,6 +74,7 @@ public class HomeActivity extends Activity {
     static final String EXTRA_OPEN_SETTINGS = "open_settings";
     private static final int MAX_CHANNEL_DIGITS = 4;
     private static final long CHANNEL_ENTRY_TIMEOUT_MS = 2000;
+    private static final String ENTRY_HINT = "OK to tune  ·  Back to cancel";
     private static final String APP_DETAIL = "Press OK to open  ·  Hold OK for options";
     private static final String CHANNEL_DETAIL = "Press OK to watch  ·  Hold OK for options";
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -91,6 +93,8 @@ public class HomeActivity extends Activity {
     /** String extra for AssistantActivity: a request to run as if it had been spoken. */
     /** A new Home waits this long for loadHome (channel names, apps) before showing Live TV without them. */
     private static final long FIRST_ROWS_WAIT_MS = 500;
+    /** One Home press's launches of Home, and the pause it causes, all fall within this (onNewIntent). */
+    private static final long PRESS_MS = 1000;
     /** Set while Home recreates itself after Settings: the new instance skips the slide-in. */
     private static boolean recreating;
     /** The tag of the tile focused when Home recreated itself, focused again once it is built. */
@@ -99,6 +103,7 @@ public class HomeActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final StringBuilder channelDigits = new StringBuilder();
     private final Runnable entryTimeout = this::clearChannelEntry;
+    private final Runnable autoTuneTick = this::autoTuneTick;
     private final Runnable cacheRows = this::cacheRows;
     private final Runnable firstRows = () -> {
         reloadLive();
@@ -174,6 +179,9 @@ public class HomeActivity extends Activity {
     private TextView channelNumber;
     private ImageView channelLogo;
     private TextView channelName;
+    private TextView channelHint;
+    /** With Prefs.autoTuneNumbers, when the typed number tunes (uptime). */
+    private long autoTuneAt;
     private View tips;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver packageReceiver;
@@ -181,17 +189,22 @@ public class HomeActivity extends Activity {
     private int homeLoads;
     /** First focus fell back to the gear before any tile existed; the first tiles built take it. */
     private boolean focusPending;
-    /** Stopped since the last resume, so the Home key is bringing Home back from another app. */
-    private boolean leftHome;
+    /** When Home was last paused and last launched (uptime), so onNewIntent knows what a Home press meant. */
+    private long pausedAt;
+    private long launchedAt;
     /** Prefs.idleClockMinutes in ms; 0 when the idle clock is off. */
     private long idleClockMs;
     private View idleOverlay;
     /** The key that closed the idle clock, swallowed with its repeats and up. */
     private int idleSwallowKey;
+    /** This BACK press already closed something, so holding it does no more; and it was held long. */
+    private boolean backUsed;
+    private boolean backHeld;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        launchedAt = SystemClock.uptimeMillis();
         theme = Theme.current(this);
         surfaceColors = new int[]{Theme.blend(theme.surface, theme.text, 0.05f), theme.surface};
         liveColors = theme.liveFill();
@@ -347,7 +360,6 @@ public class HomeActivity extends Activity {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
             networkCallback = null;
         }
-        leftHome = true;
         super.onStop();
     }
 
@@ -357,6 +369,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        pausedAt = SystemClock.uptimeMillis();
         handler.removeCallbacks(idleClock);
         hideIdleClock();
         super.onPause();
@@ -371,7 +384,6 @@ public class HomeActivity extends Activity {
             return;
         }
         resumed = true;
-        leftHome = false;
         if (getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
             getIntent().removeExtra(EXTRA_OPEN_SETTINGS); // the assistant's open_settings "tvhome"
             openSettings();
@@ -414,7 +426,16 @@ public class HomeActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent); // onResume reads EXTRA_OPEN_SETTINGS
-        // Home pressed while already home: close any open panel and go back to the top row.
+        // One Home press can launch Home twice: the system's home intent and HomeKeyService's, or
+        // HomeKeyService again RECHECK_MS later because Airtel's home landed on top. The first
+        // launch does everything; the second must not move focus.
+        long now = SystemClock.uptimeMillis();
+        boolean again = now - launchedAt < PRESS_MS;
+        launchedAt = now;
+        if (again) {
+            return;
+        }
+        // Home pressed: close any open panel.
         SettingsDialog.dismissOpen();
         ChannelBrowser.dismissOpen();
         AppMenu.dismissOpen();
@@ -423,8 +444,11 @@ public class HomeActivity extends Activity {
         }
         hideIdleClock();
         clearChannelEntry();
-        if (leftHome) {
-            return; // back from an app: keep the tile it was opened from
+        // Android pauses Home just before a new intent, and Airtel's home may cover it a moment
+        // earlier. Paused longer ago, another app (or TV Home's player) was in front: keep the tile
+        // it was opened from.
+        if (now - pausedAt >= PRESS_MS) {
+            return;
         }
         // Home pressed on Home: back to the top row.
         if (motion) {
@@ -504,8 +528,19 @@ public class HomeActivity extends Activity {
         int digit = digitOf(keyCode);
         if (digit < 0 && channelDigits.length() == 0) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
-                if (pressed && tips != null) {
+                // Held, BACK recalls the last channel on release, so the channel it opens doesn't
+                // get the rest of the press (Airtel's player acts on BACK's UP).
+                if (pressed) {
+                    backUsed = tips != null;
+                    backHeld = false;
                     dismissTips();
+                } else if (event.isLongPress()) {
+                    backHeld = true;
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (backHeld && !backUsed && !event.isCanceled()) {
+                        recallChannel();
+                    }
+                    backHeld = false;
                 }
                 return true; // nothing behind Home
             }
@@ -519,6 +554,7 @@ public class HomeActivity extends Activity {
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
             tuneTypedChannel();
         } else if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DEL) {
+            backUsed = true; // held on, this BACK doesn't also recall a channel
             clearChannelEntry();
         } else {
             clearChannelEntry();
@@ -1194,7 +1230,26 @@ public class HomeActivity extends Activity {
             }
         }
         handler.removeCallbacks(entryTimeout);
-        handler.postDelayed(entryTimeout, CHANNEL_ENTRY_TIMEOUT_MS);
+        handler.removeCallbacks(autoTuneTick);
+        if (Prefs.autoTuneNumbers(this)) {
+            autoTuneAt = SystemClock.uptimeMillis() + Prefs.AUTO_TUNE_MS;
+            autoTuneTick();
+        } else {
+            channelHint.setText(ENTRY_HINT);
+            handler.postDelayed(entryTimeout, CHANNEL_ENTRY_TIMEOUT_MS);
+        }
+    }
+
+    /** Auto-tune: counts the seconds down in the number box, then tunes the number. */
+    private void autoTuneTick() {
+        long left = autoTuneAt - SystemClock.uptimeMillis();
+        if (left <= 0) {
+            tuneTypedChannel();
+            return;
+        }
+        long seconds = (left + 999) / 1000;
+        channelHint.setText("Tuning in " + seconds + " s  ·  Back cancels");
+        handler.postDelayed(autoTuneTick, left - (seconds - 1) * 1000);
     }
 
     private void tuneTypedChannel() {
@@ -1217,6 +1272,16 @@ public class HomeActivity extends Activity {
         }
     }
 
+    /** Long-press BACK: Home plays nothing itself, so this tunes the channel watched last (TuneHistory). */
+    private void recallChannel() {
+        String id = TuneHistory.before(this, null);
+        if (id == null) {
+            Toast.makeText(this, "No channel watched yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TuneHistory.play(this, id);
+    }
+
     /** The default source's channel with this number; null on Airtel TV or when there's none. */
     private IptvChannel defaultSourceChannel(String number) {
         String sourceId = ChannelBrowser.defaultSourceId(this);
@@ -1234,6 +1299,7 @@ public class HomeActivity extends Activity {
 
     private void clearChannelEntry() {
         handler.removeCallbacks(entryTimeout);
+        handler.removeCallbacks(autoTuneTick);
         channelDigits.setLength(0);
         channelEntry.setVisibility(View.GONE);
     }
@@ -1838,15 +1904,16 @@ public class HomeActivity extends Activity {
         channelLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         channelName = text("", 18, theme.text, MEDIUM);
         channelName.setMaxWidth(px(320));
-        TextView hint = text("OK to tune  ·  Back to cancel", 14, theme.textSecondary, Typeface.DEFAULT);
-        hint.setPadding(0, px(4), 0, 0);
+        channelHint = text(ENTRY_HINT, 14, theme.textSecondary, Typeface.DEFAULT);
+        channelHint.setFontFeatureSettings("tnum"); // the countdown's digit keeps its width
+        channelHint.setPadding(0, px(4), 0, 0);
         card.addView(channelNumber);
         LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(MATCH, px(44));
         logoParams.setMargins(0, px(2), 0, px(4));
         card.addView(channelLogo, logoParams);
         card.addView(channelName);
-        card.addView(hint);
-        for (TextView line : new TextView[]{channelNumber, channelName, hint}) {
+        card.addView(channelHint);
+        for (TextView line : new TextView[]{channelNumber, channelName, channelHint}) {
             line.setGravity(Gravity.CENTER);
         }
         card.setVisibility(View.GONE);
