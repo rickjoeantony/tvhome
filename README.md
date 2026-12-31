@@ -27,6 +27,12 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 | ![Settings, TV channels](media/settings-channels.png) | |
 | Settings > TV channels | |
 
+## What's new in 2.2.1
+
+- Search sorts the list: matching channels move to the top, best first, and the rest of the list follows dimmed. Clearing the search restores the usual order.
+- TV provider channels (Tata Play, JioTV, SunNXT, ZEE5, JioHotstar) always play in TV Home's own player. They no longer hand off to Kodi, which can't play them without the provider's session. Kodi and VLC stay available from Options.
+- DRM channels get 15 seconds to show their first picture before the player gives up, instead of 5.
+
 ## What's new in 2.2
 
 From [issue #2](https://github.com/rickjoeantony/tvhome/issues/2), a better channel picker:
@@ -59,7 +65,7 @@ From [issue #2](https://github.com/rickjoeantony/tvhome/issues/2), a better chan
 - **IPTV sources**: M3U playlists, Xtream Codes accounts and Stalker portals, each with its own User-Agent template, Referer, Origin and headers, and XMLTV guides for M3U playlists (x-tvg-url or a guide URL per source). Catch-up from M3U catch-up templates and Xtream and Stalker archives.
 - **TV providers**: SunNXT, JioTV, Tata Play, ZEE5 and JioHotstar, signed in with your own subscriptions (mobile number or email, OTP or password). Their live channels list and play like any other source; JioTV and Tata Play add catch-up.
 - **Built-in player**: ExoPlayer with Android MediaPlayer as fallback; Widevine and ClearKey through the TV's own CDM; a channel banner with now and next; zapping, channel and group lists; a guide with day tabs and catch-up; VOD and catch-up pause, skip and a timeline; video quality (Auto, 1080p, 720p, 480p), audio and subtitle tracks, picture fit. It remembers the player that works for each channel.
-- **VLC and Kodi fallback**: links the built-in player can't take (UDP, RTMP, Smooth Streaming, PlayReady) open in VLC or Kodi with the source's headers.
+- **VLC and Kodi fallback**: links the built-in player can't take (UDP, RTMP, Smooth Streaming, PlayReady) open in VLC or Kodi with the source's headers. TV provider channels always stay in the built-in player.
 - **Voice assistant**: the remote's mic button opens a panel that listens (Google's recognizer or Groq, Deepgram, Gemini or Sarvam), sends the request to the AI provider you choose (Claude compatible, OpenAI compatible, OpenRouter, Kilo Code, OpenCode) and drives the TV through tools: tune channels, open apps and searches, read and press what's on screen, set volume, schedule a sleep timer or reminder. Simple requests run at once without the AI. It speaks replies with the TV's voices or Sarvam's.
 - **Home key**: an accessibility service brings TV Home back when the remote's Home key opens Airtel's home. It reads nothing on screen.
 
@@ -72,8 +78,8 @@ From [issue #2](https://github.com/rickjoeantony/tvhome/issues/2), a better chan
 
 ## Download
 
-- [TV Home 2.2 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.2/TV-Home-2.2.apk)
-- [TV Home 2.2 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.2/TV-Home-2.2-source.zip)
+- [TV Home 2.2.1 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.2.1/TV-Home-2.2.1.apk)
+- [TV Home 2.2.1 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.2.1/TV-Home-2.2.1-source.zip)
 
 ## Install
 
@@ -82,7 +88,7 @@ Turn on network debugging in the box's Developer options, then connect from the 
 ```sh
 export ANDROID_SERIAL=BOX_IP:5555
 adb connect "$ANDROID_SERIAL"
-adb install -r TV-Home-2.2.apk
+adb install -r TV-Home-2.2.1.apk
 ```
 
 Grant what it uses. Without these TV Home still opens apps and channels, but channel names, custom wallpapers, the Continue row's apps and the assistant's voice and settings stay off:
@@ -105,7 +111,7 @@ adb shell cmd role add-role-holder --user 0 android.app.role.ASSISTANT dev.tvhom
 adb shell am start -n dev.tvhome/.HomeActivity
 ```
 
-With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.2.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled.
+With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.2.1.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled.
 
 ## Setting it up from a computer
 

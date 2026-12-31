@@ -573,7 +573,10 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: TV Home 2.2, versionCode 29 (GitHub issue #2, the channel picker): favourite
+- Current build: TV Home 2.2.1, versionCode 30: search sorts the list (matches first, best first,
+  the rest dimmed at 45 % alpha); TV provider channels stay in the built-in player (no automatic
+  Kodi/VLC hand-off, remembered hints ignored); DRM streams get 15 s for the first frame.
+- TV Home 2.2, versionCode 29 (GitHub issue #2, the channel picker): favourite
   lists (create, rename, delete, move; channels in several lists; move mode in a list's grid),
   channel-number range tabs for Airtel (`ChannelStore.RANGES`), a wrap-around channel grid, dial
   and search that jump within the full list, Auto-tune typed numbers (Settings > TV channels),
@@ -789,8 +792,10 @@ Live TV tile on a source with nothing played yet).
   lowest number starting with the digits; else the next number up). With Auto-tune typed numbers
   on, the header counts down "Tuning in 3 s · BACK cancels" and then tunes; BACK or a D-pad key
   cancels; OK tunes at once. With it off, OK tunes.
-- Search: the grid always shows the whole scope (this source or All sources) and typing rings the
-  best match instead of filtering; CH+/CH- step through matches ("Match 2 of 5").
+- Search: the grid always shows the whole scope (this source or All sources). Since 2.2.1 typing
+  sorts it: the matches first, best first, the best one ringed, then the rest in their usual order
+  dimmed to 45 % alpha (full while focused); CH+/CH- step through matches ("Match 2 of 5"). 2.2
+  only moved the ring, which the owner read as search not working.
 - Export/Import (Settings > Backup & about) carries the lists and their order; an older backup
   without lists puts its Airtel favourites into the first list.
 
@@ -1429,6 +1434,13 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
   HEVC in TS) the channel moves to the next player, and the working player and built-in engine are
   remembered per channel. A source's player setting overrides Auto, except that a forced built-in
   only applies when the built-in player can take the stream at all.
+- TV providers (2.2.1): with Auto, a provider's channel gets the built-in player only, and a
+  remembered Kodi/VLC hint is ignored. Their streams need the session (CDN cookie jar, licence
+  headers, tokens) that only the built-in player carries; on 2.2 a Tata Play channel that showed no
+  first frame within 5 s moved to Kodi, which opened and played nothing. Options still offers Open
+  in Kodi/VLC. The first-frame timeout (`IptvPlayerActivity`) is 5 s, or 15 s for DRM
+  (`FIRST_FRAME_DRM_MS`), counted from the first READY (`firstFrameDeadline`), so READY again after
+  buffering doesn't restart it; a timeout logs `no first frame: drm=… playing=… video=WxH`.
 - DRM: ExoPlayer uses only the TV's own Widevine or ClearKey CDM, taking the license URL, headers
   and body/response format from Kodi `inputstream.adaptive.license_key` (`URL|headers|body|response`,
   `R{SSM}` raw challenge, `B`/`J`/`JB` response, provision support). No key extraction, `.wvd`, CDM
