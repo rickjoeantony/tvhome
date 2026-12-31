@@ -104,4 +104,8 @@ interface Engine {
     /** Caps the video track height; QUALITY_AUTO lets the engine pick. */
     default void setQuality(int quality) {
     }
+
+    /** Prefers audio in this language (a Track's language), for a new engine after a reconnect. */
+    default void setPreferredAudio(String language) {
+    }
 }

@@ -281,6 +281,15 @@ final class ExoEngine implements Engine, Player.Listener {
     }
 
     @Override
+    public void setPreferredAudio(String language) {
+        if (player == null || language == null || language.isEmpty()) {
+            return;
+        }
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setPreferredAudioLanguage(language).build());
+    }
+
+    @Override
     public boolean supportsQuality() {
         return player != null;
     }

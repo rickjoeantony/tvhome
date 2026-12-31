@@ -303,6 +303,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
     private int videoHeight;
     private int aspect;
     private int quality;
+    /** The audio language picked in Options and its channel's key, kept for reconnects to it. */
+    private String audioLanguage;
+    private String audioChannel;
     /** What OK does while the card shows: try again, open in VLC... */
     private Runnable pendingAction;
     /** An external player took the channel; coming back shows its card instead of tuning again. */
@@ -702,6 +705,9 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
         engine = exo;
         exo.setVolume(volume);
         exo.setQuality(quality);
+        if (current != null && current.key().equals(audioChannel)) {
+            exo.setPreferredAudio(audioLanguage);
+        }
         exo.start();
         if (engine != exo) {
             return; // setup failed synchronously and was handled
@@ -2649,6 +2655,8 @@ public final class IptvPlayerActivity extends Activity implements SurfaceHolder.
                         if (engine != null) {
                             int next = selectedAudio < 0 ? 0 : (shownAudio + 1) % audioTracks.size();
                             engine.selectTrack(Engine.AUDIO, audioTracks.get(next));
+                            audioLanguage = audioTracks.get(next).language;
+                            audioChannel = current.key();
                         }
                         refreshOptions();
                     }));
