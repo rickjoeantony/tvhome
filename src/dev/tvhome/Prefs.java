@@ -175,10 +175,13 @@ final class Prefs {
     /**
      * Channel numbers tuned from TV Home, newest first, each with when it was tuned
      * (System.currentTimeMillis(), 0 for tunes saved before times were kept). Stored as
-     * "755@1735300000000,453@...".
+     * "755@1735300000000,453@...". They are Airtel's, so none on other devices.
      */
     static Map<String, Long> recentChannelTimes(Context context) {
         Map<String, Long> recent = new LinkedHashMap<>();
+        if (!AirtelTv.isAirtelBox(context)) {
+            return recent;
+        }
         for (String item : getString(prefs(context), KEY_RECENT_CHANNELS, "").split(",")) {
             int at = item.indexOf('@');
             String number = at < 0 ? item : item.substring(0, at);

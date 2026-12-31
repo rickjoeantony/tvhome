@@ -39,10 +39,11 @@ final class TuneHistory {
         return AIRTEL + ChannelStore.normalize(number);
     }
 
-    /** The newest channel other than current (any channel when current is null), or null. */
+    /** The newest channel other than current (any channel when current is null), or null; Airtel's only on its box. */
     static String before(Context context, String current) {
+        boolean airtel = AirtelTv.isAirtelBox(context);
         for (String id : read(context)) {
-            if (!id.equals(current)) {
+            if (!id.equals(current) && (airtel || !id.startsWith(AIRTEL))) {
                 return id;
             }
         }
