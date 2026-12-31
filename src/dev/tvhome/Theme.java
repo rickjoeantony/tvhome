@@ -189,6 +189,11 @@ final class Theme {
         Prefs.setThemeId(context, id);
     }
 
+    /** The name shown: Airtel Red is Crimson off the Airtel box. */
+    String label(Context context) {
+        return id.equals("airtel-red") && !AirtelTv.isAirtelBox(context) ? "Crimson" : name;
+    }
+
     /**
      * The colour on fill that reads best: the theme's text or darkest background, pure white or
      * pure black, whichever has the highest contrast. Pastel accents and reds (Catppuccin,

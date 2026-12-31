@@ -580,7 +580,7 @@ final class SettingsDialog {
         rows.addView(previewCard(columns, tileWidth, tileHeight), previewParams);
 
         groupLabel(rows, "Theme");
-        link(rows, "Theme", null, theme.name, this::showThemes);
+        link(rows, "Theme", null, theme.label(activity), this::showThemes);
         int accent = Prefs.accentOverride(activity);
         row(rows, dot(theme.accent, 12), "Accent colour", null, valueWithChevron(accentName(accent)),
                 this::showAccents);
@@ -904,9 +904,9 @@ final class SettingsDialog {
 
         groupLabel(rows, "Assistant keys");
         link(rows, "Primary key", "Opens the assistant; default is the remote's voice key",
-                keyName(AgentPrefs.primaryKey(activity), true), () -> showKeyCapture(true));
+                keyName(activity, AgentPrefs.primaryKey(activity), true), () -> showKeyCapture(true));
         link(rows, "Secondary key", "Another remote key that opens the assistant",
-                keyName(AgentPrefs.secondaryKey(activity), false), () -> showKeyCapture(false));
+                keyName(activity, AgentPrefs.secondaryKey(activity), false), () -> showKeyCapture(false));
 
         groupLabel(rows, "Voice input");
         choiceRow(rows, "Speech recognizer", RECOGNIZER_NAMES,
@@ -1082,7 +1082,7 @@ final class SettingsDialog {
         hint.setPadding(px(16), px(6), px(16), px(12));
         rows.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
         int current = primary ? AgentPrefs.primaryKey(activity) : AgentPrefs.secondaryKey(activity);
-        rows.addView(line("Now: " + keyName(current, primary), 16, theme.textSecondary));
+        rows.addView(line("Now: " + keyName(activity, current, primary), 16, theme.textSecondary));
         if (primary && current != 0) {
             link(rows, "Reset primary key", "Use the voice assistant key again", "Default", () -> {
                 captureTarget = 0;
@@ -1238,7 +1238,7 @@ final class SettingsDialog {
     }
 
     /** Friendly name for a bound key code; 0 is the default voice key (primary) or None (secondary). */
-    private static String keyName(int keyCode, boolean primary) {
+    private static String keyName(Context context, int keyCode, boolean primary) {
         if (keyCode == 0) {
             return primary ? "Voice assistant" : "None";
         }
@@ -1246,7 +1246,8 @@ final class SettingsDialog {
         if (name.startsWith("KEYCODE_")) {
             name = name.substring("KEYCODE_".length());
         }
-        switch (name) {
+        // The BUTTON_ names are the Airtel remote's hotkeys; elsewhere they are plain "Button 2".
+        switch (name.startsWith("BUTTON_") && !AirtelTv.isAirtelBox(context) ? "" : name) {
             case "PROG_RED": return "Red";
             case "PROG_GREEN": return "Green";
             case "PROG_YELLOW": return "Yellow";
@@ -2203,14 +2204,18 @@ final class SettingsDialog {
         LinearLayout rows = page("TV channels", this::showChannelSources, toRail);
         String saved = ChannelBrowser.savedSourceId(activity);
         String current = ChannelBrowser.defaultSourceId(activity);
-        link(rows, "Default source", saved.equals(current) ? "Live TV and the channel browser open on this source"
+        boolean airtel = AirtelTv.isAirtelBox(activity);
+        link(rows, "Default source", current.isEmpty() && !airtel ? "Add a TV provider or an IPTV source below"
+                : saved.isEmpty() || saved.equals(current) ? "Live TV and the channel browser open on this source"
                 : defaultSourceGone(saved), ChannelBrowser.sourceName(activity, current), this::showDefaultSource);
         toggleRow(rows, "Auto-tune typed numbers", "Tunes 3 seconds after the last digit; Back cancels",
                 Prefs.autoTuneNumbers(activity), on -> Prefs.setAutoTuneNumbers(activity, on));
 
-        groupLabel(rows, "TV box");
-        link(rows, "Airtel TV", "Channels from the box's own Airtel subscription", "Built in",
-                this::showAirtelTvInfo);
+        if (airtel) {
+            groupLabel(rows, "TV box");
+            link(rows, "Airtel TV", "Channels from the box's own Airtel subscription", "Built in",
+                    this::showAirtelTvInfo);
+        }
 
         groupLabel(rows, "TV providers");
         View firstProvider = null;
@@ -2271,28 +2276,36 @@ final class SettingsDialog {
         }
     }
 
-    /** Why the saved default isn't used: Live TV and the channel browser fall back to Airtel TV. */
+    /**
+     * Why the saved default isn't used: Live TV and the channel browser fall back to Airtel TV, or
+     * off the Airtel box to the first usable source.
+     */
     private String defaultSourceGone(String saved) {
+        String current = ChannelBrowser.defaultSourceId(activity);
+        String used = AirtelTv.isAirtelBox(activity) ? ", so Airtel TV is used"
+                : current.isEmpty() ? ", and no other source is ready"
+                : ", so " + ChannelBrowser.sourceName(activity, current) + " is used";
         IptvSource source = IptvStore.source(activity, saved);
         if (source == null) {
-            return "The source you picked was removed, so Airtel TV is used";
+            return "The source you picked was removed" + used;
         }
         String name = ChannelBrowser.sourceName(activity, saved);
-        return name + (source.isProvider() && source.enabled ? " is signed out" : " is off") + ", so Airtel TV is used";
+        return name + (source.isProvider() && source.enabled ? " is signed out" : " is off") + used;
     }
 
-    /** Pick the source the channel browser opens on: Airtel TV, a signed-in provider or an IPTV source. */
+    /** Pick the source the channel browser opens on: Airtel TV (on its box), a signed-in provider or an IPTV source. */
     private void showDefaultSource() {
         LinearLayout rows = page("Default source", this::showDefaultSource, this::showChannelSources);
         String saved = ChannelBrowser.savedSourceId(activity);
         String current = ChannelBrowser.defaultSourceId(activity);
-        if (!saved.equals(current)) {
+        if (!saved.isEmpty() && !saved.equals(current)) {
             rows.addView(line(defaultSourceGone(saved) + ".", 14, theme.accentText));
         }
-        View checked = radioRow(rows, "Airtel TV", "Channels from the TV box", current.isEmpty(), () -> {
-            ChannelBrowser.saveSourceId(activity, "");
-            saved();
-        });
+        View checked = !AirtelTv.isAirtelBox(activity) ? null
+                : radioRow(rows, "Airtel TV", "Channels from the TV box", current.isEmpty(), () -> {
+                    ChannelBrowser.saveSourceId(activity, "");
+                    saved();
+                });
         boolean providerHeading = false;
         for (OttProvider p : OttProviders.ALL) {
             IptvSource source = IptvStore.providerSource(activity, p);
@@ -2325,6 +2338,11 @@ final class SettingsDialog {
                         saved();
                     });
             checked = source.id.equals(current) ? row : checked;
+        }
+        if (!providerHeading && !iptvHeading && !AirtelTv.isAirtelBox(activity)) {
+            rows.addView(line("No TV provider is signed in and no IPTV source is on yet.", 16, theme.text));
+            checked = link(rows, "Add source", "M3U playlist, Xtream Codes account or Stalker portal", "",
+                    this::showIptvAdd);
         }
         rows.addView(line("Live TV resumes the last channel played from this source, or opens the channel browser"
                 + " on it. Picking a source in the browser changes this too. Signed-out providers and IPTV sources"
@@ -4104,7 +4122,7 @@ final class SettingsDialog {
 
         LinearLayout footer = new LinearLayout(activity);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = text(option.name, 14, option.text, MEDIUM);
+        TextView name = text(option.label(activity), 14, option.text, MEDIUM);
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         footer.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1));

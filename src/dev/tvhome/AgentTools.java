@@ -1765,9 +1765,10 @@ final class AgentTools {
         String wanted = id.trim();
         List<String> ids = new ArrayList<>();
         for (Theme theme : Theme.all()) {
-            if (theme.id.equalsIgnoreCase(wanted) || theme.name.equalsIgnoreCase(wanted)) {
+            if (theme.id.equalsIgnoreCase(wanted) || theme.name.equalsIgnoreCase(wanted)
+                    || theme.label(context).equalsIgnoreCase(wanted)) {
                 Theme.setCurrent(context, theme.id);
-                return "TV Home's theme is now " + theme.name + ". It shows the next time TV Home comes to"
+                return "TV Home's theme is now " + theme.label(context) + ". It shows the next time TV Home comes to"
                         + " the front.";
             }
             ids.add(theme.id);
