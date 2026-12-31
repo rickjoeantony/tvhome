@@ -13,9 +13,11 @@ description: something is wrong: no picture or sound, live TV not loading, no in
   - Which app opens a link: `cmd package resolve-activity --brief -a android.intent.action.VIEW -d 'URL'`
   - Storage: `df -h /data`; memory: `cat /proc/meminfo | head -3`
 - No sound: check mute and volume above; the TV's own volume is separate (CEC volume control is off). TV Home mutes the box while you listen; if it stayed muted afterwards, set_volume mute false.
-- Live TV black or loading: check Wi-Fi, then tune again; Airtel streams over the internet (IPTV). A black screenshot alone means nothing: video always shows black.
+[airtel] - Live TV black or loading: check Wi-Fi, then tune again; Airtel streams over the internet (IPTV). A black screenshot alone means nothing: video always shows black.
+[other] - Live TV black or loading: check Wi-Fi, then tune again; every source streams over the internet. A black screenshot alone means nothing: video always shows black.
 - App frozen or stuck: press_key back, then home; if still stuck, adb_shell `am force-stop PKG` and open it again (this stops playback in it).
-- Remote dead but the box answers: Bluetooth list above; re-pair with adb_shell `am start -a technicolor.android.intent.action.REMOTE_PAIRING` only if the user wants. A voice key that stopped while other keys work usually needs the remote's batteries out and in.
+[airtel] - Remote dead but the box answers: Bluetooth list above; re-pair with adb_shell `am start -a technicolor.android.intent.action.REMOTE_PAIRING` only if the user wants. A voice key that stopped while other keys work usually needs the remote's batteries out and in.
+[other] - Remote dead but the box answers: Bluetooth list above; the user re-pairs it in the TV's Settings (Remotes & Accessories). A voice key that stopped while other keys work usually needs the remote's batteries out and in.
 - Your own tools: "screen control is off" means Settings > Accessibility > TV Home Assistant control; "local ADB is not ready" means TV Home Settings > Assistant > Setup > Permissions > Local ADB and Always allow on the TV's prompt; "shell tool off" means Settings > Assistant > Behaviour > Allow shell commands; a command refused as touching TV Home itself can be allowed with Settings > Assistant > Behaviour > Unrestricted mode (it then asks on screen).
 - Chooser popped up: a link without a package; press_key back and use open_url or `-p PKG`.
 - If two different fixes fail, say what you saw and suggest the user restart the app or the box themselves.

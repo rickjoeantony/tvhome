@@ -6,12 +6,14 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -109,9 +111,11 @@ final class AgentLoop {
             "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"One"
                     + " short question, e.g. Which profile, Ravi or Kids?\"}},\"required\":[\"question\"]}");
 
+    /** The TV PROMPT names on the Airtel box; device() names any other the same way. */
+    private static final String AIRTEL_BOX = "Airtel Xstream Android TV box (Android 14, 1920x1080";
     /** Follows "You are " and, when the user named the assistant, the name. */
     private static final String PROMPT = "the assistant built into TV Home, the launcher on"
-            + " this Airtel Xstream Android TV box (Android 14, 1920x1080, D-pad remote, no touch)."
+            + " this " + AIRTEL_BOX + ", D-pad remote, no touch)."
             + " People talk to you from across the room with the remote's voice button, in English,"
             + " Tamil or a mix. You control the TV with the tools.\n"
             + "- Chat, general questions, jokes, explanations, advice and follow-ups: answer in words"
@@ -1207,7 +1211,8 @@ final class AgentLoop {
         if (!name.equals(AgentPrefs.DEFAULT_NAME)) {
             prompt.append(name).append(", ");
         }
-        prompt.append(PROMPT).append(AgentPrefs.unrestricted(app) ? UNRESTRICTED : RESTRICTED);
+        prompt.append(AirtelTv.isAirtelBox(app) ? PROMPT : PROMPT.replace(AIRTEL_BOX, device()))
+                .append(AgentPrefs.unrestricted(app) ? UNRESTRICTED : RESTRICTED);
         String skillText = Skills.promptSection(app);
         if (!skillText.isEmpty()) {
             prompt.append("\n\n").append(skillText);
@@ -1222,6 +1227,16 @@ final class AgentLoop {
             prompt.append("\n\nUser's instructions:\n").append(custom);
         }
         return prompt.toString();
+    }
+
+    /** This device as AIRTEL_BOX reads: "Google Chromecast Android TV device (Android 12, 1920x1080". */
+    private String device() {
+        String model = Build.MODEL.toLowerCase(Locale.ROOT).startsWith(Build.MANUFACTURER.toLowerCase(Locale.ROOT))
+                ? Build.MODEL : Build.MANUFACTURER + " " + Build.MODEL;
+        DisplayMetrics screen = app.getResources().getDisplayMetrics();
+        return model + " Android TV device (Android " + Build.VERSION.RELEASE + ", "
+                + Math.max(screen.widthPixels, screen.heightPixels) + "x"
+                + Math.min(screen.widthPixels, screen.heightPixels);
     }
 
     /**
