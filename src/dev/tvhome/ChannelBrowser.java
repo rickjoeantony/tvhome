@@ -439,7 +439,7 @@ final class ChannelBrowser {
         return "";
     }
 
-    /** Display name of a source id: "Airtel TV" for "" ("No source" off the Airtel box), or the source's provider brand or label. */
+    /** Display name of a source id: "Airtel TV" for "" ("No source" elsewhere), or the source's provider brand or label. */
     static String sourceName(Context context, String id) {
         if (id == null || id.isEmpty()) {
             return noSourceName(context);

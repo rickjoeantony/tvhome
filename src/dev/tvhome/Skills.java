@@ -259,7 +259,7 @@ final class Skills {
         }
     }
 
-    /** A built-in text's lines for this device: AIRTEL_LINE ones on the Airtel box, OTHER_LINE ones elsewhere, unmarked ones on both. */
+    /** A built-in text for this device: AIRTEL_LINE lines on the Airtel box, OTHER_LINE ones elsewhere, the rest on both. */
     private static String forDevice(Context c, String text) {
         boolean airtel = AirtelTv.isAirtelBox(c);
         String mine = airtel ? AIRTEL_LINE : OTHER_LINE;
