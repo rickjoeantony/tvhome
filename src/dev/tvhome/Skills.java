@@ -40,6 +40,10 @@ final class Skills {
             "playback_and_volume", "settings_pages", "screen_navigation", "device_tasks",
             "troubleshooting", "tamil_requests", "live_facts", "power_and_sleep", "files_and_casting",
             "tv_home", "iptv"};
+    /** Built-in skills about Airtel's live TV, left out on other devices. */
+    private static final List<String> AIRTEL_SKILLS = Collections.singletonList("live_tv");
+    /** Built-in lines starting so are only for the Airtel box, or only for other devices (forDevice). */
+    private static final String AIRTEL_LINE = "[airtel] ", OTHER_LINE = "[other] ";
 
     /** One skill; immutable, so lists can be handed to any thread. */
     static final class Skill {
@@ -65,7 +69,7 @@ final class Skills {
     /** The core plus the skill index, for every system prompt; "" when the build has neither. */
     static synchronized String promptSection(Context c) {
         if (section == null) {
-            StringBuilder text = new StringBuilder(readRaw(c, "tv_skill"));
+            StringBuilder text = new StringBuilder(forDevice(c, readRaw(c, "tv_skill")));
             String index = index(c);
             if (!index.isEmpty()) {
                 text.append("\n\nSkills (load_skill with the name):\n").append(index);
@@ -91,7 +95,10 @@ final class Skills {
         if (all == null) {
             List<Skill> skills = new ArrayList<>();
             for (String name : BUILT_IN_NAMES) {
-                String text = readRaw(c, "skill_" + name);
+                if (AIRTEL_SKILLS.contains(name) && !AirtelTv.isAirtelBox(c)) {
+                    continue;
+                }
+                String text = forDevice(c, readRaw(c, "skill_" + name));
                 if (!text.isEmpty()) {
                     skills.add(parse(name, BUILT_IN, text));
                 }
@@ -250,6 +257,20 @@ final class Skills {
         } catch (IOException | Resources.NotFoundException e) {
             return "";
         }
+    }
+
+    /** A built-in text for this device: AIRTEL_LINE lines on the Airtel box, OTHER_LINE ones elsewhere, the rest on both. */
+    private static String forDevice(Context c, String text) {
+        boolean airtel = AirtelTv.isAirtelBox(c);
+        String mine = airtel ? AIRTEL_LINE : OTHER_LINE;
+        String theirs = airtel ? OTHER_LINE : AIRTEL_LINE;
+        List<String> lines = new ArrayList<>();
+        for (String line : text.split("\n", -1)) {
+            if (!line.startsWith(theirs)) {
+                lines.add(line.startsWith(mine) ? line.substring(mine.length()) : line);
+            }
+        }
+        return String.join("\n", lines).trim();
     }
 
     // --- Files -----------------------------------------------------------------------------------

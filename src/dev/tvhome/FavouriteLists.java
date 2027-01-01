@@ -110,18 +110,20 @@ final class FavouriteLists {
 
     /**
      * The items as channels, in order. An Airtel number missing from Airtel's list has no name or
-     * logo; IPTV channels of sources that are off, signed out, gone or still loading are left out.
-     * now looks Airtel channels up only in the list already in memory, never querying.
+     * logo; IPTV channels of sources that are off, signed out, gone or still loading are left out,
+     * as are Airtel numbers on other devices. now looks Airtel channels up only in the list already
+     * in memory, never querying.
      */
     static List<Channel> channels(Context context, List<String> items, boolean now) {
         List<Channel> channels = new ArrayList<>(items.size());
+        boolean airtel = AirtelTv.isAirtelBox(context);
         for (String item : items) {
             if (isKey(item)) {
                 IptvChannel channel = IptvStore.find(context, item);
                 if (channel != null && ChannelBrowser.usable(context, IptvStore.source(context, channel.sourceId))) {
                     channels.add(new Channel(channel));
                 }
-            } else {
+            } else if (airtel) {
                 Channel channel = now ? ChannelStore.peek(item) : ChannelStore.find(context, item);
                 channels.add(channel != null ? channel : new Channel(item, "", "", null));
             }
@@ -245,7 +247,7 @@ final class FavouriteLists {
     static synchronized String withLegacyAirtel(Context context, String favourites) {
         List<ChannelList> next = new ArrayList<>(all(context));
         ChannelList first = next.get(0);
-        List<String> items = FavouriteChannels.parseNumbers(favourites);
+        List<String> items = FavouriteChannels.parseNumbers(context, favourites);
         for (String item : first.items) {
             if (isKey(item)) {
                 items.add(item);

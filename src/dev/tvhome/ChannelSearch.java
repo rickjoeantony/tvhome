@@ -294,11 +294,14 @@ final class ChannelSearch {
         grid.setChannels(all, match >= 0 ? matches.get(match) : Math.max(0, indexOf(focused)));
         grid.setDimmedFrom(query.isEmpty() ? -1 : matches.size());
         grid.setMarked(match >= 0);
+        boolean none = source == null && !AirtelTv.isAirtelBox(activity); // no source at all yet
         if (!hasChannels) {
-            emptyView.setText(sourceName + " has no channels to search yet."
+            emptyView.setText(none ? "Add a channel source to search its channels: Menu, then Add a TV provider"
+                    + " or IPTV sources." : sourceName + " has no channels to search yet."
                     + (otherSources ? "\nSearch all sources, or pick another source with Menu." : ""));
         }
-        edit.setHint("Search " + (everywhere ? "all sources" : sourceName) + " by name or number");
+        edit.setHint(none ? "Search by name or number"
+                : "Search " + (everywhere ? "all sources" : sourceName) + " by name or number");
         emptyBox.setVisibility(hasChannels ? View.GONE : View.VISIBLE);
         widenButton.setVisibility(!hasChannels && otherSources ? View.VISIBLE : View.GONE);
         grid.setVisibility(hasChannels ? View.VISIBLE : View.GONE);

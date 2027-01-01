@@ -135,7 +135,9 @@ public class AgentService extends AccessibilityService {
         refreshBubble();
         Scheduler.rearm(this);
         VoiceInput.restoreMuteIfNeeded(this); // the process died while the mic had the TV muted
-        new Thread(this::inAirtelPlayer, "usage").start(); // the long first read, off the key path
+        if (AirtelTv.isAirtelBox(this)) {
+            new Thread(this::inAirtelPlayer, "usage").start(); // the long first read, off the key path
+        }
     }
 
     @Override
@@ -232,8 +234,9 @@ public class AgentService extends AccessibilityService {
         if (code == KeyEvent.KEYCODE_BACK && !typed && backStopsReply(event)) {
             return true;
         }
-        // Our own BACK (performGlobalAction) comes from the virtual keyboard, so it passes.
-        if (!typed && airtelPlayerKey(event)) {
+        // Our own BACK (performGlobalAction) comes from the virtual keyboard, so it passes. Without
+        // Airtel's player there is nothing to watch, and no usage events are read.
+        if (!typed && AirtelTv.isAirtelBox(this) && airtelPlayerKey(event)) {
             return true;
         }
         // press_key's `input keyevent ...` comes from the virtual keyboard and goes to the app. A

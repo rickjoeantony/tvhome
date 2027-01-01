@@ -77,7 +77,8 @@ import java.util.function.IntConsumer;
  * genres. An IPTV source's are its recent channels, All and its groups in playlist order (the
  * first MAX_GROUP_CHIPS as chips, the rest behind More groups). OK plays an IPTV channel and
  * leaves the browser open behind the player; OK on an Airtel channel tunes it and closes. An
- * empty list says why and offers what to do.
+ * empty list says why and offers what to do. Off the Airtel box there is no Airtel TV: the
+ * browser opens on the default source, or without one on a list that leads to adding one.
  */
 final class ChannelBrowser {
 
@@ -238,9 +239,9 @@ final class ChannelBrowser {
         clock24h = Prefs.clock24h(activity);
         autoTune = Prefs.autoTuneNumbers(activity);
         sources = enabledSources();
-        String saved = savedSourceId(activity);
+        String startId = defaultSourceId(activity);
         for (IptvSource candidate : sources) {
-            if (candidate.id.equals(saved)) {
+            if (candidate.id.equals(startId)) {
                 source = candidate;
             }
         }
@@ -418,31 +419,46 @@ final class ChannelBrowser {
         browserPrefs(context).edit().putString(KEY_SOURCE, id == null ? "" : id).apply();
     }
 
-    /** The saved source id when it is usable, else "" (Airtel TV). */
+    /**
+     * The saved source id when it is usable, else "" (Airtel TV). Without Airtel TV, the first
+     * usable source stands in, and "" means there is none.
+     */
     static String defaultSourceId(Context context) {
         String saved = savedSourceId(context);
-        if (saved.isEmpty()) {
+        if (!saved.isEmpty() && usable(context, IptvStore.source(context, saved))) {
+            return saved;
+        }
+        if (AirtelTv.isAirtelBox(context)) {
             return "";
         }
-        return usable(context, IptvStore.source(context, saved)) ? saved : "";
+        for (IptvSource candidate : IptvStore.sources(context)) {
+            if (usable(context, candidate)) {
+                return candidate.id;
+            }
+        }
+        return "";
     }
 
-    /** Display name of a source id: "Airtel TV" for "", or the source's provider brand or label. */
+    /** Display name of a source id: "Airtel TV" for "" ("No source" elsewhere), or the source's provider brand or label. */
     static String sourceName(Context context, String id) {
         if (id == null || id.isEmpty()) {
-            return "Airtel TV";
+            return noSourceName(context);
         }
         IptvSource source = IptvStore.source(context, id);
         if (source == null) {
-            return "Airtel TV";
+            return noSourceName(context);
         }
         OttProvider provider = OttProviders.get(source.type);
         return provider != null ? provider.brand() : source.label();
     }
 
+    private static String noSourceName(Context context) {
+        return AirtelTv.isAirtelBox(context) ? "Airtel TV" : "No source";
+    }
+
     private String sourceName() {
         if (source == null) {
-            return "Airtel TV";
+            return noSourceName(activity);
         }
         OttProvider provider = OttProviders.get(source.type);
         return provider != null ? provider.brand() : source.label();
@@ -452,6 +468,9 @@ final class ChannelBrowser {
     private String sourceStatus() {
         if (source != null) {
             return IptvStore.status(activity, source.id);
+        }
+        if (!AirtelTv.isAirtelBox(activity)) {
+            return "None added yet";
         }
         int count = ChannelStore.all(activity).size();
         return count == 0 ? "No channels on this box yet" : count + (count == 1 ? " channel" : " channels");
@@ -464,20 +483,23 @@ final class ChannelBrowser {
     }
 
     /**
-     * Airtel TV, signed-in TV providers and IPTV sources first; then refreshing the one shown,
-     * adding a TV provider (every signed-out one in a single row) and managing IPTV sources.
+     * Airtel TV (on its box), signed-in TV providers and IPTV sources first; then refreshing the
+     * one shown, adding a TV provider (every signed-out one in a single row) and managing IPTV sources.
      */
     private void showSourcePicker() {
         List<String> sections = new ArrayList<>();
         List<String> labels = new ArrayList<>();
         List<String> details = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
-        int checked = 0;
-        sections.add(null);
-        labels.add("Airtel TV");
-        int airtel = ChannelStore.all(activity).size();
-        details.add(airtel == 0 ? "No channels on this box yet" : airtel + (airtel == 1 ? " channel" : " channels"));
-        actions.add(() -> pickSource(null));
+        int checked = -1;
+        if (AirtelTv.isAirtelBox(activity)) {
+            checked = 0;
+            sections.add(null);
+            labels.add("Airtel TV");
+            int airtel = ChannelStore.all(activity).size();
+            details.add(airtel == 0 ? "No channels on this box yet" : airtel + (airtel == 1 ? " channel" : " channels"));
+            actions.add(() -> pickSource(null));
+        }
         List<String> signedOut = new ArrayList<>();
         boolean firstProvider = true;
         for (OttProvider p : OttProviders.ALL) {
@@ -537,6 +559,17 @@ final class ChannelBrowser {
         return TextUtils.join(", ", names.subList(0, names.size() - 1)) + " or " + names.get(names.size() - 1);
     }
 
+    /** What shows when the source shown goes: null (Airtel TV) on its box, else the default source or null. */
+    private IptvSource fallbackSource() {
+        String id = AirtelTv.isAirtelBox(activity) ? "" : defaultSourceId(activity);
+        for (IptvSource candidate : sources) {
+            if (candidate.id.equals(id)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     /** Shows and saves the source with this id (null for Airtel TV), unless it went away meanwhile. */
     private void pickSource(String id) {
         IptvSource next = id == null ? null : IptvStore.source(activity, id);
@@ -581,9 +614,10 @@ final class ChannelBrowser {
                 }
             }
             if (now == null) {
-                // Deleted, turned off or signed out: Airtel TV for now. The saved choice stays, and
-                // defaultSourceId already passes over a source that isn't usable.
-                setSource(null);
+                // Deleted, turned off or signed out: Airtel TV for now (elsewhere the default source,
+                // if any). The saved choice stays, and defaultSourceId already passes over a source
+                // that isn't usable.
+                setSource(fallbackSource());
                 if (inBody) {
                     refocusBody();
                 }
@@ -591,6 +625,12 @@ final class ChannelBrowser {
             }
             source = now;
             search.setSource(now, sourceName());
+        } else if (fallbackSource() != null) {
+            setSource(fallbackSource()); // a first source added or signed in while none was shown
+            if (inBody) {
+                refocusBody();
+            }
+            return;
         }
         Tab was = strip.get(genre);
         showTitle();
@@ -985,6 +1025,12 @@ final class ChannelBrowser {
             showEmpty(R.drawable.ic_channels, "Nothing watched yet",
                     "Channels you watch from " + (source == null ? "TV Home" : name) + " show up here, newest first.",
                     "Browse all channels", this::showAllChannels, null, null);
+        } else if (source == null && !AirtelTv.isAirtelBox(activity)) {
+            showEmpty(R.drawable.ic_add, "No channel source yet",
+                    "Add an M3U playlist, Xtream Codes account or Stalker portal, or sign in to a TV"
+                            + " provider such as SunNXT, JioTV, Tata Play, ZEE5 or JioHotstar.",
+                    "Add source", () -> SettingsDialog.openIptvSources(activity, this::settingsChanged),
+                    "Add a TV provider", () -> SettingsDialog.openTvProviders(activity, this::settingsChanged));
         } else if (source == null) {
             showEmpty(R.drawable.ic_channels, "No Airtel channels yet",
                     "Airtel lists its channels once its Live TV app has run on this box, and TV Home"

@@ -27,6 +27,9 @@ import android.view.accessibility.AccessibilityEvent;
  * It is an accessibility service only because Android lets a bound accessibility service start
  * activities from the background; it asks for no events and reads nothing on screen.
  *
+ * Nothing here is Airtel's: on another device (Google TV, a Mi Box) whose own launcher stays the
+ * default home, a Home press lands on that launcher and TV Home comes back over it the same way.
+ *
  * Enable over adb:
  *   settings put secure enabled_accessibility_services dev.tvhome/.HomeKeyService
  *   settings put secure accessibility_enabled 1

@@ -314,6 +314,9 @@ final class ChannelStore {
      * null when Airtel publishes no programmes or they can't be read.
      */
     static String nowShowing(Context context, String number) {
+        if (!AirtelTv.isAirtelBox(context)) {
+            return null;
+        }
         String wanted = normalize(number);
         long channelId = -1;
         String[] channelColumns = {TvContract.Channels._ID, TvContract.Channels.COLUMN_DISPLAY_NUMBER};
@@ -412,6 +415,9 @@ final class ChannelStore {
 
     private static List<Channel> query(Context context) {
         List<Channel> loaded = new ArrayList<>();
+        if (!AirtelTv.isAirtelBox(context)) {
+            return loaded; // no Airtel TV, so no channels, ranges or genres from it
+        }
         String[] projection = {TvContract.Channels.COLUMN_DISPLAY_NUMBER,
                 TvContract.Channels.COLUMN_DISPLAY_NAME, TvContract.Channels.COLUMN_BROADCAST_GENRE,
                 TvContract.Channels.COLUMN_APP_LINK_ICON_URI};

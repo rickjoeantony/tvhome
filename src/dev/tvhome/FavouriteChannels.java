@@ -52,13 +52,14 @@ final class FavouriteChannels {
 
     /** The favourites saved before lists: comma-joined numbers, or the default four when never changed. */
     static List<String> legacyNumbers(Context context) {
-        return parseNumbers(Prefs.getString(context.getSharedPreferences("channels", Context.MODE_PRIVATE), KEY, null));
+        return parseNumbers(context,
+                Prefs.getString(context.getSharedPreferences("channels", Context.MODE_PRIVATE), KEY, null));
     }
 
-    /** "755,759" as saved before lists; null, never saved, is the default four. */
-    static List<String> parseNumbers(String saved) {
+    /** "755,759" as saved before lists; null, never saved, is the default four on the Airtel box and none elsewhere. */
+    static List<String> parseNumbers(Context context, String saved) {
         if (saved == null) {
-            return new ArrayList<>(DEFAULT);
+            return AirtelTv.isAirtelBox(context) ? new ArrayList<>(DEFAULT) : new ArrayList<>();
         }
         List<String> numbers = new ArrayList<>();
         for (String number : saved.split(",")) {

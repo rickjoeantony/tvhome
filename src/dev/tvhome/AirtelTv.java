@@ -5,6 +5,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.widget.Toast;
 
 import java.util.HashMap;
@@ -28,7 +29,26 @@ final class AirtelTv {
     /** Airtel's own default channel (defaultChannelLcn), until something is tuned from TV Home. */
     private static final String DEFAULT_CHANNEL = "100";
 
+    private static volatile Boolean airtelBox;
+
     private AirtelTv() {
+    }
+
+    /**
+     * Whether this is an Airtel Xstream box: com.airtel.tv installed and enabled. Elsewhere (JioSTB,
+     * Chromecast, Mi Box...) everything Airtel is left out. Read once per process.
+     */
+    static boolean isAirtelBox(Context context) {
+        Boolean box = airtelBox;
+        if (box == null) {
+            try {
+                box = context.getPackageManager().getApplicationInfo(PACKAGE, 0).enabled;
+            } catch (PackageManager.NameNotFoundException e) {
+                box = false;
+            }
+            airtelBox = box;
+        }
+        return box;
     }
 
     /**

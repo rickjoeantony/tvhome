@@ -51,7 +51,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Home screen for the Airtel Xstream IPTV box.
+ * Home screen for the Airtel Xstream IPTV box; on other Android TV devices the same without the
+ * Airtel parts (AirtelTv.isAirtelBox).
  *
  * Live TV stays in com.airtel.tv (IPTV tuner input, player and Verimatrix DRM); this launcher only opens
  * it through the same DeepLinkURL extra the box's own Live TV and Guide remote keys use
@@ -893,8 +894,9 @@ public class HomeActivity extends Activity {
         // the last channel tuned from TV Home; its name comes from ChannelStore once Airtel has
         // synced the list. Before anything was tuned it would be Airtel's default. On an IPTV or
         // provider source it resumes the last channel played from that source, or opens the
-        // channel browser (on that source) when none was. All of it is in the key, so returning
-        // from a tune rebuilds the row once.
+        // channel browser (on that source) when none was. Off the Airtel box with no source, it
+        // opens Settings at TV channels to add one. All of it is in the key, so returning from a
+        // tune rebuilds the row once.
         String sourceId = ChannelBrowser.defaultSourceId(this);
         IptvChannel lastIptv = sourceId.isEmpty() ? null : lastPlayed(this, sourceId);
         String[] live = liveLines(this, sourceId, lastIptv);
@@ -913,7 +915,12 @@ public class HomeActivity extends Activity {
 
         List<View> tiles = new ArrayList<>();
         Runnable watch;
-        if (sourceId.isEmpty()) {
+        if (sourceId.isEmpty() && !AirtelTv.isAirtelBox(this)) {
+            watch = () -> {
+                dismissTips();
+                SettingsDialog.openIptvSources(this, this::recreateKeepingFocus);
+            };
+        } else if (sourceId.isEmpty()) {
             watch = () -> AirtelTv.openLiveTv(this);
         } else if (lastIptv != null) {
             watch = () -> IptvPlayer.play(this, lastIptv);
@@ -1128,6 +1135,9 @@ public class HomeActivity extends Activity {
      * the channel it resumes; Settings' Appearance preview shows the same.
      */
     static String[] liveLines(Context context, String sourceId, IptvChannel lastIptv) {
+        if (sourceId.isEmpty() && !AirtelTv.isAirtelBox(context)) {
+            return new String[]{"No channel source yet", "Press OK to add a playlist or sign in to a TV provider"};
+        }
         if (sourceId.isEmpty()) {
             String detail = "Watch now";
             if (!Prefs.recentChannels(context).isEmpty()) {
@@ -1263,6 +1273,10 @@ public class HomeActivity extends Activity {
             return;
         }
         String sourceId = ChannelBrowser.defaultSourceId(this);
+        if (sourceId.isEmpty() && !AirtelTv.isAirtelBox(this)) {
+            Toast.makeText(this, "Add a channel source first: Settings > TV channels", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (sourceId.isEmpty()) {
             AirtelTv.tune(this, ChannelStore.normalize(number)); // "0755" -> "755"
             return;

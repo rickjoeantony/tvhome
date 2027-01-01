@@ -80,6 +80,19 @@
             </intent-filter>
         </activity>
 
+        <!-- TV Home in the device's own apps list (Google TV and other launchers). An alias, so
+             HomeActivity's HOME filter stays alone and its one singleTask instance is reused. -->
+        <activity-alias
+            android:name=".Launcher"
+            android:targetActivity=".HomeActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- Own task, so it opens over the app you are watching and the agent's keys reach that app
              once it closes. -->
         <activity

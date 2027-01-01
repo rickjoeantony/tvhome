@@ -164,9 +164,14 @@ final class AgentTools {
         List<String> settingsPages = new ArrayList<>(SETTINGS.keySet());
         settingsPages.add("app_details");
         settingsPages.add("tvhome");
+        // Off the Airtel box, channels are the IPTV and provider sources' and there is no Airtel
+        // guide or box manual.
+        boolean airtel = AirtelTv.isAirtelBox(context);
         List<String> themes = new ArrayList<>();
         for (Theme theme : Theme.all()) {
-            themes.add(theme.id);
+            // Airtel Red goes by its label elsewhere; setTheme finds it by that too.
+            themes.add(airtel || !theme.id.equals("airtel-red") ? theme.id
+                    : theme.label(context).toLowerCase(Locale.ROOT));
         }
         List<LlmClient.Tool> tools = new ArrayList<>();
         tools.add(tool("get_screen", "Reads the TV screen: the app in front, the focused element, and a"
@@ -224,29 +229,38 @@ final class AgentTools {
                 required("url"),
                 "url", param("string", "e.g. https://www.youtube.com/watch?v=... or example.com")));
         tools.add(tool("search_in_app", "Searches inside an app, e.g. app \"YouTube\", query \"lofi"
-                        + " music\". Direct for YouTube, Hotstar and Airtel Xstream. Other apps may only"
-                        + " open; then find their search screen and use type_text with submit.",
+                        + " music\". Direct for YouTube, Hotstar" + (airtel ? " and Airtel Xstream" : "")
+                        + ". Other apps may only open; then find their search screen and use type_text with"
+                        + " submit.",
                 required("app", "query"),
                 "app", param("string", "App name or package."),
                 "query", param("string", "What to search for.")));
-        tools.add(tool("tune_channel", "Tunes Airtel live TV to a channel by number or name (best"
+        tools.add(tool("tune_channel", airtel ? "Tunes Airtel live TV to a channel by number or name (best"
                         + " match). Live TV plays only in the Airtel TV app; this opens it. A name Airtel"
                         + " doesn't have is looked up in the user's IPTV sources and played from there. With"
-                        + " source or key it plays an IPTV channel in TV Home's player (or VLC or Kodi).",
+                        + " source or key it plays an IPTV channel in TV Home's player (or VLC or Kodi)."
+                        : "Plays a live TV channel from the user's IPTV sources and TV providers in TV Home's"
+                        + " player (or VLC or Kodi): by key from list_channels, by number (the default"
+                        + " source's numbers, as typed on Home) or by name (best match in every source).",
                 required(),
                 "number", param("string", "Channel number, e.g. \"105\"."),
                 "name", param("string", "Channel name if the number is unknown, e.g. \"Star Sports 1\"."),
-                "source", param("string", "airtel (default), an IPTV source's name or id, or all for"
-                        + " every IPTV source."),
+                "source", param("string", airtel ? "airtel (default), an IPTV source's name or id, or all for"
+                        + " every IPTV source." : "An IPTV source's or TV provider's name or id, or all."
+                        + " Default: the default source for a number, every source for a name."),
                 "key", param("string", "An IPTV channel's key from list_channels; plays exactly that one.")));
-        tools.add(tool("list_channels", "Lists live TV channels: Airtel's as \"number name [genre]\", or with"
-                        + " source the user's IPTV channels as \"name · number · group · source · key\".",
+        tools.add(tool("list_channels", airtel ? "Lists live TV channels: Airtel's as \"number name [genre]\", or with"
+                        + " source the user's IPTV channels as \"name · number · group · source · key\"."
+                        : "Lists the user's IPTV and TV provider channels as \"name · number · group ·"
+                        + " source · key\".",
                 required(),
                 "query", param("string", "Words to match in number, name or genre. Optional."),
                 "genre", param("string", "A genre such as News, Entertainment, Movies, Sports, Kids,"
                         + " Music, Regional, Devotional. Optional."),
-                "source", param("string", "airtel (default), an IPTV source's name or id from"
-                        + " list_iptv_sources, or all for Airtel and every IPTV source."),
+                "source", param("string", airtel ? "airtel (default), an IPTV source's name or id from"
+                        + " list_iptv_sources, or all for Airtel and every IPTV source."
+                        : "An IPTV source's or TV provider's name or id from list_iptv_sources, or all"
+                        + " (default)."),
                 "group", param("string", "IPTV group (category), e.g. Tamil or Sports. Optional."),
                 "limit", param("integer", "Most channels to list, 1 to 200. Default 40.")));
         tools.add(tool("list_iptv_sources", "Lists the user's IPTV sources (M3U playlists, Xtream Codes"
@@ -259,16 +273,18 @@ final class AgentTools {
                         + " how many channels it has or why it failed. Can take a minute.",
                 required(),
                 "source", param("string", "Source name or id. Default: every enabled source.")));
-        tools.add(tool("open_guide", "Opens the Airtel TV programme guide (what is on each channel).",
-                required()));
+        if (airtel) {
+            tools.add(tool("open_guide", "Opens the Airtel TV programme guide (what is on each channel).",
+                    required()));
+        }
         tools.add(tool("set_volume", "Sets the TV box's media volume to a level, changes it by delta, or"
                         + " mutes or unmutes it.",
                 required(),
                 "level", param("integer", "Volume 0 to 100 (percent)."),
                 "delta", param("integer", "Change in percent points, e.g. 10 or -20."),
                 "mute", param("boolean", "true mutes, false unmutes.")));
-        tools.add(tool("media_control", "Controls the video or music playing in apps such as YouTube;"
-                        + " Airtel live TV ignores it (use channel keys there).",
+        tools.add(tool("media_control", "Controls the video or music playing in apps such as YouTube"
+                        + (airtel ? "; Airtel live TV ignores it (use channel keys there)." : "."),
                 required("action"),
                 "action", param("string", "What to do.", MEDIA_ACTIONS)));
         tools.add(tool("open_settings", "Opens a system settings screen. tvhome opens TV Home's own"
@@ -305,8 +321,8 @@ final class AgentTools {
                 "gone", param("boolean", "Wait for the text to disappear instead. Default false."),
                 "app", param("string", "App name or package to wait for."),
                 "timeout_s", param("integer", "1 to 30. Default 8.")));
-        tools.add(tool("now_playing", "Says what is playing: the Airtel channel and programme, or the app,"
-                        + " title and state of other media, and the volume.",
+        tools.add(tool("now_playing", "Says what is playing: the " + (airtel ? "Airtel" : "TV Home player's")
+                        + " channel and programme, or the app, title and state of other media, and the volume.",
                 required()));
         tools.add(tool("schedule", "Schedules a sleep timer (the box goes to standby and the TV turns off),"
                         + " a spoken reminder, or a request to run later, e.g. at 21:00 \"put on Sun News\"."
@@ -327,13 +343,15 @@ final class AgentTools {
         tools.add(tool("set_theme", "Changes TV Home's colour theme. It shows when TV Home next opens.",
                 required("id"),
                 "id", param("string", "Theme id.", themes.toArray(new String[0]))));
-        tools.add(tool("read_tv_manual", "Reads the long manual of this TV box: every remote key layout,"
-                        + " app intents and deep links, Airtel links, settings screens, package names,"
-                        + " troubleshooting. Use it for details your skills don't cover."
-                        + " Without section it lists the sections. It was written for adb from a laptop:"
-                        + " run its \"adb shell X\" commands with adb_shell as X.",
-                required(),
-                "section", param("string", "A heading or its number, e.g. \"5.3\" or \"Deep links\".")));
+        if (airtel) { // the manual is the Airtel box's
+            tools.add(tool("read_tv_manual", "Reads the long manual of this TV box: every remote key layout,"
+                            + " app intents and deep links, Airtel links, settings screens, package names,"
+                            + " troubleshooting. Use it for details your skills don't cover."
+                            + " Without section it lists the sections. It was written for adb from a laptop:"
+                            + " run its \"adb shell X\" commands with adb_shell as X.",
+                    required(),
+                    "section", param("string", "A heading or its number, e.g. \"5.3\" or \"Deep links\".")));
+        }
         tools.add(tool("load_skill", "Loads one of your skills, listed under Skills in your instructions:"
                         + " the steps and facts for that kind of request.",
                 required("name"),
@@ -377,6 +395,9 @@ final class AgentTools {
     }
 
     private String execute(String name, JSONObject args, LlmClient.Message result) throws Exception {
+        if ((name.equals("open_guide") || name.equals("read_tv_manual")) && !AirtelTv.isAirtelBox(context)) {
+            return "Error: no tool named " + name; // not offered off the Airtel box
+        }
         switch (name) {
             case "get_screen":
                 return getScreen(args.optBoolean("screenshot"), args.optBoolean("bounds"), result);
@@ -1002,6 +1023,11 @@ final class AgentTools {
         if (!source.isEmpty() && !source.equalsIgnoreCase("airtel")) {
             return tuneIptv(source, number, name);
         }
+        if (!AirtelTv.isAirtelBox(context)) {
+            // No Airtel TV: a number is the default source's, as digits on Home are; a name, any source's.
+            String home = ChannelBrowser.defaultSourceId(context);
+            return tuneIptv(number.isEmpty() || home.isEmpty() ? "all" : home, number, name);
+        }
         Channel channel;
         String others = "";
         if (!number.isEmpty()) {
@@ -1043,6 +1069,10 @@ final class AgentTools {
     }
 
     private String listChannels(String query, String genre, String source, String group, int limit) {
+        if (!AirtelTv.isAirtelBox(context)) {
+            return listIptv(source.isEmpty() || source.equalsIgnoreCase("airtel") ? "all" : source, query,
+                    group.isEmpty() ? genre : group, limit);
+        }
         if (source.isEmpty() || source.equalsIgnoreCase("airtel")) {
             return listAirtel(query, genre, limit);
         }
@@ -1765,9 +1795,10 @@ final class AgentTools {
         String wanted = id.trim();
         List<String> ids = new ArrayList<>();
         for (Theme theme : Theme.all()) {
-            if (theme.id.equalsIgnoreCase(wanted) || theme.name.equalsIgnoreCase(wanted)) {
+            if (theme.id.equalsIgnoreCase(wanted) || theme.name.equalsIgnoreCase(wanted)
+                    || theme.label(context).equalsIgnoreCase(wanted)) {
                 Theme.setCurrent(context, theme.id);
-                return "TV Home's theme is now " + theme.name + ". It shows the next time TV Home comes to"
+                return "TV Home's theme is now " + theme.label(context) + ". It shows the next time TV Home comes to"
                         + " the front.";
             }
             ids.add(theme.id);

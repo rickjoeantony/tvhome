@@ -43,6 +43,11 @@ final class QuickCommands {
         default String iptvSource(String sourceId) {
             return "IPTV";
         }
+
+        /** Whether there is a programme guide to open: Airtel's, on its box only. */
+        default boolean guide() {
+            return true;
+        }
     }
 
     /** The tool calls for a request and what to say when they all succeed. */
@@ -159,7 +164,19 @@ final class QuickCommands {
         return new Catalog() {
             @Override
             public Map<String, String> channels() {
-                return AirtelTv.channelNames(app);
+                if (AirtelTv.isAirtelBox(app)) {
+                    return AirtelTv.channelNames(app);
+                }
+                // Elsewhere the default source's, whose numbers tune_channel and digits on Home use.
+                Map<String, String> names = new HashMap<>();
+                String id = ChannelBrowser.defaultSourceId(app);
+                for (IptvChannel channel : id.isEmpty() ? Collections.<IptvChannel>emptyList()
+                        : IptvStore.channels(app, id)) {
+                    if (!channel.number.isEmpty()) {
+                        names.putIfAbsent(ChannelStore.normalize(channel.number), channel.name);
+                    }
+                }
+                return names;
             }
 
             @Override
@@ -192,6 +209,11 @@ final class QuickCommands {
                 IptvSource source = IptvStore.source(app, sourceId);
                 return source == null ? "IPTV" : AgentTools.sourceName(source);
             }
+
+            @Override
+            public boolean guide() {
+                return AirtelTv.isAirtelBox(app);
+            }
         };
     }
 
@@ -221,6 +243,9 @@ final class QuickCommands {
         }
         for (int i = 0; i < FIXED.length; i++) {
             if (FIXED_PATTERNS[i].matcher(text).matches()) {
+                if ("open_guide".equals(FIXED[i][1]) && !catalog.guide()) {
+                    return null; // no guide to open: the model answers
+                }
                 if ("media_control".equals(FIXED[i][1]) && catalog.foreground().startsWith(AIRTEL_TV)) {
                     // Airtel's live player has no media session: media keys do nothing there.
                     switch (FIXED[i][3]) {
@@ -343,8 +368,9 @@ final class QuickCommands {
 
     /**
      * An IPTV channel named exactly as spoken (the HD twin unless the user said SD), when no Airtel
-     * channel name has the words in it: Airtel comes first, and among a playlist's thousands of names
-     * only an equal one is sure enough. Not without Airtel's list, which can't say Airtel lacks it.
+     * channel name (elsewhere the default source's) has the words in it: Airtel comes first, and
+     * among a playlist's thousands of names only an equal one is sure enough. Not without Airtel's
+     * list, which can't say Airtel lacks it.
      */
     private static Match iptv(String spoken, Catalog catalog) {
         String wanted = channelKey(spoken);
