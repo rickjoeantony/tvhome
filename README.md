@@ -1,6 +1,6 @@
 # TV Home
 
-TV Home is a custom Android TV home screen for the Airtel Xstream box. It is written in plain Java with Android framework Views and no Gradle; its one library is Media3 ExoPlayer, which plays the built-in player's IPTV and DRM streams. It replaces Airtel's home with rows for live TV, recent channels and apps, adds a channel browser for Airtel TV, your own IPTV playlists and the TV provider subscriptions you already pay for, and puts a voice assistant on the remote's mic button that can tune channels, open apps and work the TV for you.
+TV Home is a custom Android TV home screen, made for the Airtel Xstream box and, since 2.3, usable on other Android TV and Google TV devices. It is written in plain Java with Android framework Views and no Gradle; its one library is Media3 ExoPlayer, which plays the built-in player's IPTV and DRM streams. It replaces Airtel's home with rows for live TV, recent channels and apps, adds a channel browser for Airtel TV, your own IPTV playlists and the TV provider subscriptions you already pay for, and puts a voice assistant on the remote's mic button that can tune channels, open apps and work the TV for you.
 
 ![TV Home home screen](media/home.png)
 
@@ -26,6 +26,12 @@ The clip is also stored here: [media/peak-customization-edit.mp4](media/peak-cus
 | Player guide and catch-up | Settings |
 | ![Settings, TV channels](media/settings-channels.png) | |
 | Settings > TV channels | |
+
+## What's new in 2.3
+
+- Runs on other Android TV and Google TV devices (JioSTB, Chromecast with Google TV, Mi Box and other boxes), not only the Airtel Xstream box. TV Home checks for Airtel's TV app (`com.airtel.tv`): without it, Airtel TV, its channels, range tabs, guide and preset favourites are left out, and Live TV, typed numbers, search and the assistant use your IPTV sources and TV providers. With no source yet, Home and the channel browser lead to adding one. Nothing changes on the Airtel box.
+- TV Home appears in the device's apps list, so it can be opened without being the home app.
+- The audio language picked in the player's Options stays when the stream reconnects.
 
 ## What's new in 2.2.1
 
@@ -71,15 +77,16 @@ From [issue #2](https://github.com/rickjoeantony/tvhome/issues/2), a better chan
 
 ## Requirements
 
-- An Android TV box with Android 8.0 or newer. TV Home is built and tested on the Airtel Xstream box (Android 14, 1920x1080 at 320 dpi) and on a matching emulator.
-- Airtel's Xstream TV app (`com.airtel.tv`) installed and enabled. Airtel's live TV, its tuner and the channel list live in that app; never disable or uninstall it. TV Home stays in front without disabling anything.
+- An Android TV or Google TV device with Android 8.0 or newer. TV Home is built and tested on the Airtel Xstream box (Android 14, 1920x1080 at 320 dpi) and on an emulator; other devices are untested.
+- On the Airtel Xstream box: Airtel's Xstream TV app (`com.airtel.tv`) installed and enabled. Airtel's live TV, its tuner and the channel list live in that app; never disable or uninstall it, or TV Home treats the box as another device and hides Airtel TV. TV Home stays in front without disabling anything.
+- On other devices: an IPTV playlist or a TV provider subscription for live TV.
 - A computer with `adb` to install it and grant its permissions.
 - To build: JDK 11 or newer, the Android SDK with build-tools 36.1.0 and platform android-35, `curl`, `unzip` and `sha256sum`.
 
 ## Download
 
-- [TV Home 2.2.1 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.2.1/TV-Home-2.2.1.apk)
-- [TV Home 2.2.1 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.2.1/TV-Home-2.2.1-source.zip)
+- [TV Home 2.3 APK](https://github.com/rickjoeantony/tvhome/releases/download/v2.3/TV-Home-2.3.apk)
+- [TV Home 2.3 source ZIP](https://github.com/rickjoeantony/tvhome/releases/download/v2.3/TV-Home-2.3-source.zip)
 
 ## Install
 
@@ -88,7 +95,7 @@ Turn on network debugging in the box's Developer options, then connect from the 
 ```sh
 export ANDROID_SERIAL=BOX_IP:5555
 adb connect "$ANDROID_SERIAL"
-adb install -r TV-Home-2.2.1.apk
+adb install -r TV-Home-2.3.apk
 ```
 
 Grant what it uses. Without these TV Home still opens apps and channels, but channel names, custom wallpapers, the Continue row's apps and the assistant's voice and settings stay off:
@@ -111,7 +118,7 @@ adb shell cmd role add-role-holder --user 0 android.app.role.ASSISTANT dev.tvhom
 adb shell am start -n dev.tvhome/.HomeActivity
 ```
 
-With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.2.1.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled.
+With `ANDROID_SERIAL` set, `tools/assistant-setup.sh TV-Home-2.3.apk` does the install, grants, accessibility services and assistant role in one go, keeping services that are already on; `tools/assistant-setup.sh --restore-google` gives the mic button back to Google Assistant. Airtel's home keeps a higher priority for the Home intent, so the Home key helper is what brings TV Home back; keep the Airtel app enabled. On other devices the same helper brings TV Home back over the device's own launcher; without it, open TV Home from the apps list.
 
 ## Setting it up from a computer
 

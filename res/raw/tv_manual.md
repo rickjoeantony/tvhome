@@ -573,7 +573,10 @@ are enabled again now.
 
 ### 8.1 Installed build and components
 
-- Current build: TV Home 2.2.1, versionCode 30: search sorts the list (matches first, best first,
+- Current build: TV Home 2.3, versionCode 31: other Android TV / Google TV devices (see "Other
+  devices (2.3)"), a LAUNCHER/LEANBACK_LAUNCHER alias `.Launcher` so it shows in apps lists, and the
+  audio language picked in the player's Options kept across reconnects to the channel.
+- TV Home 2.2.1, versionCode 30: search sorts the list (matches first, best first,
   the rest dimmed at 45 % alpha); TV provider channels stay in the built-in player (no automatic
   Kodi/VLC hand-off, remembered hints ignored); DRM streams get 15 s for the first frame.
 - TV Home 2.2, versionCode 29 (GitHub issue #2, the channel picker): favourite
@@ -799,7 +802,39 @@ Live TV tile on a source with nothing played yet).
 - Export/Import (Settings > Backup & about) carries the lists and their order; an older backup
   without lists puts its Airtel favourites into the first list.
 
-### 8.7 Previous channel and the tune history (2.2)
+### 8.7 Other devices (2.3)
+
+From `AirtelTv.isAirtelBox` and its callers [V emulator with and without a stub `com.airtel.tv`;
+U on real non-Airtel hardware].
+
+- The check: `com.airtel.tv` installed and `ApplicationInfo.enabled`, read once per process (a
+  change shows after TV Home restarts). No system-flag check, so a stub package passes on the
+  emulator. If Airtel's app is ever disabled on the box, TV Home hides everything Airtel after the
+  next restart.
+- Off the Airtel box: `ChannelStore` never queries the TV provider (no Airtel channels, genres,
+  range tabs or "On now"); Airtel TV is left out of the source picker, Settings > TV channels (no
+  "TV box" group), the Default source page and search's All sources; `defaultSourceId` is the saved
+  source or else the first usable one. With none: the browser shows "No channel source yet" with
+  Add source and Add a TV provider, Home's Live TV tile reads "No channel source yet" and opens
+  Settings at TV channels, typed digits show "Add a channel source first". Airtel recents, Airtel
+  items in lists, CH+/CH- and TuneHistory are hidden (saved data is kept); the default four
+  favourites are seeded only on the box; AgentService skips the Airtel-player watchers and reads no
+  usage events.
+- Assistant off the box: `tune_channel`/`list_channels` use IPTV and provider sources (a number is
+  the default source's); `open_guide` and `read_tv_manual` aren't offered; the prompt names the
+  device (`Build.MANUFACTURER MODEL`, Android version, screen size); instant commands use the default
+  source's numbers and names. The "Airtel Red" theme shows as "Crimson"; BUTTON_n keys show as
+  "Button n".
+- Built-in skill files may hold lines starting `[airtel] ` or `[other] `: `Skills.forDevice` keeps
+  one set for the device. `live_tv` is Airtel-only. Both variants of a skill must stay within
+  `Skills.MAX_BODY` (5,500 characters).
+- HomeKeyService needs no change: it opens TV Home on every "homekey" broadcast, so it works over
+  any launcher.
+- `.Launcher` alias (MAIN + LAUNCHER + LEANBACK_LAUNCHER) targets HomeActivity (singleTask), so
+  opening TV Home from an apps list reuses its one task. On the Airtel box TV Home also appears in
+  Airtel's Apps tab.
+
+### 8.8 Previous channel and the tune history (2.2)
 
 From `TuneHistory.java`, `AgentService.java`, `IptvPlayerActivity.java`, `HomeActivity.java`
 [V emulator, including a stub `com.airtel.tv` driven by a uinput remote; U on the TV].
@@ -827,7 +862,7 @@ From `TuneHistory.java`, `AgentService.java`, `IptvPlayerActivity.java`, `HomeAc
 - The player's channel and group lists wrap (UP on the first row goes to the last, DOWN on the last
   to the first) on a fresh press; CH+/CH- zapping wraps.
 
-### 8.8 Accessibility services
+### 8.9 Accessibility services
 
 - Installed [V `cmd package query-services -a android.accessibilityservice.AccessibilityService`]:
   `com.google.android.marvin.talkback/.TalkBackService`, `.../com.android.switchaccess.SwitchAccessService`,
@@ -852,7 +887,7 @@ adb shell dumpsys accessibility | grep -E 'Enabled services|Bound services'   # 
 - `ACCESS_RESTRICTED_SETTINGS` is `allow` for dev.tvhome [V `appops get dev.tvhome`], so the
   Settings toggle is not greyed out either.
 
-### 8.9 Assistant role and the voice key
+### 8.10 Assistant role and the voice key
 
 ```sh
 adb shell cmd role get-role-holders --user 0 android.app.role.ASSISTANT              # [V] dev.tvhome
@@ -897,7 +932,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
   qualifying, check `res/xml/assist_service.xml`; `cmd role set-bypassing-role-qualification true`
   exists as a last resort [V help text].
 
-### 8.10 How a request runs
+### 8.11 How a request runs
 
 - The panel (`AssistantActivity`) is a translucent activity in its own task
   (`dev.tvhome.assistant`), so it opens over the app being watched. Its buttons are Speak and Stop;
@@ -1035,7 +1070,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
   internet, Internet, which Wi-Fi is connected" loaded a skill, opened Settings, read the screen
   and answered correctly in about 12 s.
 
-### 8.11 Safety: untrusted screens and the shell (2.21)
+### 8.12 Safety: untrusted screens and the shell (2.21)
 
 - Screen text is data. Apps whose text is their own are trusted: TV Home, TV Settings, Settings,
   System UI, android, Airtel TV, Airtel Xstream, Hotstar. Reading any other app's screen (a web
@@ -1062,7 +1097,7 @@ adb shell settings put secure voice_recognition_service com.google.android.tts/c
 - adb_shell: `timeout_s` 1 to 120 (default 20); stdin is closed; a command still running at the
   limit returns its output so far; long output keeps the end.
 
-### 8.12 Voice input
+### 8.13 Voice input
 
 From `VoiceInput.java` [U at runtime except where tagged]:
 
@@ -1144,7 +1179,7 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 - `RECORD_AUDIO` appops showed a 2.8 s recording by dev.tvhome, with TAKE_AUDIO_FOCUS and
   AUDIO_MEDIA_VOLUME next to it [V appops get].
 
-### 8.13 LocalAdb and the adb_shell tool
+### 8.14 LocalAdb and the adb_shell tool
 
 - LocalAdb speaks the legacy ADB TCP protocol to the box's own adbd at 127.0.0.1:5555 with an RSA
   key made on first use (`adbkey`, `adbkey.pub` in the app's files dir). The first connection shows
@@ -1160,7 +1195,7 @@ From `VoiceInput.java` [U at runtime except where tagged]:
 - 2.21: every call opens its own connection, so calls run in parallel and a cancel interrupts
   one within a quarter second.
 
-### 8.14 Settings > Assistant
+### 8.15 Settings > Assistant
 
 From `SettingsDialog.java` [U at runtime]:
 
@@ -1209,7 +1244,7 @@ From `SettingsDialog.java` [U at runtime]:
   suggests "turn off in 30 minutes", "remind me at 9 pm to take the medicine", "at 9 pm put on Sun
   News".
 
-### 8.15 Scheduler: sleep timer, reminders, timed requests (2.21)
+### 8.16 Scheduler: sleep timer, reminders, timed requests (2.21)
 
 From `Scheduler.java` and `ScheduleReceiver.java` [V emulator 2026-12-27 for a reminder; U on the TV]:
 
@@ -1235,7 +1270,7 @@ From `Scheduler.java` and `ScheduleReceiver.java` [V emulator 2026-12-27 for a r
 - [V emulator 2026-12-27: "remind me in 1 minute to check the oven" armed an exact RTC_WAKEUP
   alarm and fired on time on the card and by voice.]
 
-### 8.16 Settings > Assistant > Personalise
+### 8.17 Settings > Assistant > Personalise
 
 From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
 
@@ -1316,7 +1351,7 @@ From `SettingsDialog.java` and `AgentPrefs.java` [U at runtime]:
   toggle/saved/dismiss, AssistantActivity onResume/onStop/onDestroy and AgentOverlay present/remove;
   visibility is `assistantBubble && !AssistantActivity.panelShowing() && !overlay.showing()`.
 
-### 8.17 Instant commands
+### 8.18 Instant commands
 
 `src/dev/tvhome/QuickCommands.java`, called first by `AgentLoop.run`, turns simple, single requests
 into tool calls without the model, so they happen at once. Installed since 2.17; the Settings row
@@ -1346,7 +1381,7 @@ came in 2.18 [U at runtime, from source]:
 - A run is shown like the model's (status card steps, a short reply such as "Tuned to Sun TV HD,
   755.") and kept in the conversation history, so the model sees it on a follow-up.
 
-### 8.18 Skills (2.21)
+### 8.19 Skills (2.21)
 
 The assistant's knowledge of this TV comes in three layers [U at runtime, from source]:
 
@@ -1388,7 +1423,7 @@ front matter `name`, `description`, `source: user|learned`). Names are lower cas
   TV"); OK on one shows its description and text, one focusable line per paragraph so the D-pad
   scrolls through it. [V renders, emulator 2026-12-27]
 
-### 8.19 IPTV sources (2.22)
+### 8.20 IPTV sources (2.22)
 
 TV Home 2.22 (code 24) adds the user's own IPTV sources next to Airtel's live TV [U: built and
 JVM-tested with mock servers; not yet run on the emulator or the TV].
@@ -1510,7 +1545,7 @@ JVM-tested with mock servers; not yet run on the emulator or the TV].
   those words and an IPTV name matches exactly ("Playing BBC World News HD from Home list.").
   Skill `iptv` carries the model's side.
 
-### 8.20 TV providers (2.22)
+### 8.21 TV providers (2.22)
 
 TV Home 2.22 (code 24) adds OTT TV providers as separate sources next to Airtel TV and the IPTV
 sources [V emulator 2026-12-28: the five providers are ready and open their sign-in pages; U on the
@@ -1579,7 +1614,7 @@ TV; client logic passes JVM mock harnesses].
   sign in. `res/raw/skill_iptv.md` has a short TV providers paragraph and `res/raw/tv_skill.md`'s
   core lines mention providers.
 
-### 8.21 The TV's manual
+### 8.22 The TV's manual
 
 - `res/raw/tv_manual.md`: this skill (SKILL.md body plus the references, without
   the developer notes on the laptop and without `<!-- laptop-only -->` blocks), read one section at a time by
